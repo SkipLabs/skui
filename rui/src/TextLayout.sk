@@ -1,0 +1,1421 @@
+module RUi;
+
+// ============================================================================
+// Text layout, shaping, styling & color utilities (PARITY.md section 2)
+// ============================================================================
+
+// Text capitalization transform.
+base class TextTransform uses Hashable, Orderable, Show {
+  children =
+  | NoTextTransform()
+  | TextUppercase()
+  | TextLowercase()
+  | TextUppercaseFirst()
+  | TextCapitalize()
+
+  fun toString(): String
+  | NoTextTransform() -> "none"
+  | TextUppercase() -> "uppercase"
+  | TextLowercase() -> "lowercase"
+  | TextUppercaseFirst() -> "uppercase-first"
+  | TextCapitalize() -> "capitalize"
+}
+
+// Custom break separators for WordWrap and word-level overrun reduction.
+class TextSeparators(
+  chars: Array<Char> = Array[],
+  whiteSpaces: Bool = true,
+) uses Hashable, Orderable {
+  fun test(char: Char): Bool {
+    (this.whiteSpaces && Char.isWhitespace(char)) ||
+      this.chars.indexOf(char).isSome()
+  }
+}
+
+// Line wrapping mode.
+base class TextWrapping uses Hashable, Orderable, Show {
+  children =
+  | TextNoWrap()
+  | TextCharWrap()
+  | TextWordWrap(separators: TextSeparators = TextSeparators())
+
+  fun toString(): String
+  | TextNoWrap() -> "no-wrap"
+  | TextCharWrap() -> "char-wrap"
+  | TextWordWrap _ -> "word-wrap"
+}
+
+// Horizontal alignment for lines inside the text box.
+base class TextAlign uses Hashable, Orderable, Show {
+  children =
+  | TextAlignLeft()
+  | TextAlignCenter()
+  | TextAlignRight()
+  | TextAlignJustify()
+
+  fun toString(): String
+  | TextAlignLeft() -> "left"
+  | TextAlignCenter() -> "center"
+  | TextAlignRight() -> "right"
+  | TextAlignJustify() -> "justify"
+}
+
+// Vertical alignment of the laid-out line block inside the text box.
+base class TextVAlign uses Hashable, Orderable, Show {
+  children =
+  | TextVAlignTop()
+  | TextVAlignMiddle()
+  | TextVAlignBottom()
+
+  fun toString(): String
+  | TextVAlignTop() -> "top"
+  | TextVAlignMiddle() -> "middle"
+  | TextVAlignBottom() -> "bottom"
+}
+
+// How lines that still exceed the available width are truncated.
+base class TextOverrun uses Hashable, Orderable, Show {
+  children =
+  | TextOverrunVisible()
+  | TextOverrunLeadingChar(optEllipsis: ?Char = Some('…'))
+  | TextOverrunCenterChar(optEllipsis: ?Char = Some('…'))
+  | TextOverrunEndingChar(optEllipsis: ?Char = Some('…'))
+  | TextOverrunLeadingWord(
+    optEllipsis: ?Char = Some('…'),
+    separators: TextSeparators = TextSeparators(),
+  )
+  | TextOverrunCenterWord(
+    optEllipsis: ?Char = Some('…'),
+    separators: TextSeparators = TextSeparators(),
+  )
+  | TextOverrunEndingWord(
+    optEllipsis: ?Char = Some('…'),
+    separators: TextSeparators = TextSeparators(),
+  )
+
+  fun toString(): String
+  | TextOverrunVisible() -> "visible"
+  | TextOverrunLeadingChar _ -> "leading-char"
+  | TextOverrunCenterChar _ -> "center-char"
+  | TextOverrunEndingChar _ -> "ending-char"
+  | TextOverrunLeadingWord _ -> "leading-word"
+  | TextOverrunCenterWord _ -> "center-word"
+  | TextOverrunEndingWord _ -> "ending-word"
+}
+
+// Line spacing mode (extra gap between consecutive lines, or scaled factor).
+base class LineSpacing uses Hashable, Orderable, Show {
+  children =
+  // Total line advance = max(face.height(), spec.size * factor) (default).
+  | LineHeightScale(factor: Float = 1.2)
+  // Extra space added between lines proportional to line height (`scale * lineH`).
+  | ScaledLineSpacing(scale: Float)
+  // Fixed extra space in logical pixels added between consecutive lines.
+  | ConstLineSpacing(pixels: Float)
+
+  fun toString(): String
+  | LineHeightScale(f) -> `scale(${f})`
+  | ScaledLineSpacing(s) -> `extra(${s}x)`
+  | ConstLineSpacing(px) -> `const(${px}px)`
+}
+
+// Bitmask of text decoration lines (combinable via `or`).
+value class TextDecorationLine private (
+  mask: Int,
+) uses Hashable, Orderable, Show {
+  const none: TextDecorationLine = TextDecorationLine(0);
+  const underline: TextDecorationLine = TextDecorationLine(1);
+  const overline: TextDecorationLine = TextDecorationLine(2);
+  const lineThrough: TextDecorationLine = TextDecorationLine(4);
+
+  fun or(other: TextDecorationLine): TextDecorationLine {
+    TextDecorationLine(this.mask.or(other.mask))
+  }
+
+  fun and(other: TextDecorationLine): TextDecorationLine {
+    TextDecorationLine(this.mask.and(other.mask))
+  }
+
+  fun hasUnderline(): Bool {
+    this.mask.and(1) != 0
+  }
+
+  fun hasOverline(): Bool {
+    this.mask.and(2) != 0
+  }
+
+  fun hasLineThrough(): Bool {
+    this.mask.and(4) != 0
+  }
+
+  fun isNone(): Bool {
+    this.mask == 0
+  }
+
+  fun toString(): String {
+    if (this.isNone()) return "none";
+    parts = mutable Vector<String>[];
+    if (this.hasUnderline()) parts.push("underline");
+    if (this.hasOverline()) parts.push("overline");
+    if (this.hasLineThrough()) parts.push("line-through");
+    parts.toArray().join("+")
+  }
+}
+
+base class TextDecorationStyle uses Hashable, Orderable, Show {
+  children =
+  | DecorationSolid()
+  | DecorationDouble()
+  | DecorationDashed()
+  | DecorationDotted()
+  | DecorationWavy()
+
+  fun toString(): String
+  | DecorationSolid() -> "solid"
+  | DecorationDouble() -> "double"
+  | DecorationDashed() -> "dashed"
+  | DecorationDotted() -> "dotted"
+  | DecorationWavy() -> "wavy"
+}
+
+class TextDecoration{
+  line: TextDecorationLine = TextDecorationLine::none,
+  style: TextDecorationStyle = DecorationSolid(),
+  color: ?.Color = None(),
+  thickness: ?Float = None(),
+} uses Hashable, Orderable {
+  const none: TextDecoration = TextDecoration{};
+}
+
+// Complete layout & styling configuration for a Text block.
+class TextLayoutStyle{
+  hAlign: TextAlign = TextAlignLeft(),
+  vAlign: TextVAlign = TextVAlignTop(),
+  wrapping: TextWrapping = TextNoWrap(),
+  overrun: TextOverrun = TextOverrunVisible(),
+  transform: TextTransform = NoTextTransform(),
+  lineSpacing: LineSpacing = LineHeightScale(1.2),
+  decoration: TextDecoration = TextDecoration::none,
+} uses Hashable, Orderable {
+  const default: TextLayoutStyle = TextLayoutStyle{};
+}
+
+// One laid-out visual line produced by `layoutTextLines`.
+// `hardBreak` is true for the last visual line of a paragraph (Justify leaves
+// hard-broken lines left-aligned, matching CSS / Flutter).
+class ShapedLine(
+  text: String,
+  width: Float,
+  hardBreak: Bool,
+) uses Hashable, Equality
+
+// Full laid-out paragraph/block metrics produced by `layoutTextLines`.
+class ShapedText(
+  lines: Array<ShapedLine>,
+  lineHeight: Float,
+  lineGap: Float,
+  ascent: Float,
+  descent: Float,
+  size: Geometry.Size,
+)
+
+// ============================================================================
+// Text Transform
+// ============================================================================
+
+fun applyTextTransform(text: String, transform: TextTransform): String {
+  transform match {
+  | NoTextTransform() -> text
+  | TextUppercase() -> text.uppercase()
+  | TextLowercase() -> text.lowercase()
+  | TextUppercaseFirst() ->
+    chars = text.chars().collect(Array);
+    if (chars.isEmpty()) return text;
+    first = String::fromChars(Array[chars[0]]).uppercase();
+    rest = String::fromChars(chars.slice(1, chars.size()));
+    first + rest
+  | TextCapitalize() ->
+    chars = text.chars().collect(Array);
+    out = mutable Vector<Char>[];
+    atWordStart = true;
+    for (c in chars) {
+      if (Char.isWhitespace(c)) {
+        out.push(c);
+        !atWordStart = true
+      } else if (atWordStart) {
+        for (uc in String::fromChars(Array[c]).uppercase().chars()) {
+          out.push(uc)
+        };
+        !atWordStart = false
+      } else {
+        out.push(c)
+      }
+    };
+    String::fromChars(out.toArray())
+  }
+}
+
+// Splits a string into hard-break lines on \r\n, \n\r, \n, or \r, preserving
+// empty lines (matches framework's `LineSplitter`).
+fun splitHardLines(text: String): Array<String> {
+  chars = text.chars().collect(Array);
+  n = chars.size();
+  lines = mutable Vector<String>[];
+  start = 0;
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    if (c == '\n' || c == '\r') {
+      lines.push(String::fromChars(chars.slice(start, i)));
+      if (i + 1 < n) {
+        nxt = chars[i + 1];
+        if ((c == '\r' && nxt == '\n') || (c == '\n' && nxt == '\r')) {
+          !i = i + 1
+        }
+      };
+      !start = i + 1
+    };
+    !i = i + 1
+  };
+  lines.push(String::fromChars(chars.slice(start, n)));
+  lines.toArray()
+}
+
+// ============================================================================
+// Kerning-aware Wrapping & Overrun/Ellipsis Reduction
+// ============================================================================
+
+// Computes per-character incremental advances (including kerning from the
+// previous character) for `chars` using `fonts` and `spec`.
+private fun measureCharSteps(
+  context: mutable SKStore.Context,
+  fonts: FontStore,
+  spec: FontSpec,
+  optFace: ?Font.Face,
+  chars: Array<Char>,
+): Array<Float> {
+  n = chars.size();
+  if (n == 0) return Array[];
+  optFace match {
+  | None() ->
+    step = spec.size * 0.6;
+    Array::fill(n, step)
+  | Some(face) ->
+    steps = Array::mfill(n, 0.0);
+    prevOpt: ?Char = None();
+    for (i in Range(0, n)) {
+      c = chars[i];
+      w = 0.0;
+      fonts.glyph(context, spec, c).each(g -> {
+        prevOpt.each(prev -> !w = w + face.getKern(prev, g).toFloat());
+        !w = w + g.advance()
+      });
+      steps.set(i, w);
+      !prevOpt = Some(c)
+    };
+    steps.chill()
+  }
+}
+
+// Measures the exact kerning-aware width of a string slice.
+private fun measureSliceWidth(
+  context: mutable SKStore.Context,
+  fonts: FontStore,
+  spec: FontSpec,
+  optFace: ?Font.Face,
+  chars: Array<Char>,
+): Float {
+  steps = measureCharSteps(context, fonts, spec, optFace, chars);
+  total = 0.0;
+  for (s in steps) !total = total + s;
+  total
+}
+
+// Wraps a single hard-break line according to `wrapping` and `maxWidth`.
+private fun wrapHardLine(
+  context: mutable SKStore.Context,
+  fonts: FontStore,
+  spec: FontSpec,
+  optFace: ?Font.Face,
+  line: String,
+  wrapping: TextWrapping,
+  maxWidth: Float,
+): Array<ShapedLine> {
+  chars = line.chars().collect(Array);
+  n = chars.size();
+  if (n == 0) {
+    return Array[ShapedLine("", 0.0, true)]
+  };
+  fullWidth = measureSliceWidth(context, fonts, spec, optFace, chars);
+  if (
+    wrapping is TextNoWrap _ ||
+    maxWidth >= Float::inf ||
+    maxWidth <= 0.0 ||
+    fullWidth <= maxWidth
+  ) {
+    return Array[ShapedLine(line, fullWidth, true)]
+  };
+
+  out = mutable Vector<ShapedLine>[];
+  wrapping match {
+  | TextNoWrap() -> out.push(ShapedLine(line, fullWidth, true))
+  | TextCharWrap() ->
+    start = 0;
+    while (start < n) {
+      // Measure from `start` so first char of each line has no stale kerning.
+      sub = chars.slice(start, n);
+      steps = measureCharSteps(context, fonts, spec, optFace, sub);
+      acc = 0.0;
+      taken = 0;
+      for (i in Range(0, steps.size())) {
+        if (taken > 0 && acc + steps[i] > maxWidth) break void;
+        !acc = acc + steps[i];
+        !taken = i + 1
+      };
+      if (taken == 0) !taken = 1;
+      end = start + taken;
+      sliceText = String::fromChars(chars.slice(start, end));
+      out.push(ShapedLine(sliceText, acc, end >= n));
+      !start = end
+    }
+  | TextWordWrap(separators) ->
+    // Tokenize into alternating non-separator words and separator runs so we
+    // can break cleanly at separator boundaries while still breaking oversized
+    // single words by character (no infinite loop).
+    tokens = mutable Vector<(Int, Int, Bool)>[]; // (start, end, isSep)
+    idx = 0;
+    while (idx < n) {
+      isSep = separators.test(chars[idx]);
+      tStart = idx;
+      while (idx < n && separators.test(chars[idx]) == isSep) {
+        !idx = idx + 1
+      };
+      tokens.push((tStart, idx, isSep))
+    };
+
+    curStart = -1;
+    curEnd = -1;
+    curWidth = 0.0;
+    flushCurrent = (hard: Bool) -> {
+      if (curStart >= 0 && curEnd > curStart) {
+        s = String::fromChars(chars.slice(curStart, curEnd));
+        out.push(ShapedLine(s, curWidth, hard))
+      };
+      !curStart = -1;
+      !curEnd = -1;
+      !curWidth = 0.0
+    };
+
+    for (tok in tokens) {
+      (tStart, tEnd, isSep) = tok;
+      if (curStart < 0) {
+        // Start of a new visual line: drop leading whitespace-only separators
+        // on wrapped continuation lines (keep them on the very first line).
+        if (isSep && !out.isEmpty()) {
+          continue
+        };
+        tokChars = chars.slice(tStart, tEnd);
+        tokW = measureSliceWidth(context, fonts, spec, optFace, tokChars);
+        if (!isSep && tokW > maxWidth) {
+          // Single word wider than maxWidth: break by character.
+          subLines = wrapHardLine(
+            context,
+            fonts,
+            spec,
+            optFace,
+            String::fromChars(tokChars),
+            TextCharWrap(),
+            maxWidth,
+          );
+          for (j in Range(0, subLines.size())) {
+            sl = subLines[j];
+            if (j < subLines.size() - 1) {
+              out.push(ShapedLine(sl.text, sl.width, false))
+            } else {
+              // Keep the tail as the active line so following words can attach.
+              !curStart = tEnd - sl.text.chars().collect(Array).size();
+              !curEnd = tEnd;
+              !curWidth = sl.width
+            }
+          }
+        } else {
+          !curStart = tStart;
+          !curEnd = tEnd;
+          !curWidth = tokW
+        }
+      } else {
+        candidateChars = chars.slice(curStart, tEnd);
+        candW = measureSliceWidth(
+          context,
+          fonts,
+          spec,
+          optFace,
+          candidateChars,
+        );
+        if (candW <= maxWidth) {
+          !curEnd = tEnd;
+          !curWidth = candW
+        } else if (isSep) {
+          // Separator pushed us past maxWidth: break here and drop trailing sep.
+          flushCurrent(false)
+        } else {
+          // Trim trailing separator from the finished line before breaking.
+          trimEnd = curEnd;
+          while (trimEnd > curStart && separators.test(chars[trimEnd - 1])) {
+            !trimEnd = trimEnd - 1
+          };
+          if (trimEnd > curStart) {
+            trimmedChars = chars.slice(curStart, trimEnd);
+            trimmedW = measureSliceWidth(
+              context,
+              fonts,
+              spec,
+              optFace,
+              trimmedChars,
+            );
+            out.push(
+              ShapedLine(String::fromChars(trimmedChars), trimmedW, false),
+            )
+          };
+          !curStart = -1;
+          !curEnd = -1;
+          !curWidth = 0.0;
+
+          // Place the token on the next line (breaking by char if oversized).
+          tokChars = chars.slice(tStart, tEnd);
+          tokW = measureSliceWidth(context, fonts, spec, optFace, tokChars);
+          if (tokW > maxWidth) {
+            subLines = wrapHardLine(
+              context,
+              fonts,
+              spec,
+              optFace,
+              String::fromChars(tokChars),
+              TextCharWrap(),
+              maxWidth,
+            );
+            for (j in Range(0, subLines.size())) {
+              sl = subLines[j];
+              if (j < subLines.size() - 1) {
+                out.push(ShapedLine(sl.text, sl.width, false))
+              } else {
+                !curStart = tEnd - sl.text.chars().collect(Array).size();
+                !curEnd = tEnd;
+                !curWidth = sl.width
+              }
+            }
+          } else {
+            !curStart = tStart;
+            !curEnd = tEnd;
+            !curWidth = tokW
+          }
+        }
+      }
+    };
+    flushCurrent(true);
+    if (out.isEmpty()) {
+      out.push(ShapedLine("", 0.0, true))
+    }
+  };
+  out.toArray()
+}
+
+// Reduces a single line that exceeds `maxWidth` according to `overrun`.
+fun reduceOverrunLine(
+  context: mutable SKStore.Context,
+  fonts: FontStore,
+  spec: FontSpec,
+  optFace: ?Font.Face,
+  line: ShapedLine,
+  overrun: TextOverrun,
+  maxWidth: Float,
+): ShapedLine {
+  if (
+    overrun is TextOverrunVisible _ ||
+    maxWidth >= Float::inf ||
+    line.width <= maxWidth
+  ) {
+    return line
+  };
+  if (maxWidth <= 0.0) {
+    return ShapedLine("", 0.0, line.hardBreak)
+  };
+  chars = line.text.chars().collect(Array);
+  n = chars.size();
+  if (n == 0) return line;
+
+  ellipsisChars = (overrun match {
+  | TextOverrunLeadingChar(e)
+  | TextOverrunCenterChar(e)
+  | TextOverrunEndingChar(e)
+  | TextOverrunLeadingWord(e, _)
+  | TextOverrunCenterWord(e, _)
+  | TextOverrunEndingWord(e, _) ->
+    e
+  | TextOverrunVisible() -> None()
+  }) match {
+  | Some(c) -> Array[c]
+  | None() -> Array[]
+  };
+
+  ellWidth = measureSliceWidth(context, fonts, spec, optFace, ellipsisChars);
+  if (ellWidth > maxWidth) {
+    return ShapedLine("", 0.0, line.hardBreak)
+  };
+
+  measure = (arr: Array<Char>) ->
+    measureSliceWidth(context, fonts, spec, optFace, arr);
+
+  // Word-level reduction: split into word/separator chunks, then trim chunks.
+  reduceChunks = (
+    chunks: Array<Array<Char>>,
+    mode: Int, // 0 = leading, 1 = center, 2 = ending
+  ) -> {
+    m = chunks.size();
+    build = (leftCount: Int, rightCount: Int) -> {
+      vec = mutable Vector<Char>[];
+      if (mode == 0) {
+        for (ec in ellipsisChars) vec.push(ec);
+        for (i in Range(m - rightCount, m)) {
+          for (c in chunks[i]) vec.push(c)
+        }
+      } else if (mode == 2) {
+        for (i in Range(0, leftCount)) {
+          for (c in chunks[i]) vec.push(c)
+        };
+        for (ec in ellipsisChars) vec.push(ec)
+      } else {
+        for (i in Range(0, leftCount)) {
+          for (c in chunks[i]) vec.push(c)
+        };
+        for (ec in ellipsisChars) vec.push(ec);
+        for (i in Range(m - rightCount, m)) {
+          for (c in chunks[i]) vec.push(c)
+        }
+      };
+      vec.toArray()
+    };
+
+    if (mode == 2) {
+      // Ending: maximize leftCount in [0, m].
+      bestText = ellipsisChars;
+      bestW = ellWidth;
+      lo = 0;
+      hi = m;
+      while (lo <= hi) {
+        mid = (lo + hi) / 2;
+        cand = build(mid, 0);
+        w = measure(cand);
+        if (w <= maxWidth) {
+          !bestText = cand;
+          !bestW = w;
+          !lo = mid + 1
+        } else {
+          !hi = mid - 1
+        }
+      };
+      ShapedLine(String::fromChars(bestText), bestW, line.hardBreak)
+    } else if (mode == 0) {
+      // Leading: maximize rightCount in [0, m].
+      bestText = ellipsisChars;
+      bestW = ellWidth;
+      lo = 0;
+      hi = m;
+      while (lo <= hi) {
+        mid = (lo + hi) / 2;
+        cand = build(0, mid);
+        w = measure(cand);
+        if (w <= maxWidth) {
+          !bestText = cand;
+          !bestW = w;
+          !lo = mid + 1
+        } else {
+          !hi = mid - 1
+        }
+      };
+      ShapedLine(String::fromChars(bestText), bestW, line.hardBreak)
+    } else {
+      // Center: alternate growing left and right halves around ellipsis.
+      bestText = ellipsisChars;
+      bestW = ellWidth;
+      l = 0;
+      r = 0;
+      takeLeft = true;
+      while (l + r < m) {
+        nl = if (takeLeft) l + 1 else l;
+        nr = if (takeLeft) r else r + 1;
+        cand = build(nl, nr);
+        w = measure(cand);
+        if (w <= maxWidth) {
+          !l = nl;
+          !r = nr;
+          !bestText = cand;
+          !bestW = w;
+          !takeLeft = !takeLeft
+        } else {
+          // Try the other side once before stopping.
+          ol = if (takeLeft) l else l + 1;
+          or_ = if (takeLeft) r + 1 else r;
+          if (ol + or_ <= m) {
+            cand2 = build(ol, or_);
+            w2 = measure(cand2);
+            if (w2 <= maxWidth) {
+              !l = ol;
+              !r = or_;
+              !bestText = cand2;
+              !bestW = w2;
+              continue
+            }
+          };
+          break void
+        }
+      };
+      ShapedLine(String::fromChars(bestText), bestW, line.hardBreak)
+    }
+  };
+
+  splitWordChunks = (seps: TextSeparators) -> {
+    vec = mutable Vector<Array<Char>>[];
+    idx = 0;
+    while (idx < n) {
+      isSep = seps.test(chars[idx]);
+      s = idx;
+      while (idx < n && seps.test(chars[idx]) == isSep) {
+        !idx = idx + 1
+      };
+      vec.push(chars.slice(s, idx))
+    };
+    vec.toArray()
+  };
+
+  charChunks = () -> chars.map(c -> Array[c]);
+
+  overrun match {
+  | TextOverrunVisible() -> line
+  | TextOverrunLeadingChar _ -> reduceChunks(charChunks(), 0)
+  | TextOverrunCenterChar _ -> reduceChunks(charChunks(), 1)
+  | TextOverrunEndingChar _ -> reduceChunks(charChunks(), 2)
+  | TextOverrunLeadingWord(_, seps) -> reduceChunks(splitWordChunks(seps), 0)
+  | TextOverrunCenterWord(_, seps) -> reduceChunks(splitWordChunks(seps), 1)
+  | TextOverrunEndingWord(_, seps) -> reduceChunks(splitWordChunks(seps), 2)
+  }
+}
+
+// ============================================================================
+// Full ShapedText Layout & Painting (Alignment, Justify, Decorations, Effects)
+// ============================================================================
+
+fun computeLineMetrics(
+  optFace: ?Font.Face,
+  spec: FontSpec,
+  lineSpacing: LineSpacing,
+): (Float, Float, Float, Float) { // (lineH, lineGap, ascent, descent)
+  (baseH, ascent, descent) = optFace match {
+  | Some(face) ->
+    asc = face.metrics.ascent.toFloat();
+    desc = Math.abs(face.metrics.descent.toFloat());
+    (Math.max(face.height(), spec.size), asc, desc)
+  | None() -> (spec.size, spec.size * 0.8, spec.size * 0.2)
+  };
+  lineSpacing match {
+  | LineHeightScale(factor) ->
+    lh = Math.max(baseH, spec.size * factor);
+    (lh, 0.0, ascent, descent)
+  | ScaledLineSpacing(scale) -> (baseH, baseH * scale, ascent, descent)
+  | ConstLineSpacing(px) -> (baseH, px, ascent, descent)
+  }
+}
+
+// Shapes, transforms, wraps, and reduces a text block within `maxWidth`.
+fun shapeText(
+  context: mutable SKStore.Context,
+  fonts: FontStore,
+  rawText: String,
+  spec: FontSpec,
+  layoutStyle: TextLayoutStyle = TextLayoutStyle::default,
+  maxWidth: Float = Float::inf,
+): ShapedText {
+  optFace = fonts.face(context, spec);
+  (lineH, lineGap, ascent, descent) = computeLineMetrics(
+    optFace,
+    spec,
+    layoutStyle.lineSpacing,
+  );
+  transformed = applyTextTransform(rawText, layoutStyle.transform);
+  hardLines = splitHardLines(transformed);
+  visualLines = mutable Vector<ShapedLine>[];
+  for (hl in hardLines) {
+    wrapped = wrapHardLine(
+      context,
+      fonts,
+      spec,
+      optFace,
+      hl,
+      layoutStyle.wrapping,
+      maxWidth,
+    );
+    for (wl in wrapped) {
+      reduced = reduceOverrunLine(
+        context,
+        fonts,
+        spec,
+        optFace,
+        wl,
+        layoutStyle.overrun,
+        maxWidth,
+      );
+      visualLines.push(reduced)
+    }
+  };
+  lines = visualLines.toArray();
+  maxW = 0.0;
+  for (l in lines) {
+    !maxW = Math.max(maxW, l.width)
+  };
+  count = Math.max(1, lines.size());
+  totalH = count.toFloat() * lineH + Math.max(0, count - 1).toFloat() * lineGap;
+  ShapedText(
+    lines,
+    lineH,
+    lineGap,
+    ascent,
+    descent,
+    Geometry.Size(maxW, totalH),
+  )
+}
+
+// Draws a single horizontal decoration line (Solid, Double, Dashed, Dotted, Wavy).
+private fun emitDecorationStroke(
+  support: Ui.DrawableSupport,
+  x: Float,
+  y: Float,
+  width: Float,
+  thickness: Float,
+  color: .Color,
+  style: TextDecorationStyle,
+  out: mutable Vector<Ui.Drawable>,
+): void {
+  if (width <= 0.0 || thickness <= 0.0) return void;
+  style match {
+  | DecorationSolid() ->
+    out.push(
+      support.rectangle(
+        Geometry.Offset(x, y),
+        Geometry.Size(width, thickness),
+        color,
+      ),
+    )
+  | DecorationDouble() ->
+    gap = Math.max(1.5, thickness * 1.5);
+    out.push(
+      support.rectangle(
+        Geometry.Offset(x, y),
+        Geometry.Size(width, thickness),
+        color,
+      ),
+    );
+    out.push(
+      support.rectangle(
+        Geometry.Offset(x, y + gap),
+        Geometry.Size(width, thickness),
+        color,
+      ),
+    )
+  | DecorationDashed() ->
+    dashLen = Math.max(4.0, thickness * 3.5);
+    gapLen = Math.max(2.0, thickness * 2.0);
+    pos = x;
+    endX = x + width;
+    while (pos < endX) {
+      w = Math.min(dashLen, endX - pos);
+      out.push(
+        support.rectangle(
+          Geometry.Offset(pos, y),
+          Geometry.Size(w, thickness),
+          color,
+        ),
+      );
+      !pos = pos + dashLen + gapLen
+    }
+  | DecorationDotted() ->
+    dotSize = Math.max(1.5, thickness * 1.2);
+    step = dotSize * 2.2;
+    pos = x;
+    endX = x + width;
+    while (pos < endX) {
+      w = Math.min(dotSize, endX - pos);
+      out.push(
+        support.ellipse(
+          Geometry.Offset(pos, y),
+          Geometry.Size(w, dotSize),
+          color,
+        ),
+      );
+      !pos = pos + step
+    }
+  | DecorationWavy() ->
+    amp = Math.max(1.2, thickness * 1.1);
+    segW = Math.max(2.0, thickness * 1.8);
+    pos = x;
+    endX = x + width;
+    idx = 0;
+    while (pos < endX) {
+      w = Math.min(segW, endX - pos);
+      dy = (idx % 4) match {
+      | 0 -> 0.0
+      | 1 -> -amp
+      | 2 -> 0.0
+      | _ -> amp
+      };
+      out.push(
+        support.rectangle(
+          Geometry.Offset(pos, y + dy),
+          Geometry.Size(w, thickness),
+          color,
+        ),
+      );
+      !pos = pos + segW;
+      !idx = idx + 1
+    }
+  }
+}
+
+// Paints a shaped text block inside `bounds` (origin + boxSize) with
+// horizontal/vertical alignment, full justification on soft-wrapped lines,
+// text decorations, and MSDF text effects (applying effects once on layer 0
+// for multi-layer color glyphs).
+fun paintShapedText(
+  context: mutable SKStore.Context,
+  fonts: FontStore,
+  support: Ui.DrawableSupport,
+  shaped: ShapedText,
+  spec: FontSpec,
+  color: .Color,
+  origin: Geometry.Offset,
+  boxSize: Geometry.Size,
+  layoutStyle: TextLayoutStyle = TextLayoutStyle::default,
+  effects: Ui.TextEffects = Ui.TextEffects::none,
+): Array<Ui.Drawable> {
+  out = mutable Vector<Ui.Drawable>[];
+  startY = layoutStyle.vAlign match {
+  | TextVAlignTop() -> origin.dy
+  | TextVAlignMiddle() ->
+    origin.dy + Math.max(0.0, (boxSize.height - shaped.size.height) * 0.5)
+  | TextVAlignBottom() ->
+    origin.dy + Math.max(0.0, boxSize.height - shaped.size.height)
+  };
+  stride = shaped.lineHeight + shaped.lineGap;
+  optFace = fonts.face(context, spec);
+  dec = layoutStyle.decoration;
+  decColor = dec.color.default(color);
+  decThick = dec.thickness.default(Math.max(1.0, spec.size / 14.0));
+
+  for (li in Range(0, shaped.lines.size())) {
+    line = shaped.lines[li];
+    lineTop = startY + li.toFloat() * stride;
+    // Vertical culling: skip lines completely outside the box when bounded.
+    if (
+      boxSize.height > 0.0 &&
+      (lineTop + shaped.lineHeight < origin.dy ||
+        lineTop > origin.dy + boxSize.height)
+    ) {
+      continue
+    };
+
+    justifyExtra = 0.0;
+    lineDrawWidth = line.width;
+    lineX = layoutStyle.hAlign match {
+    | TextAlignLeft() -> origin.dx
+    | TextAlignCenter() -> origin.dx + (boxSize.width - line.width) * 0.5
+    | TextAlignRight() -> origin.dx + (boxSize.width - line.width)
+    | TextAlignJustify() ->
+      if (!line.hardBreak && boxSize.width > line.width) {
+        spaceCount = 0;
+        for (c in line.text.chars()) {
+          if (c == ' ') !spaceCount = spaceCount + 1
+        };
+        if (spaceCount > 0) {
+          !justifyExtra = (boxSize.width - line.width) / spaceCount.toFloat();
+          !lineDrawWidth = boxSize.width
+        }
+      };
+      origin.dx
+    };
+
+    baselineY = lineTop + shaped.ascent;
+    optFace.each(face -> {
+      pen = lineX;
+      prevOpt: ?Char = None();
+      for (c in line.text.chars()) {
+        fonts.glyph(context, spec, c).each(g -> {
+          prevOpt.each(prev -> !pen = pen + face.getKern(prev, g).toFloat());
+          msdfKey = MsdfKey::forSpec(spec, c, effects);
+          fonts.msdf(context, msdfKey).each(msdf -> {
+            topLeft = g.topLeft();
+            imageSize = Geometry.Size(
+              g.imageWidth().toFloat(),
+              g.imageHeight().toFloat(),
+            );
+            offset = Geometry.Offset(pen, baselineY) + topLeft;
+            if (g.isColor() && !msdf.layers.isEmpty()) {
+              // Apply MSDF effects (outline/shadow) once on layer 0 only so
+              // multi-layer color glyphs do not stack duplicate shadows.
+              for (layerIdx in Range(0, msdf.layers.size())) {
+                layer = msdf.layers[layerIdx];
+                layerColor = layer.color.default(color);
+                layerEffects = if (layerIdx == 0) {
+                  effects
+                } else {
+                  Ui.TextEffects::none
+                };
+                conv = MsdfFile::placeGlyph(
+                  layer.place,
+                  msdfKey.msdfSize,
+                  spec.size,
+                  imageSize,
+                  topLeft,
+                );
+                out.push(
+                  support.msdf(
+                    offset,
+                    imageSize,
+                    layer.image,
+                    conv,
+                    msdfKey.pxRange,
+                    0.0,
+                    layerColor,
+                    layerEffects,
+                  ),
+                )
+              }
+            } else {
+              conv = MsdfFile::placeGlyph(
+                msdf.place,
+                msdfKey.msdfSize,
+                spec.size,
+                imageSize,
+                topLeft,
+              );
+              out.push(
+                support.msdf(
+                  offset,
+                  imageSize,
+                  msdf.image,
+                  conv,
+                  msdfKey.pxRange,
+                  0.0,
+                  color,
+                  effects,
+                ),
+              )
+            }
+          });
+          !pen = pen + g.advance();
+          if (c == ' ' && justifyExtra > 0.0) {
+            !pen = pen + justifyExtra
+          }
+        });
+        !prevOpt = Some(c)
+      }
+    });
+
+    // Text decorations (underline, overline, lineThrough) even in headless mode.
+    if (!dec.line.isNone() && lineDrawWidth > 0.0) {
+      if (dec.line.hasUnderline()) {
+        emitDecorationStroke(
+          support,
+          lineX,
+          baselineY + Math.max(1.5, shaped.descent * 0.35),
+          lineDrawWidth,
+          decThick,
+          decColor,
+          dec.style,
+          out,
+        )
+      };
+      if (dec.line.hasOverline()) {
+        emitDecorationStroke(
+          support,
+          lineX,
+          lineTop + 1.0,
+          lineDrawWidth,
+          decThick,
+          decColor,
+          dec.style,
+          out,
+        )
+      };
+      if (dec.line.hasLineThrough()) {
+        emitDecorationStroke(
+          support,
+          lineX,
+          baselineY - shaped.ascent * 0.35,
+          lineDrawWidth,
+          decThick,
+          decColor,
+          dec.style,
+          out,
+        )
+      }
+    }
+  };
+  out.toArray()
+}
+
+// ============================================================================
+// CSS Color Parser & Lightness Helpers
+// ============================================================================
+
+fun calculateLightness(color: .Color): Float {
+  0.3 * color.red + 0.59 * color.green + 0.11 * color.blue
+}
+
+// Derives a lighter (`lightness > 0`) or darker (`lightness < 0`) shade of `c`.
+fun deriveColor(c: .Color, lightness: Float): .Color {
+  baseLightness = calculateLightness(c);
+  calcLightness = if (lightness > 0.0) {
+    if (baseLightness > 0.85) {
+      lightness * 1.6
+    } else if (baseLightness > 0.6) {
+      lightness
+    } else if (baseLightness > 0.5) {
+      lightness * 0.9
+    } else if (baseLightness > 0.4) {
+      lightness * 0.8
+    } else if (baseLightness > 0.3) {
+      lightness * 0.7
+    } else {
+      lightness * 0.6
+    }
+  } else {
+    if (baseLightness < 0.2) {
+      lightness * 0.6
+    } else {
+      lightness
+    }
+  };
+  !calcLightness = Math.clamp(calcLightness, -1.0, 1.0);
+  hsl = c.toHSL();
+  res = if (calcLightness > 0.0) {
+    Ui.HSLColor::fromHSLA(
+      hsl.hue,
+      Math.clamp(hsl.saturation * (1.0 - calcLightness), 0.0, 1.0),
+      Math.clamp(
+        hsl.lightness + ((1.0 - hsl.lightness) * calcLightness),
+        0.0,
+        1.0,
+      ),
+      hsl.alpha,
+    )
+  } else {
+    Ui.HSLColor::fromHSLA(
+      hsl.hue,
+      hsl.saturation,
+      Math.clamp(hsl.lightness * (1.0 + calcLightness), 0.0, 1.0),
+      hsl.alpha,
+    )
+  };
+  res.toColor()
+}
+
+private fun hexDigitValue(c: Char): ?Int {
+  if (c >= '0' && c <= '9') {
+    Some(c.code() - '0'.code())
+  } else if (c >= 'a' && c <= 'f') {
+    Some(10 + c.code() - 'a'.code())
+  } else if (c >= 'A' && c <= 'F') {
+    Some(10 + c.code() - 'A'.code())
+  } else {
+    None()
+  }
+}
+
+private fun parseHexColor(hex: String): ?.Color {
+  chars = hex.chars().collect(Array);
+  n = chars.size();
+  pair = (a: Char, b: Char) ->
+    (hexDigitValue(a), hexDigitValue(b)) match {
+    | (Some(hi), Some(lo)) -> Some(hi * 16 + lo)
+    | _ -> None()
+    };
+  dup = (a: Char) -> hexDigitValue(a).map(v -> v * 16 + v);
+  if (n == 3 || n == 4) {
+    (
+      dup(chars[0]),
+      dup(chars[1]),
+      dup(chars[2]),
+      if (n == 4) dup(chars[3]) else Some(255),
+    ) match {
+    | (Some(r), Some(g), Some(b), Some(a)) -> Some(.Color::rgbaInt(r, g, b, a))
+    | _ -> None()
+    }
+  } else if (n == 6 || n == 8) {
+    (
+      pair(chars[0], chars[1]),
+      pair(chars[2], chars[3]),
+      pair(chars[4], chars[5]),
+      if (n == 8) pair(chars[6], chars[7]) else Some(255),
+    ) match {
+    | (Some(r), Some(g), Some(b), Some(a)) -> Some(.Color::rgbaInt(r, g, b, a))
+    | _ -> None()
+    }
+  } else {
+    None()
+  }
+}
+
+// Parses a numeric argument with optional CSS unit (%, deg, grad, rad, turn).
+private fun parseCssNumericArg(raw: String, maxVal: Float): ?Float {
+  s = raw.trim().lowercase();
+  if (s.isEmpty()) return None();
+  if (s.endsWith("grad")) {
+    s.stripSuffix("grad").toFloatOption().map(v ->
+      Math.clamp(maxVal * v / 400.0, 0.0, maxVal)
+    )
+  } else if (s.endsWith("turn")) {
+    s.stripSuffix("turn").toFloatOption().map(v ->
+      Math.clamp(maxVal * v, 0.0, maxVal)
+    )
+  } else if (s.endsWith("deg")) {
+    s.stripSuffix("deg").toFloatOption().map(v ->
+      Math.clamp(maxVal * v / 360.0, 0.0, maxVal)
+    )
+  } else if (s.endsWith("rad")) {
+    s.stripSuffix("rad").toFloatOption().map(v ->
+      Math.clamp(maxVal * v / (2.0 * Math.PI), 0.0, maxVal)
+    )
+  } else if (s.endsWith("%")) {
+    s.stripSuffix("%").toFloatOption().map(v ->
+      Math.clamp(maxVal * v / 100.0, 0.0, maxVal)
+    )
+  } else {
+    s.toFloatOption().map(v -> Math.clamp(v, 0.0, maxVal))
+  }
+}
+
+// Splits function arguments of `rgb(...)` / `hsl(...)` supporting both comma
+// syntax (`rgb(255, 0, 128, 0.5)`) and CSS Color 4 space/slash syntax
+// (`rgb(255 0 128 / 50%)`).
+private fun splitCssFuncArgs(inner: String): Array<String> {
+  cleaned = inner.replace(",", " ").replace("/", " ");
+  cleaned.split(" ").map(p -> p.trim()).filter(p -> !p.isEmpty()).toArray()
+}
+
+private fun parseRgbFunc(s: String): ?.Color {
+  if (!s.endsWith(")")) return None();
+  inner = if (s.startsWith("rgba(")) {
+    s.stripPrefix("rgba(").stripSuffix(")")
+  } else if (s.startsWith("rgb(")) {
+    s.stripPrefix("rgb(").stripSuffix(")")
+  } else {
+    return None()
+  };
+  args = splitCssFuncArgs(inner);
+  if (args.size() != 3 && args.size() != 4) return None();
+  (
+    parseCssNumericArg(args[0], 255.0),
+    parseCssNumericArg(args[1], 255.0),
+    parseCssNumericArg(args[2], 255.0),
+    if (args.size() == 4) parseCssNumericArg(args[3], 1.0) else Some(1.0),
+  ) match {
+  | (Some(r), Some(g), Some(b), Some(a)) ->
+    Some(
+      .Color::rgbaInt(
+        Math.round(r).toInt(),
+        Math.round(g).toInt(),
+        Math.round(b).toInt(),
+        Math.round(a * 255.0).toInt(),
+      ),
+    )
+  | _ -> None()
+  }
+}
+
+private fun parseHslFunc(s: String): ?.Color {
+  if (!s.endsWith(")")) return None();
+  inner = if (s.startsWith("hsla(")) {
+    s.stripPrefix("hsla(").stripSuffix(")")
+  } else if (s.startsWith("hsl(")) {
+    s.stripPrefix("hsl(").stripSuffix(")")
+  } else {
+    return None()
+  };
+  args = splitCssFuncArgs(inner);
+  if (args.size() != 3 && args.size() != 4) return None();
+  (
+    parseCssNumericArg(args[0], 360.0),
+    parseCssNumericArg(args[1], 1.0),
+    parseCssNumericArg(args[2], 1.0),
+    if (args.size() == 4) parseCssNumericArg(args[3], 1.0) else Some(1.0),
+  ) match {
+  | (Some(h), Some(sat), Some(l), Some(a)) ->
+    Some(Ui.HSLColor::fromHSLA(h, sat, l, a).toColor())
+  | _ -> None()
+  }
+}
+
+// Parses any of the 148 standard CSS named colors, "transparent", #RGB, #RGBA,
+// #RRGGBB, #RRGGBBAA, 0xRGB/0xRRGGBB, rgb(), rgba(), hsl(), or hsla().
+fun parseColor(raw: String): ?.Color {
+  s = raw.trim().lowercase();
+  if (s.isEmpty()) return None();
+  if (s.startsWith("#")) {
+    return parseHexColor(s.stripPrefix("#"))
+  };
+  if (s.startsWith("0x")) {
+    return parseHexColor(s.stripPrefix("0x"))
+  };
+  if (s.startsWith("rgb")) {
+    return parseRgbFunc(s)
+  };
+  if (s.startsWith("hsl")) {
+    return parseHslFunc(s)
+  };
+  s match {
+  | "aliceblue" -> Some(.Color::rgbaInt(240, 248, 255))
+  | "antiquewhite" -> Some(.Color::rgbaInt(250, 235, 215))
+  | "aqua" -> Some(.Color::rgbaInt(0, 255, 255))
+  | "aquamarine" -> Some(.Color::rgbaInt(127, 255, 212))
+  | "azure" -> Some(.Color::rgbaInt(240, 255, 255))
+  | "beige" -> Some(.Color::rgbaInt(245, 245, 220))
+  | "bisque" -> Some(.Color::rgbaInt(255, 228, 196))
+  | "black" -> Some(.Color::rgbaInt(0, 0, 0))
+  | "blanchedalmond" -> Some(.Color::rgbaInt(255, 235, 205))
+  | "blue" -> Some(.Color::rgbaInt(0, 0, 255))
+  | "blueviolet" -> Some(.Color::rgbaInt(138, 43, 226))
+  | "brown" -> Some(.Color::rgbaInt(165, 42, 42))
+  | "burlywood" -> Some(.Color::rgbaInt(222, 184, 135))
+  | "cadetblue" -> Some(.Color::rgbaInt(95, 158, 160))
+  | "chartreuse" -> Some(.Color::rgbaInt(127, 255, 0))
+  | "chocolate" -> Some(.Color::rgbaInt(210, 105, 30))
+  | "coral" -> Some(.Color::rgbaInt(255, 127, 80))
+  | "cornflowerblue" -> Some(.Color::rgbaInt(100, 149, 237))
+  | "cornsilk" -> Some(.Color::rgbaInt(255, 248, 220))
+  | "crimson" -> Some(.Color::rgbaInt(220, 20, 60))
+  | "cyan" -> Some(.Color::rgbaInt(0, 255, 255))
+  | "darkblue" -> Some(.Color::rgbaInt(0, 0, 139))
+  | "darkcyan" -> Some(.Color::rgbaInt(0, 139, 139))
+  | "darkgoldenrod" -> Some(.Color::rgbaInt(184, 134, 11))
+  | "darkgray" | "darkgrey" -> Some(.Color::rgbaInt(169, 169, 169))
+  | "darkgreen" -> Some(.Color::rgbaInt(0, 100, 0))
+  | "darkkhaki" -> Some(.Color::rgbaInt(189, 183, 107))
+  | "darkmagenta" -> Some(.Color::rgbaInt(139, 0, 139))
+  | "darkolivegreen" -> Some(.Color::rgbaInt(85, 107, 47))
+  | "darkorange" -> Some(.Color::rgbaInt(255, 140, 0))
+  | "darkorchid" -> Some(.Color::rgbaInt(153, 50, 204))
+  | "darkred" -> Some(.Color::rgbaInt(139, 0, 0))
+  | "darksalmon" -> Some(.Color::rgbaInt(233, 150, 122))
+  | "darkseagreen" -> Some(.Color::rgbaInt(143, 188, 143))
+  | "darkslateblue" -> Some(.Color::rgbaInt(72, 61, 139))
+  | "darkslategray" | "darkslategrey" -> Some(.Color::rgbaInt(47, 79, 79))
+  | "darkturquoise" -> Some(.Color::rgbaInt(0, 206, 209))
+  | "darkviolet" -> Some(.Color::rgbaInt(148, 0, 211))
+  | "deeppink" -> Some(.Color::rgbaInt(255, 20, 147))
+  | "deepskyblue" -> Some(.Color::rgbaInt(0, 191, 255))
+  | "dimgray" | "dimgrey" -> Some(.Color::rgbaInt(105, 105, 105))
+  | "dodgerblue" -> Some(.Color::rgbaInt(30, 144, 255))
+  | "firebrick" -> Some(.Color::rgbaInt(178, 34, 34))
+  | "floralwhite" -> Some(.Color::rgbaInt(255, 250, 240))
+  | "forestgreen" -> Some(.Color::rgbaInt(34, 139, 34))
+  | "fuchsia" -> Some(.Color::rgbaInt(255, 0, 255))
+  | "gainsboro" -> Some(.Color::rgbaInt(220, 220, 220))
+  | "ghostwhite" -> Some(.Color::rgbaInt(248, 248, 255))
+  | "gold" -> Some(.Color::rgbaInt(255, 215, 0))
+  | "goldenrod" -> Some(.Color::rgbaInt(218, 165, 32))
+  | "gray" | "grey" -> Some(.Color::rgbaInt(128, 128, 128))
+  | "green" -> Some(.Color::rgbaInt(0, 128, 0))
+  | "greenyellow" -> Some(.Color::rgbaInt(173, 255, 47))
+  | "honeydew" -> Some(.Color::rgbaInt(240, 255, 240))
+  | "hotpink" -> Some(.Color::rgbaInt(255, 105, 180))
+  | "indianred" -> Some(.Color::rgbaInt(205, 92, 92))
+  | "indigo" -> Some(.Color::rgbaInt(75, 0, 130))
+  | "ivory" -> Some(.Color::rgbaInt(255, 255, 240))
+  | "khaki" -> Some(.Color::rgbaInt(240, 230, 140))
+  | "lavender" -> Some(.Color::rgbaInt(230, 230, 250))
+  | "lavenderblush" -> Some(.Color::rgbaInt(255, 240, 245))
+  | "lawngreen" -> Some(.Color::rgbaInt(124, 252, 0))
+  | "lemonchiffon" -> Some(.Color::rgbaInt(255, 250, 205))
+  | "lightblue" -> Some(.Color::rgbaInt(173, 216, 230))
+  | "lightcoral" -> Some(.Color::rgbaInt(240, 128, 128))
+  | "lightcyan" -> Some(.Color::rgbaInt(224, 255, 255))
+  | "lightgoldenrodyellow" -> Some(.Color::rgbaInt(250, 250, 210))
+  | "lightgray" | "lightgrey" -> Some(.Color::rgbaInt(211, 211, 211))
+  | "lightgreen" -> Some(.Color::rgbaInt(144, 238, 144))
+  | "lightpink" -> Some(.Color::rgbaInt(255, 182, 193))
+  | "lightsalmon" -> Some(.Color::rgbaInt(255, 160, 122))
+  | "lightseagreen" -> Some(.Color::rgbaInt(32, 178, 170))
+  | "lightskyblue" -> Some(.Color::rgbaInt(135, 206, 250))
+  | "lightslategray" | "lightslategrey" -> Some(.Color::rgbaInt(119, 136, 153))
+  | "lightsteelblue" -> Some(.Color::rgbaInt(176, 196, 222))
+  | "lightyellow" -> Some(.Color::rgbaInt(255, 255, 224))
+  | "lime" -> Some(.Color::rgbaInt(0, 255, 0))
+  | "limegreen" -> Some(.Color::rgbaInt(50, 205, 50))
+  | "linen" -> Some(.Color::rgbaInt(250, 240, 230))
+  | "magenta" -> Some(.Color::rgbaInt(255, 0, 255))
+  | "maroon" -> Some(.Color::rgbaInt(128, 0, 0))
+  | "mediumaquamarine" -> Some(.Color::rgbaInt(102, 205, 170))
+  | "mediumblue" -> Some(.Color::rgbaInt(0, 0, 205))
+  | "mediumorchid" -> Some(.Color::rgbaInt(186, 85, 211))
+  | "mediumpurple" -> Some(.Color::rgbaInt(147, 112, 219))
+  | "mediumseagreen" -> Some(.Color::rgbaInt(60, 179, 113))
+  | "mediumslateblue" -> Some(.Color::rgbaInt(123, 104, 238))
+  | "mediumspringgreen" -> Some(.Color::rgbaInt(0, 250, 154))
+  | "mediumturquoise" -> Some(.Color::rgbaInt(72, 209, 204))
+  | "mediumvioletred" -> Some(.Color::rgbaInt(199, 21, 133))
+  | "midnightblue" -> Some(.Color::rgbaInt(25, 25, 112))
+  | "mintcream" -> Some(.Color::rgbaInt(245, 255, 250))
+  | "mistyrose" -> Some(.Color::rgbaInt(255, 228, 225))
+  | "moccasin" -> Some(.Color::rgbaInt(255, 228, 181))
+  | "navajowhite" -> Some(.Color::rgbaInt(255, 222, 173))
+  | "navy" -> Some(.Color::rgbaInt(0, 0, 128))
+  | "oldlace" -> Some(.Color::rgbaInt(253, 245, 230))
+  | "olive" -> Some(.Color::rgbaInt(128, 128, 0))
+  | "olivedrab" -> Some(.Color::rgbaInt(107, 142, 35))
+  | "orange" -> Some(.Color::rgbaInt(255, 165, 0))
+  | "orangered" -> Some(.Color::rgbaInt(255, 69, 0))
+  | "orchid" -> Some(.Color::rgbaInt(218, 112, 214))
+  | "palegoldenrod" -> Some(.Color::rgbaInt(238, 232, 170))
+  | "palegreen" -> Some(.Color::rgbaInt(152, 251, 152))
+  | "paleturquoise" -> Some(.Color::rgbaInt(175, 238, 238))
+  | "palevioletred" -> Some(.Color::rgbaInt(219, 112, 147))
+  | "papayawhip" -> Some(.Color::rgbaInt(255, 239, 213))
+  | "peachpuff" -> Some(.Color::rgbaInt(255, 218, 185))
+  | "peru" -> Some(.Color::rgbaInt(205, 133, 63))
+  | "pink" -> Some(.Color::rgbaInt(255, 192, 203))
+  | "plum" -> Some(.Color::rgbaInt(221, 160, 221))
+  | "powderblue" -> Some(.Color::rgbaInt(176, 224, 230))
+  | "purple" -> Some(.Color::rgbaInt(128, 0, 128))
+  | "rebeccapurple" -> Some(.Color::rgbaInt(102, 51, 153))
+  | "red" -> Some(.Color::rgbaInt(255, 0, 0))
+  | "rosybrown" -> Some(.Color::rgbaInt(188, 143, 143))
+  | "royalblue" -> Some(.Color::rgbaInt(65, 105, 225))
+  | "saddlebrown" -> Some(.Color::rgbaInt(139, 69, 19))
+  | "salmon" -> Some(.Color::rgbaInt(250, 128, 114))
+  | "sandybrown" -> Some(.Color::rgbaInt(244, 164, 96))
+  | "seagreen" -> Some(.Color::rgbaInt(46, 139, 87))
+  | "seashell" -> Some(.Color::rgbaInt(255, 245, 238))
+  | "sienna" -> Some(.Color::rgbaInt(160, 82, 45))
+  | "silver" -> Some(.Color::rgbaInt(192, 192, 192))
+  | "skyblue" -> Some(.Color::rgbaInt(135, 206, 235))
+  | "slateblue" -> Some(.Color::rgbaInt(106, 90, 205))
+  | "slategray" | "slategrey" -> Some(.Color::rgbaInt(112, 128, 144))
+  | "snow" -> Some(.Color::rgbaInt(255, 250, 250))
+  | "springgreen" -> Some(.Color::rgbaInt(0, 255, 127))
+  | "steelblue" -> Some(.Color::rgbaInt(70, 130, 180))
+  | "tan" -> Some(.Color::rgbaInt(210, 180, 140))
+  | "teal" -> Some(.Color::rgbaInt(0, 128, 128))
+  | "thistle" -> Some(.Color::rgbaInt(216, 191, 216))
+  | "tomato" -> Some(.Color::rgbaInt(255, 99, 71))
+  | "turquoise" -> Some(.Color::rgbaInt(64, 224, 208))
+  | "violet" -> Some(.Color::rgbaInt(238, 130, 238))
+  | "wheat" -> Some(.Color::rgbaInt(245, 222, 179))
+  | "white" -> Some(.Color::rgbaInt(255, 255, 255))
+  | "whitesmoke" -> Some(.Color::rgbaInt(245, 245, 245))
+  | "yellow" -> Some(.Color::rgbaInt(255, 255, 0))
+  | "yellowgreen" -> Some(.Color::rgbaInt(154, 205, 50))
+  | "transparent" -> Some(Colors.transparent())
+  | _ -> None()
+  }
+}
+
+module end;

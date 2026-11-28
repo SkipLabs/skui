@@ -267,6 +267,10 @@ class FontStore private (
     this.glyphsHdl.maybeGet(context, key).map(g -> g.glyph)
   }
 
+  fun msdf(context: mutable SKStore.Context, key: MsdfKey): ?MsdfFile {
+    this.msdfsHdl.maybeGet(context, key)
+  }
+
   // Measures a single-line or multi-line (`\n`-separated) text string.
   // Falls back to an approximate size when the font family is not registered.
   fun measureText(
@@ -339,8 +343,14 @@ class FontStore private (
               );
               offset = Geometry.Offset(pen, y) + topLeft;
               if (g.isColor() && !msdf.layers.isEmpty()) {
-                for (layer in msdf.layers) {
+                for (layerIdx in Range(0, msdf.layers.size())) {
+                  layer = msdf.layers[layerIdx];
                   layerColor = layer.color.default(color);
+                  layerEffects = if (layerIdx == 0) {
+                    effects
+                  } else {
+                    Ui.TextEffects::none
+                  };
                   conv = MsdfFile::placeGlyph(
                     layer.place,
                     msdfKey.msdfSize,
@@ -357,7 +367,7 @@ class FontStore private (
                       msdfKey.pxRange,
                       0.0,
                       layerColor,
-                      effects,
+                      layerEffects,
                     ),
                   )
                 }

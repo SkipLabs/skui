@@ -63,6 +63,7 @@ class ResolvedStyle{
   iconSize: Float = 16.0,
   lineHeightFactor: Float = 1.2,
   effects: Ui.TextEffects = Ui.TextEffects::none,
+  textLayout: TextLayoutStyle = TextLayoutStyle::default,
 } extends SKStore.File {
   const empty: ResolvedStyle = ResolvedStyle{};
 }
@@ -349,6 +350,8 @@ class DefaultTextSkin() extends Skin {
     theme: Theme,
   ): ResolvedStyle {
     t = node as Text _;
+    lhf = theme.float(ThemeTokens::lineHeightFactor, 1.2);
+    spacing = t.lineSpacing.get(context).default(LineHeightScale(lhf));
     ResolvedStyle{
       color => t.color
         .get(context)
@@ -356,8 +359,17 @@ class DefaultTextSkin() extends Skin {
       font => Some(
         t.font.get(context).default(theme.font(ThemeTokens::bodyFont)),
       ),
-      lineHeightFactor => theme.float(ThemeTokens::lineHeightFactor, 1.2),
+      lineHeightFactor => lhf,
       effects => t.effects.get(context),
+      textLayout => TextLayoutStyle{
+        hAlign => t.hAlign.get(context),
+        vAlign => t.vAlign.get(context),
+        wrapping => t.wrapping.get(context),
+        overrun => t.overrun.get(context),
+        transform => t.transform.get(context),
+        lineSpacing => spacing,
+        decoration => t.decoration.get(context),
+      },
     }
   }
 
@@ -368,20 +380,33 @@ class DefaultTextSkin() extends Skin {
     _state: ElementState,
     _interaction: InteractionState,
     _theme: Theme,
-    _size: Geometry.Size,
+    size: Geometry.Size,
   ): Array<Ui.Drawable> {
     t = node as Text _;
     content = t.text.get(pctx.context);
     style.font match {
     | Some(spec) ->
-      pctx.fonts.paintText(
+      innerOrigin = style.padding.topLeft();
+      innerSize = style.padding.deflateSize(size);
+      maxW = if (innerSize.width > 0.0) innerSize.width else Float::inf;
+      shaped = shapeText(
         pctx.context,
-        pctx.support,
+        pctx.fonts,
         content,
         spec,
+        style.textLayout,
+        maxW,
+      );
+      paintShapedText(
+        pctx.context,
+        pctx.fonts,
+        pctx.support,
+        shaped,
+        spec,
         style.color,
-        Geometry.Offset::zero,
-        style.lineHeightFactor,
+        innerOrigin,
+        innerSize,
+        style.textLayout,
         style.effects,
       )
     | None() -> Array[]

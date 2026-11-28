@@ -101,13 +101,13 @@ Architecture decision:
 
 ## 2. Text Layout, Shaping & Styling (`Text`, `TextSupport`, `VText`)
 
-- [ ] **Wrapping**: `NoWrap`, `CharWrap`, `WordWrap(Separators)` with kerning-aware advances
-- [ ] **Overrun / Ellipsis**: `Visible`, `Leading` / `Center` / `Ending` reduction by character or by word, configurable `optEllipsis` (`'…'` or hard clip)
-- [ ] **Alignment & spacing**: horizontal (`Left`, `Center`, `Right`, `Justify`), vertical (`Top`, `Middle`, `Bottom`), `ScaledLineSpacing` & `ConstLineSpacing`
-- [ ] **Text transforms**: `Uppercase`, `Lowercase`, `UppercaseFirst`, `Capitalize`
-- [ ] **MSDF text effects (`TextEffects`)**: `TextOutline(color, width)` and `TextShadow(color, offset, blur)` with automatic `pxRange` expansion + multi-layer color glyphs
-- [ ] **Text decorations**: `underline`, `overline`, `lineThrough` (`Solid`, `Dashed`, `Dotted`, `Double`, `Wavy` — types existed in `framework/`, rendering was `todo()`)
-- [ ] **CSS color parser & lightness helpers**: 148 CSS named colors, `#RGB`/`#RRGGBB`, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `deriveColor`
+- [x] **Wrapping**: `TextNoWrap`, `TextCharWrap`, `TextWordWrap(TextSeparators)` with kerning-aware advances (`rui/src/TextLayout.sk`)
+- [x] **Overrun / Ellipsis**: `TextOverrunVisible`, `Leading` / `Center` / `Ending` reduction by character or by word, configurable `optEllipsis` (`'…'` or hard clip)
+- [x] **Alignment & spacing**: horizontal (`TextAlignLeft`, `TextAlignCenter`, `TextAlignRight`, `TextAlignJustify`), vertical (`TextVAlignTop`, `TextVAlignMiddle`, `TextVAlignBottom`), `LineHeightScale`, `ScaledLineSpacing` & `ConstLineSpacing`
+- [x] **Text transforms**: `TextUppercase`, `TextLowercase`, `TextUppercaseFirst`, `TextCapitalize`
+- [x] **MSDF text effects (`TextEffects`)**: `TextOutline(color, width)` and `TextShadow(color, offset, blur)` with automatic `pxRange` expansion + multi-layer color glyphs (effects applied once on layer 0)
+- [x] **Text decorations**: `underline`, `overline`, `lineThrough` (`DecorationSolid`, `DecorationDouble`, `DecorationDashed`, `DecorationDotted`, `DecorationWavy`)
+- [x] **CSS color parser & lightness helpers**: 148 CSS named colors, `#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`, `0x…`, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `calculateLightness` & `deriveColor`
 
 ---
 

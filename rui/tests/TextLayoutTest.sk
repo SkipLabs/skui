@@ -1,0 +1,318 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for PARITY.md section 2: wrapping, overrun/ellipsis, transforms,
+// alignment, line spacing, decorations, MSDF text effects, and CSS colors.
+
+@test
+fun textTransformsAndHardLineSplitting(): void {
+  T.expectEq(
+    RUi.applyTextTransform("hello world", RUi.NoTextTransform()),
+    "hello world",
+    "no transform",
+  );
+  T.expectEq(
+    RUi.applyTextTransform("hello world", RUi.TextUppercase()),
+    "HELLO WORLD",
+    "uppercase",
+  );
+  T.expectEq(
+    RUi.applyTextTransform("HeLLo WoRLd", RUi.TextLowercase()),
+    "hello world",
+    "lowercase",
+  );
+  T.expectEq(
+    RUi.applyTextTransform("hello world", RUi.TextUppercaseFirst()),
+    "Hello world",
+    "uppercase first",
+  );
+  T.expectEq(
+    RUi.applyTextTransform("hello world  skip", RUi.TextCapitalize()),
+    "Hello World  Skip",
+    "capitalize",
+  );
+  T.expectEq(
+    RUi.splitHardLines("a\nb\r\nc\rd\n"),
+    Array["a", "b", "c", "d", ""],
+    "splitHardLines preserves empty trailing line and handles CRLF/CR/LF",
+  );
+}
+
+@test
+fun textWrappingCharAndWordWithCustomSeparators(): void {
+  context = SKStore.Context::create{}.mclone();
+  fonts = RUi.FontStore::create(context, "wrap-test");
+  // Fallback metrics: size=10 -> 6px per char, so maxWidth=30 fits 5 chars.
+  spec = RUi.FontSpec{family => "missing", size => 10.0};
+
+  // WordWrap breaks at spaces; oversized word falls back to char wrap.
+  sWord = RUi.shapeText(
+    context,
+    fonts,
+    "one two three",
+    spec,
+    RUi.TextLayoutStyle{wrapping => RUi.TextWordWrap()},
+    42.0, // 7 chars
+  );
+  T.expectEq(
+    sWord.lines.map(l -> l.text),
+    Array["one two", "three"],
+    "word wrap splits cleanly between words",
+  );
+  T.expectEq(sWord.lines[0].hardBreak, false, "first line soft-wrapped");
+  T.expectEq(sWord.lines[1].hardBreak, true, "last line hard-broken");
+
+  // Custom separator ('/') breaks paths cleanly.
+  sPath = RUi.shapeText(
+    context,
+    fonts,
+    "src/rui/text",
+    spec,
+    RUi.TextLayoutStyle{
+      wrapping => RUi.TextWordWrap(RUi.TextSeparators(Array['/'], false)),
+    },
+    48.0, // 8 chars
+  );
+  T.expectEq(
+    sPath.lines.map(l -> l.text),
+    Array["src/rui", "text"],
+    "word wrap respects custom '/' separator",
+  );
+
+  // CharWrap splits strictly by width.
+  sChar = RUi.shapeText(
+    context,
+    fonts,
+    "abcdefgh",
+    spec,
+    RUi.TextLayoutStyle{wrapping => RUi.TextCharWrap()},
+    18.0, // 3 chars
+  );
+  T.expectEq(
+    sChar.lines.map(l -> l.text),
+    Array["abc", "def", "gh"],
+    "char wrap splits into 3-char chunks",
+  );
+}
+
+@test
+fun textOverrunCharAndWordEllipsisModes(): void {
+  context = SKStore.Context::create{}.mclone();
+  fonts = RUi.FontStore::create(context, "overrun-test");
+  // Fallback: size=10 -> 6px per char. maxWidth=36 fits 6 chars.
+  spec = RUi.FontSpec{family => "missing", size => 10.0};
+
+  sEnd = RUi.shapeText(
+    context,
+    fonts,
+    "abcdefghij",
+    spec,
+    RUi.TextLayoutStyle{overrun => RUi.TextOverrunEndingChar()},
+    36.0,
+  );
+  T.expectEq(sEnd.lines[0].text, "abcde…", "ending char ellipsis");
+
+  sLead = RUi.shapeText(
+    context,
+    fonts,
+    "abcdefghij",
+    spec,
+    RUi.TextLayoutStyle{overrun => RUi.TextOverrunLeadingChar()},
+    36.0,
+  );
+  T.expectEq(sLead.lines[0].text, "…fghij", "leading char ellipsis");
+
+  sCenter = RUi.shapeText(
+    context,
+    fonts,
+    "abcdefghij",
+    spec,
+    RUi.TextLayoutStyle{overrun => RUi.TextOverrunCenterChar()},
+    36.0,
+  );
+  T.expectEq(sCenter.lines[0].text, "abc…ij", "center char ellipsis");
+
+  // Hard clip with optEllipsis = None().
+  sClip = RUi.shapeText(
+    context,
+    fonts,
+    "abcdefghij",
+    spec,
+    RUi.TextLayoutStyle{overrun => RUi.TextOverrunEndingChar(None())},
+    24.0,
+  );
+  T.expectEq(sClip.lines[0].text, "abcd", "hard clip without ellipsis");
+
+  // Word-level ending overrun keeps whole words before ellipsis.
+  sWord = RUi.shapeText(
+    context,
+    fonts,
+    "alpha beta gamma",
+    spec,
+    RUi.TextLayoutStyle{overrun => RUi.TextOverrunEndingWord()},
+    72.0, // 12 chars
+  );
+  T.expectEq(sWord.lines[0].text, "alpha beta …", "ending word ellipsis");
+}
+
+@test
+fun textAlignmentLineSpacingDecorationsAndEffectsInPipeline(): void {
+  context = SKStore.Context::create{}.mclone();
+  fonts = RUi.FontStore::create(context, "styled-text");
+  fonts.registerBytes(context, "sans", SKIP_SKUIFontTestsRes.liberationBin());
+
+  effects = Ui.TextEffects{
+    optOutline => Some(Ui.TextOutline(Colors.black(), 2.0)),
+    optShadow => Some(
+      Ui.TextShadow(Colors.gray(), Geometry.Offset(1.0, 2.0), 1.5),
+    ),
+  };
+  dec = RUi.TextDecoration{
+    line => RUi.TextDecorationLine::underline.or(
+      RUi.TextDecorationLine::lineThrough,
+    ),
+    style => RUi.DecorationDashed(),
+    color => Some(Colors.red()),
+    thickness => Some(2.0),
+  };
+
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("box"),
+        constraints => RUi.Const(RUi.BoxConstraints::tight(200.0, 120.0)),
+        child => RUi.Const(
+          RUi.Text{
+            key => Some("txt"),
+            text => RUi.Const("hi there"),
+            font => RUi.Const(
+              Some(
+                RUi.FontSpec{family => "sans", size => 16.0, msdfSize => 32.0},
+              ),
+            ),
+            color => RUi.Const(Some(Colors.blue())),
+            hAlign => RUi.Const(RUi.TextAlignRight()),
+            vAlign => RUi.Const(RUi.TextVAlignBottom()),
+            transform => RUi.Const(RUi.TextUppercase()),
+            lineSpacing => RUi.Const(Some(RUi.ConstLineSpacing(6.0))),
+            decoration => RUi.Const(dec),
+            effects => RUi.Const(effects),
+          },
+        ),
+      },
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(240.0, 160.0),
+    MockSupport(),
+    "styled-text",
+    None(),
+    Some(fonts),
+  );
+  context.update();
+
+  list = pipe.drawList(context);
+  msdfDrawables = mutable Vector<MockDrawable>[];
+  rectDrawables = mutable Vector<MockDrawable>[];
+  for (entry in list) {
+    d = entry.drawable as MockDrawable _;
+    if (d.kind == "msdf") msdfDrawables.push(d);
+    if (d.kind == "rect") rectDrawables.push(d)
+  };
+  // "HI THERE" has 7 non-space glyphs + space (8 chars total; space may have no path).
+  T.expectEq(msdfDrawables.size() >= 7, true, "glyph drawables emitted");
+  // Right-aligned inside 200px box -> first glyph starts well right of x=0.
+  T.expectEq(
+    msdfDrawables[0].offset.dx > 80.0,
+    true,
+    "right-aligned glyphs pushed right",
+  );
+  // Bottom-aligned inside 120px box -> glyphs placed near bottom.
+  T.expectEq(
+    msdfDrawables[0].offset.dy > 80.0,
+    true,
+    "bottom-aligned glyphs pushed down",
+  );
+  // Dashed underline + dashed line-through emit multiple red rect segments.
+  T.expectEq(
+    rectDrawables.size() >= 4,
+    true,
+    "dashed underline + line-through emitted",
+  );
+  T.expectEq(rectDrawables[0].color, Colors.red(), "decoration color");
+
+  // Verify pxRange expanded automatically for outline + shadow effects.
+  mk = RUi.MsdfKey::forSpec(
+    RUi.FontSpec{family => "sans", size => 16.0, msdfSize => 32.0},
+    'H',
+    effects,
+  );
+  T.expectEq(mk.pxRange > RUi.defaultPxRange, true, "pxRange expanded for fx");
+}
+
+@test
+fun cssColorParsingAndDeriveColor(): void {
+  T.expectEq(
+    RUi.parseColor("rebeccapurple"),
+    Some(.Color::rgbaInt(102, 51, 153)),
+    "named CSS color",
+  );
+  T.expectEq(
+    RUi.parseColor("TRANSPARENT"),
+    Some(Colors.transparent()),
+    "transparent case-insensitive",
+  );
+  T.expectEq(
+    RUi.parseColor("#f0a"),
+    Some(.Color::rgbaInt(255, 0, 170)),
+    "#RGB shorthand",
+  );
+  T.expectEq(
+    RUi.parseColor("#11223380"),
+    Some(.Color::rgbaInt(0x11, 0x22, 0x33, 0x80)),
+    "#RRGGBBAA",
+  );
+  T.expectEq(
+    RUi.parseColor("0x204060"),
+    Some(.Color::rgbaInt(0x20, 0x40, 0x60)),
+    "0xRRGGBB",
+  );
+  T.expectEq(
+    RUi.parseColor("rgba(10, 20, 30, 0.5)"),
+    Some(.Color::rgbaInt(10, 20, 30, 128)),
+    "rgba()",
+  );
+  T.expectEq(
+    RUi.parseColor("rgb(100% 0% 50% / 50%)"),
+    Some(.Color::rgbaInt(255, 0, 128, 128)),
+    "CSS Color 4 rgb(space / alpha)",
+  );
+  // hsl(0deg, 100%, 50%) == pure red.
+  T.expectEq(
+    RUi.parseColor("hsl(0deg, 100%, 50%)"),
+    Some(.Color::rgbaInt(255, 0, 0)),
+    "hsl()",
+  );
+  T.expectEq(RUi.parseColor("not-a-color"), None(), "invalid returns None");
+
+  base = .Color::rgbaInt(80, 100, 160);
+  lighter = RUi.deriveColor(base, 0.4);
+  darker = RUi.deriveColor(base, -0.4);
+  T.expectEq(
+    RUi.calculateLightness(lighter) > RUi.calculateLightness(base),
+    true,
+    "deriveColor(+0.4) is lighter",
+  );
+  T.expectEq(
+    RUi.calculateLightness(darker) < RUi.calculateLightness(base),
+    true,
+    "deriveColor(-0.4) is darker",
+  );
+}
+
+module end;
