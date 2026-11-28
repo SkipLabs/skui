@@ -27,6 +27,8 @@ base class SemanticRole uses Hashable, Equality, Show {
   | RoleDialog()
   | RoleRegion()
   | RoleScrollArea()
+  | RoleSlider()
+  | RoleTextField()
 
   fun toString(): String
   | RoleNone() -> "none"
@@ -41,6 +43,8 @@ base class SemanticRole uses Hashable, Equality, Show {
   | RoleDialog() -> "dialog"
   | RoleRegion() -> "region"
   | RoleScrollArea() -> "region"
+  | RoleSlider() -> "slider"
+  | RoleTextField() -> "textbox"
 
   fun ariaRole(): ?String
   | RoleNone() -> None()
@@ -54,18 +58,26 @@ base class SemanticAction uses Hashable, Equality, Show {
   | ActionToggle()
   | ActionFocus()
   | ActionScrollBy(dx: Float, dy: Float)
+  | ActionIncrement()
+  | ActionDecrement()
+  | ActionSetValue(text: String)
 
   fun toString(): String
   | ActionPress() -> "press"
   | ActionToggle() -> "toggle"
   | ActionFocus() -> "focus"
   | ActionScrollBy(dx, dy) -> `scroll(${dx},${dy})`
+  | ActionIncrement() -> "increment"
+  | ActionDecrement() -> "decrement"
+  | ActionSetValue(_) -> "set-value"
 
   static fun fromName(name: String): ?SemanticAction {
     name match {
     | "press" -> Some(ActionPress())
     | "toggle" -> Some(ActionToggle())
     | "focus" -> Some(ActionFocus())
+    | "increment" -> Some(ActionIncrement())
+    | "decrement" -> Some(ActionDecrement())
     | _ -> None()
     }
   }
@@ -229,6 +241,11 @@ fun parseAriaAction(payload: String): ?Event {
       | _ -> 0.0
       };
       Some(ActionScrollBy(dx, dy))
+    | Some(JSON.String("set-value")) ->
+      fields.maybeGet("value") match {
+      | Some(JSON.String(v)) -> Some(ActionSetValue(v))
+      | _ -> None()
+      }
     | Some(JSON.String(name)) -> SemanticAction::fromName(name)
     | _ -> None()
     };
@@ -286,6 +303,62 @@ fun computeSemantics(
       } else {
         Array[]
       },
+      rect,
+    }
+  | Slider{label, value, min, max, enabled} ->
+    isEnabled = enabled.get(context);
+    v = resolveSliderValue(
+      context,
+      value,
+      state,
+      min.get(context),
+      max.get(context),
+    );
+    SemanticsInfo{
+      id => element.id,
+      role => RoleSlider(),
+      label => label.get(context),
+      value => Some(v.toString()),
+      disabled => !isEnabled,
+      focused,
+      focusable => isEnabled,
+      actions => if (isEnabled) {
+        Array[ActionIncrement(), ActionDecrement(), ActionFocus()]
+      } else {
+        Array[]
+      },
+      rect,
+    }
+  | Input{label, text, enabled} ->
+    isEnabled = enabled.get(context);
+    v = resolveInputText(context, text, state);
+    SemanticsInfo{
+      id => element.id,
+      role => RoleTextField(),
+      label => label.get(context),
+      value => Some(v),
+      disabled => !isEnabled,
+      focused,
+      focusable => isEnabled,
+      actions => if (isEnabled) {
+        Array[ActionSetValue(v), ActionFocus()]
+      } else {
+        Array[]
+      },
+      rect,
+    }
+  | TextEditor{label, buffer, enabled} ->
+    isEnabled = enabled.get(context);
+    linesCount = buffer.lineCount(context);
+    SemanticsInfo{
+      id => element.id,
+      role => RoleTextField(),
+      label => label.get(context),
+      value => Some(`${linesCount} lines`),
+      disabled => !isEnabled,
+      focused,
+      focusable => isEnabled,
+      actions => if (isEnabled) Array[ActionFocus()] else Array[],
       rect,
     }
   | Text{text} ->
@@ -480,6 +553,72 @@ fun unsafeResolveToggleChecked(
   | Const(initial) ->
     state match {
     | ToggleState(_, v) -> v
+    | _ -> initial
+    }
+  }
+}
+
+fun resolveSliderValue(
+  context: mutable SKStore.Context,
+  value: Value<Float>,
+  state: ElementState,
+  minVal: Float,
+  maxVal: Float,
+): Float {
+  raw = value match {
+  | Bound(prop) -> prop.get(context)
+  | Const(initial) ->
+    state match {
+    | SliderState(_, v) -> v
+    | _ -> initial
+    }
+  };
+  Math.clamp(raw, minVal, Math.max(minVal, maxVal))
+}
+
+fun unsafeResolveSliderValue(
+  context: readonly SKStore.Context,
+  value: Value<Float>,
+  state: ElementState,
+  minVal: Float,
+  maxVal: Float,
+): Float {
+  raw = value match {
+  | Bound(prop) -> prop.unsafeGet(context)
+  | Const(initial) ->
+    state match {
+    | SliderState(_, v) -> v
+    | _ -> initial
+    }
+  };
+  Math.clamp(raw, minVal, Math.max(minVal, maxVal))
+}
+
+fun resolveInputText(
+  context: mutable SKStore.Context,
+  text: Value<String>,
+  state: ElementState,
+): String {
+  text match {
+  | Bound(prop) -> prop.get(context)
+  | Const(initial) ->
+    state match {
+    | InputState(s, _, _) -> s
+    | _ -> initial
+    }
+  }
+}
+
+fun unsafeResolveInputText(
+  context: readonly SKStore.Context,
+  text: Value<String>,
+  state: ElementState,
+): String {
+  text match {
+  | Bound(prop) -> prop.unsafeGet(context)
+  | Const(initial) ->
+    state match {
+    | InputState(s, _, _) -> s
     | _ -> initial
     }
   }
