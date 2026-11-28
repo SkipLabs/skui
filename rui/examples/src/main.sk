@@ -20,6 +20,20 @@ const demoSurfaces: Int = 2;
 fun main(): void {
   command = Cli.Command("ruidemo")
     .about("Interactive examples for RUi (Reactive UI)")
+    .arg(
+      Cli.Arg::int("width")
+        .long("width")
+        .default(0)
+        .global()
+        .about("Logical window width (0 = fit display)"),
+    )
+    .arg(
+      Cli.Arg::int("height")
+        .long("height")
+        .default(0)
+        .global()
+        .about("Logical window height (0 = fit display)"),
+    )
     .subcommand(
       Cli.Command("showcase").about(
         "Buttons, toggles, theme switch, lit surface, scroll list and overlay",
@@ -37,10 +51,12 @@ fun main(): void {
     )
     .help();
   args = command.parseArgs();
+  w = args.getInt("width");
+  h = args.getInt("height");
   args.maybeGetSubcommand() match {
-  | Some("showcase") -> run(demoShowcase, 920, 640, "RUi — Showcase")
-  | Some("list") -> run(demoList, 720, 560, "RUi — Virtualized LazyList")
-  | Some("surfaces") -> run(demoSurfaces, 860, 580, "RUi — Lit Surfaces")
+  | Some("showcase") -> run(demoShowcase, w, h, "RUi — Showcase")
+  | Some("list") -> run(demoList, w, h, "RUi — Virtualized LazyList")
+  | Some("surfaces") -> run(demoSurfaces, w, h, "RUi — Lit Surfaces")
   | _ -> print_string(Cli.usage(args.cmd, true))
   }
 }
@@ -285,243 +301,228 @@ fun buildShowcase(
     ),
   };
 
-  // Left card: Lit bevelled custom surface + status text.
-  leftCard = RUi.Constrained{
+  // Left card: Lit bevelled custom surface + status text (responsive flex).
+  leftCard = RUi.Stack{
     key => Some("left-card"),
-    constraints => RUi.Const(RUi.BoxConstraints::tight(360.0, 380.0)),
-    child => RUi.Const(
-      RUi.Stack{
-        fit => RUi.Const(RUi.StackExpand()),
-        items => RUi.Const(
-          RUi.NodeList::fromArray(
-            Array[
-              RUi.Shape{
-                key => Some("card-bg"),
-                kind => RUi.Const(RUi.RoundedRectShape(14.0)),
-                color => RUi.Bound(cardColorProp),
-                border => RUi.Const(
-                  Some(Ui.Border(.Color::rgbaInt(148, 163, 184, 120), 1.0)),
+    parentData => Some(RUi.FlexData{flex => 2}),
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Shape{
+            key => Some("card-bg"),
+            kind => RUi.Const(RUi.RoundedRectShape(14.0)),
+            color => RUi.Bound(cardColorProp),
+            border => RUi.Const(
+              Some(Ui.Border(.Color::rgbaInt(148, 163, 184, 120), 1.0)),
+            ),
+          },
+          RUi.Padding{
+            key => Some("card-pad"),
+            insets => RUi.Const(Geometry.Insets::all(20.0)),
+            child => RUi.Const(
+              RUi.Flex{
+                direction => RUi.Const(Ui.VerticalAxis()),
+                crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+                gap => RUi.Const(16.0),
+                items => RUi.Const(
+                  RUi.NodeList::fromArray(
+                    Array[
+                      RUi.Text{
+                        key => Some("sec1"),
+                        text => RUi.Const("Lit Material Surface"),
+                        font => RUi.Const(
+                          Some(
+                            RUi.FontSpec{
+                              family => "bold",
+                              size => 16.0,
+                              msdfSize => 32.0,
+                            },
+                          ),
+                        ),
+                      },
+                      RUi.Surface{
+                        key => Some("lit-panel"),
+                        parentData => Some(RUi.FlexData{flex => 3}),
+                        material => RUi.Const(mat),
+                        uniforms => RUi.Const(
+                          Map[
+                            "u_baseColor" => Ui.UColor(
+                              .Color::rgbaInt(59, 130, 246),
+                            ),
+                            "u_radius" => Ui.UFloat(18.0),
+                            "u_bevel" => Ui.UFloat(14.0),
+                            "u_shininess" => Ui.UFloat(28.0),
+                          ],
+                        ),
+                      },
+                      RUi.Surface{
+                        key => Some("lit-panel2"),
+                        parentData => Some(RUi.FlexData{flex => 2}),
+                        material => RUi.Const(mat),
+                        uniforms => RUi.Const(
+                          Map[
+                            "u_baseColor" => Ui.UColor(
+                              .Color::rgbaInt(16, 185, 129),
+                            ),
+                            "u_radius" => Ui.UFloat(24.0),
+                            "u_bevel" => Ui.UFloat(16.0),
+                            "u_shininess" => Ui.UFloat(18.0),
+                          ],
+                        ),
+                      },
+                      RUi.Text{
+                        key => Some("status"),
+                        text => RUi.Bound(statusProp),
+                      },
+                    ],
+                  ),
                 ),
               },
-              RUi.Padding{
-                key => Some("card-pad"),
-                insets => RUi.Const(Geometry.Insets::all(20.0)),
-                child => RUi.Const(
-                  RUi.Flex{
-                    direction => RUi.Const(Ui.VerticalAxis()),
-                    crossAxisAlignment => RUi.Const(RUi.CrossStart()),
-                    gap => RUi.Const(16.0),
-                    items => RUi.Const(
-                      RUi.NodeList::fromArray(
-                        Array[
-                          RUi.Text{
-                            key => Some("sec1"),
-                            text => RUi.Const("Lit Material Surface"),
-                            font => RUi.Const(
-                              Some(
-                                RUi.FontSpec{
-                                  family => "bold",
-                                  size => 16.0,
-                                  msdfSize => 32.0,
-                                },
-                              ),
-                            ),
-                          },
-                          RUi.Surface{
-                            key => Some("lit-panel"),
-                            material => RUi.Const(mat),
-                            uniforms => RUi.Const(
-                              Map[
-                                "u_baseColor" => Ui.UColor(
-                                  .Color::rgbaInt(59, 130, 246),
-                                ),
-                                "u_radius" => Ui.UFloat(18.0),
-                                "u_bevel" => Ui.UFloat(14.0),
-                                "u_shininess" => Ui.UFloat(28.0),
-                              ],
-                            ),
-                            preferredSize => RUi.Const(
-                              Geometry.Size(320.0, 120.0),
-                            ),
-                          },
-                          RUi.Surface{
-                            key => Some("lit-panel2"),
-                            material => RUi.Const(mat),
-                            uniforms => RUi.Const(
-                              Map[
-                                "u_baseColor" => Ui.UColor(
-                                  .Color::rgbaInt(16, 185, 129),
-                                ),
-                                "u_radius" => Ui.UFloat(24.0),
-                                "u_bevel" => Ui.UFloat(16.0),
-                                "u_shininess" => Ui.UFloat(18.0),
-                              ],
-                            ),
-                            preferredSize => RUi.Const(
-                              Geometry.Size(320.0, 90.0),
-                            ),
-                          },
-                          RUi.Text{
-                            key => Some("status"),
-                            text => RUi.Bound(statusProp),
-                          },
-                        ],
-                      ),
-                    ),
-                  },
-                ),
-              },
-            ],
-          ),
-        ),
-      },
+            ),
+          },
+        ],
+      ),
     ),
   };
 
   // Right card: 200-row virtualized LazyList clipped by a rounded Scroll.
-  rightCard = RUi.Constrained{
+  rightCard = RUi.Stack{
     key => Some("right-card"),
-    constraints => RUi.Const(RUi.BoxConstraints::tight(480.0, 380.0)),
-    child => RUi.Const(
-      RUi.Stack{
-        fit => RUi.Const(RUi.StackExpand()),
-        items => RUi.Const(
-          RUi.NodeList::fromArray(
-            Array[
-              RUi.Shape{
-                key => Some("list-bg"),
-                kind => RUi.Const(RUi.RoundedRectShape(14.0)),
-                color => RUi.Bound(cardColorProp),
-                border => RUi.Const(
-                  Some(Ui.Border(.Color::rgbaInt(148, 163, 184, 120), 1.0)),
-                ),
-              },
-              RUi.Padding{
-                key => Some("list-pad"),
-                insets => RUi.Const(Geometry.Insets::all(16.0)),
-                child => RUi.Const(
-                  RUi.Flex{
-                    direction => RUi.Const(Ui.VerticalAxis()),
-                    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
-                    gap => RUi.Const(10.0),
-                    items => RUi.Const(
-                      RUi.NodeList::fromArray(
-                        Array[
-                          RUi.Text{
-                            key => Some("list-title"),
-                            text => RUi.Const(
-                              "Scrollable LazyList (200 rows, rounded shader clip)",
-                            ),
-                            font => RUi.Const(
-                              Some(
-                                RUi.FontSpec{
-                                  family => "bold",
-                                  size => 15.0,
-                                  msdfSize => 32.0,
-                                },
-                              ),
-                            ),
-                          },
-                          RUi.Scroll{
-                            key => Some("scroll"),
-                            parentData => Some(RUi.FlexData{flex => 1}),
-                            axis => RUi.Const(Ui.VerticalAxis()),
-                            radius => RUi.Const(12.0),
-                            pageSize => RUi.Const(200.0),
-                            child => RUi.Const(
-                              RUi.LazyList{
-                                key => Some("lazy"),
-                                itemCount => RUi.Const(200),
-                                itemExtent => RUi.Const(42.0),
-                                gap => RUi.Const(6.0),
-                                itemBuilder => (_ctx, i) ~> {
-                                  rowBg = if (i % 2 == 0) {
-                                    .Color::rgbaInt(59, 130, 246, 36)
-                                  } else {
-                                    .Color::rgbaInt(148, 163, 184, 30)
-                                  };
-                                  RUi.Stack{
-                                    key => Some(`row-${i}`),
-                                    fit => RUi.Const(RUi.StackExpand()),
-                                    items => RUi.Const(
-                                      RUi.NodeList::fromArray(
-                                        Array[
-                                          RUi.Shape{
-                                            key => Some("rbg"),
-                                            kind => RUi.Const(
-                                              RUi.RoundedRectShape(8.0),
+    parentData => Some(RUi.FlexData{flex => 3}),
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Shape{
+            key => Some("list-bg"),
+            kind => RUi.Const(RUi.RoundedRectShape(14.0)),
+            color => RUi.Bound(cardColorProp),
+            border => RUi.Const(
+              Some(Ui.Border(.Color::rgbaInt(148, 163, 184, 120), 1.0)),
+            ),
+          },
+          RUi.Padding{
+            key => Some("list-pad"),
+            insets => RUi.Const(Geometry.Insets::all(16.0)),
+            child => RUi.Const(
+              RUi.Flex{
+                direction => RUi.Const(Ui.VerticalAxis()),
+                crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+                gap => RUi.Const(10.0),
+                items => RUi.Const(
+                  RUi.NodeList::fromArray(
+                    Array[
+                      RUi.Text{
+                        key => Some("list-title"),
+                        text => RUi.Const(
+                          "Scrollable LazyList (200 rows, rounded shader clip)",
+                        ),
+                        font => RUi.Const(
+                          Some(
+                            RUi.FontSpec{
+                              family => "bold",
+                              size => 15.0,
+                              msdfSize => 32.0,
+                            },
+                          ),
+                        ),
+                      },
+                      RUi.Scroll{
+                        key => Some("scroll"),
+                        parentData => Some(RUi.FlexData{flex => 1}),
+                        axis => RUi.Const(Ui.VerticalAxis()),
+                        radius => RUi.Const(12.0),
+                        pageSize => RUi.Const(200.0),
+                        child => RUi.Const(
+                          RUi.LazyList{
+                            key => Some("lazy"),
+                            itemCount => RUi.Const(200),
+                            itemExtent => RUi.Const(42.0),
+                            gap => RUi.Const(6.0),
+                            itemBuilder => (_ctx, i) ~> {
+                              rowBg = if (i % 2 == 0) {
+                                .Color::rgbaInt(59, 130, 246, 36)
+                              } else {
+                                .Color::rgbaInt(148, 163, 184, 30)
+                              };
+                              RUi.Stack{
+                                key => Some(`row-${i}`),
+                                fit => RUi.Const(RUi.StackExpand()),
+                                items => RUi.Const(
+                                  RUi.NodeList::fromArray(
+                                    Array[
+                                      RUi.Shape{
+                                        key => Some("rbg"),
+                                        kind => RUi.Const(
+                                          RUi.RoundedRectShape(8.0),
+                                        ),
+                                        color => RUi.Const(rowBg),
+                                      },
+                                      RUi.Padding{
+                                        key => Some("rpad"),
+                                        insets => RUi.Const(
+                                          Geometry.Insets::fromLTRB(
+                                            12.0,
+                                            6.0,
+                                            12.0,
+                                            6.0,
+                                          ),
+                                        ),
+                                        child => RUi.Const(
+                                          RUi.Flex{
+                                            direction => RUi.Const(
+                                              Ui.HorizontalAxis(),
                                             ),
-                                            color => RUi.Const(rowBg),
-                                          },
-                                          RUi.Padding{
-                                            key => Some("rpad"),
-                                            insets => RUi.Const(
-                                              Geometry.Insets::fromLTRB(
-                                                12.0,
-                                                6.0,
-                                                12.0,
-                                                6.0,
+                                            mainAxisAlignment => RUi.Const(
+                                              RUi.MainSpaceBetween(),
+                                            ),
+                                            crossAxisAlignment => RUi.Const(
+                                              RUi.CrossCenter(),
+                                            ),
+                                            items => RUi.Const(
+                                              RUi.NodeList::fromArray(
+                                                Array[
+                                                  RUi.Text{
+                                                    key => Some("lbl"),
+                                                    text => RUi.Const(
+                                                      `Virtualized Item #${i +
+                                                        1}`,
+                                                    ),
+                                                  },
+                                                  RUi.Button{
+                                                    key => Some("pick"),
+                                                    text => RUi.Const("Pick"),
+                                                    onPress => Some(ctx ~> {
+                                                      statusProp.set(
+                                                        ctx,
+                                                        `Picked row #${i + 1}`,
+                                                      );
+                                                      ctx.update()
+                                                    }),
+                                                  },
+                                                ],
                                               ),
                                             ),
-                                            child => RUi.Const(
-                                              RUi.Flex{
-                                                direction => RUi.Const(
-                                                  Ui.HorizontalAxis(),
-                                                ),
-                                                mainAxisAlignment => RUi.Const(
-                                                  RUi.MainSpaceBetween(),
-                                                ),
-                                                crossAxisAlignment => RUi.Const(
-                                                  RUi.CrossCenter(),
-                                                ),
-                                                items => RUi.Const(
-                                                  RUi.NodeList::fromArray(
-                                                    Array[
-                                                      RUi.Text{
-                                                        key => Some("lbl"),
-                                                        text => RUi.Const(
-                                                          `Virtualized Item #${i +
-                                                            1}`,
-                                                        ),
-                                                      },
-                                                      RUi.Button{
-                                                        key => Some("pick"),
-                                                        text => RUi.Const(
-                                                          "Pick",
-                                                        ),
-                                                        onPress => Some(ctx ~> {
-                                                          statusProp.set(
-                                                            ctx,
-                                                            `Picked row #${i +
-                                                              1}`,
-                                                          );
-                                                          ctx.update()
-                                                        }),
-                                                      },
-                                                    ],
-                                                  ),
-                                                ),
-                                              },
-                                            ),
                                           },
-                                        ],
-                                      ),
-                                    ),
-                                  }
-                                },
-                              },
-                            ),
+                                        ),
+                                      },
+                                    ],
+                                  ),
+                                ),
+                              }
+                            },
                           },
-                        ],
-                      ),
-                    ),
-                  },
+                        ),
+                      },
+                    ],
+                  ),
                 ),
               },
-            ],
-          ),
-        ),
-      },
+            ),
+          },
+        ],
+      ),
     ),
   };
 
@@ -540,7 +541,7 @@ fun buildShowcase(
                 child => RUi.Const(
                   RUi.Flex{
                     direction => RUi.Const(Ui.VerticalAxis()),
-                    crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
                     gap => RUi.Const(18.0),
                     items => RUi.Const(
                       RUi.NodeList::fromArray(
@@ -549,8 +550,9 @@ fun buildShowcase(
                           actionsRow,
                           RUi.Flex{
                             key => Some("body"),
+                            parentData => Some(RUi.FlexData{flex => 1}),
                             direction => RUi.Const(Ui.HorizontalAxis()),
-                            crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+                            crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
                             gap => RUi.Const(20.0),
                             items => RUi.Const(
                               RUi.NodeList::fromArray(
@@ -716,7 +718,7 @@ fun buildSurfacesDemo(
                 child => RUi.Const(
                   RUi.Flex{
                     direction => RUi.Const(Ui.VerticalAxis()),
-                    crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
                     gap => RUi.Const(22.0),
                     items => RUi.Const(
                       RUi.NodeList::fromArray(
@@ -759,13 +761,16 @@ fun buildSurfacesDemo(
                           },
                           RUi.Flex{
                             key => Some("row1"),
+                            parentData => Some(RUi.FlexData{flex => 1}),
                             direction => RUi.Const(Ui.HorizontalAxis()),
+                            crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
                             gap => RUi.Const(24.0),
                             items => RUi.Const(
                               RUi.NodeList::fromArray(
                                 Array[
                                   RUi.Surface{
                                     key => Some("s1"),
+                                    parentData => Some(RUi.FlexData{flex => 1}),
                                     material => RUi.Const(mat),
                                     uniforms => RUi.Const(
                                       Map[
@@ -777,12 +782,10 @@ fun buildSurfacesDemo(
                                         "u_shininess" => Ui.UFloat(32.0),
                                       ],
                                     ),
-                                    preferredSize => RUi.Const(
-                                      Geometry.Size(370.0, 200.0),
-                                    ),
                                   },
                                   RUi.Surface{
                                     key => Some("s2"),
+                                    parentData => Some(RUi.FlexData{flex => 1}),
                                     material => RUi.Const(mat),
                                     uniforms => RUi.Const(
                                       Map[
@@ -794,9 +797,6 @@ fun buildSurfacesDemo(
                                         "u_shininess" => Ui.UFloat(48.0),
                                       ],
                                     ),
-                                    preferredSize => RUi.Const(
-                                      Geometry.Size(370.0, 200.0),
-                                    ),
                                   },
                                 ],
                               ),
@@ -804,6 +804,7 @@ fun buildSurfacesDemo(
                           },
                           RUi.Surface{
                             key => Some("s3"),
+                            parentData => Some(RUi.FlexData{flex => 1}),
                             material => RUi.Const(mat),
                             uniforms => RUi.Const(
                               Map[
@@ -814,9 +815,6 @@ fun buildSurfacesDemo(
                                 "u_bevel" => Ui.UFloat(14.0),
                                 "u_shininess" => Ui.UFloat(20.0),
                               ],
-                            ),
-                            preferredSize => RUi.Const(
-                              Geometry.Size(764.0, 180.0),
                             ),
                           },
                         ],
