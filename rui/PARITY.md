@@ -1,0 +1,181 @@
+# RUi Feature Parity Checklist (`framework/` & `engine/` → `rui/`)
+
+> Do **not** remove `framework/` or `engine/` until every item below is either implemented in `RUi` or explicitly marked dropped/deferred.
+>
+> Status legend:
+> - `[ ]` Missing or partial in `RUi`
+> - `[~]` Partial in `RUi` (see note)
+> - `[x]` Parity reached in `RUi`
+> - `[-]` Explicitly dropped / out of scope
+
+---
+
+## 0. Architecture: Invalidation Boundaries & Performance
+
+In `framework/`, viewports intentionally acted as **SKStore dependency boundaries** so state or geometry changes inside a bounded subtree did not cascade relayout/repaint to unrelated subtrees. In `RUi`, shader clipping replaces GL viewports for clipping, so dependency boundaries must be reintroduced as an explicit, independent mechanism:
+
+- [ ] **Layout & paint invalidation boundaries**: explicit boundary nodes (e.g. tight-constrained containers, `Scroll`, `Split`, `TabPane`, `Overlay`, `Monospace`) that decouple subtree relayout/repaint from parent/sibling SKStore keys without reintroducing GL viewports.
+- [ ] **Local redraw / incremental draw updates**: avoid rebuilding unaffected drawables or layout subtrees when a localized control changes (e.g. typing in an `Input`, hovering a `Button`, moving a `Slider`).
+
+---
+
+## 1. Text Input & Code Editor
+
+### 1.1 `Input` (single-line)
+- [ ] **Input kinds (`UiInput.Kind`)**:
+  - [ ] `Password` (masking with `passChar` `'•'`, show/hide visibility icon, `Ctrl+H` toggle)
+  - [ ] `ASCII`
+  - [ ] `Integer(min, max)` (char filter + range validation messages)
+  - [ ] `Real` (char filter + float validation)
+  - [ ] `Hex`, `Octal`, `Binary`
+  - [ ] `Pattern(regex)` (anchored regex validation)
+  - [ ] `Custom(charFilter, validator)`
+- [ ] **Limits & validation status**:
+  - [ ] `maxChars` truncation + `visibleChars` preferred width sizing
+  - [ ] `Status` (`OK`, `Valid`, `Running`, `KO(level: Information|Warning|Error, msg)`) combining built-in validator and external `Status` prop, resetting external status on edit
+- [ ] **Visual anatomy & responsive degradation**:
+  - [ ] Top `label` + `placeholderAsLabel` (promotes placeholder to floating/top label when focused and non-empty)
+  - [ ] Leading `icon`, `prefix`, `suffix`, `clear` button (X), trailing action button (`fireIcon`)
+  - [ ] Bottom annex row: status icon + status message + character counter (`count / max`)
+  - [ ] Bottom underline accent (focused/unfocused/disabled/error color & thickness)
+  - [ ] Responsive hiding of icons/prefix/suffix/label/status when space is too small
+- [ ] **Alignment & internal scrolling**:
+  - [ ] `alignRight`
+  - [ ] Anchored horizontal scroll (`Left`/`Right`), mouse wheel horizontal scroll (`±2` chars), auto-scroll while dragging selection past bounds
+- [~] **Keyboard editing & composition**:
+  - [ ] Word/group movement & deletion (`Ctrl+Left/Right`, `Ctrl+Shift+Left/Right`, `Ctrl+Backspace/Delete`, `Ctrl+Shift+Backspace/Delete`)
+  - [ ] Case conversion (`Ctrl+U` uppercase, `Ctrl+Shift+U` lowercase)
+  - [ ] `Undo` / `Redo` history
+  - [ ] Clipboard `Copy` / `Cut` / `Paste` (copy/cut with empty selection operates on full text; paste filters chars by `Kind`)
+  - [ ] Key auto-repeat (`500ms` initial, `50ms` interval)
+  - [ ] Dead-key diacritic composition (`Diacritic` + `Unicode.combine`) & `Alt+digits` Unicode entry
+- [~] **Mouse & Drag-and-Drop**:
+  - [ ] Double-click (word/group), triple-click (line), `Shift+Click` (extend selection), click+drag selection
+  - [ ] Drag & Drop of selected text (`TrCopyOrMove`) with target validation and drop caret indicator (`Target` color)
+- [ ] **Lifecycle & states**:
+  - [ ] Caret blink timer (`500ms`, resets visible on movement)
+  - [ ] `editable` (read-only) vs `disabled`, `tooltip`
+  - [ ] `onAction` (`Enter` / `fireIcon`, blocked on error status) & `onFocusLost` callbacks
+
+### 1.2 `TextEditor` / `Monospace` (multi-line / code)
+- [ ] **Gutter & visual guides**:
+  - [ ] Line numbers gutter (auto width ≥ 3 digits, active line highlighted, toggleable)
+  - [ ] Column limit vertical ruler (`columnsLimit`)
+  - [ ] Active line highlight & hovered line highlight
+  - [ ] Visible whitespace (`·` for spaces, `―→` for tab expansion, toggleable)
+- [ ] **Syntax highlighting & Skip language**:
+  - [ ] Tokenizer/lexer (`KToken`, `KNumber` hex/bin/float, `KBracket`, `KWhiteSpace`, `KSymbol`)
+  - [ ] Multi-line block/bracket range scanner (`bracketsBuilder` / `bracketsChecker`)
+  - [ ] Built-in Skip highlighter (`code/Skip.sk`: keywords, built-in types, `//` and `/* */` comments, `'...'`/`"..."` strings, `` `...${...}` `` nested template strings)
+- [ ] **Indentation & line endings**:
+  - [ ] `Indentation` (`Space(n)` / `Tabulation(n)`) with display-column ↔ char-index tab-stop mapping
+  - [ ] `EndLine` (`CR`, `LF`, `CRLF`) preserved on Enter & serialization
+  - [ ] `Tab` / `Shift+Tab` indent & outdent (single line and multi-line selection)
+  - [ ] Focus traversal via `F2` / `Shift+F2` when editable (`Tab` reserved for indentation)
+- [~] **Advanced editing & persistence**:
+  - [ ] Patch-based `Undo` / `Redo`
+  - [ ] `Copy` / `Cut` / `Paste` (copy with empty selection copies current line)
+  - [ ] Line operations: `Ctrl+D` (duplicate selection/line), `Ctrl+T` (swap with previous line), `Ctrl+Shift+Up/Down` (move line), `Ctrl+U` / `Ctrl+Shift+U` (case)
+  - [ ] `Ctrl+G` Go-to-line dialog & viewport centering
+  - [ ] `StorePolicy` (`OnChange`, `OnSave` with `Ctrl+S`, `OnFocusLost`)
+  - [ ] Line-level diffing on external text updates (preserve line IDs / caret)
+- [~] **Mouse, scrolling, DnD & loading**:
+  - [ ] Double-click (word), triple-click (line), quadruple-click (all), multi-line drag selection
+  - [ ] Drag & Drop of selected text (`TrCopyOrMove` + drop caret indicator)
+  - [ ] Dual H/V overlay pill scrollbars + wheel (`±5` lines) + `Shift+wheel` (`±5` cols) + `PageUp` / `PageDown`
+  - [ ] Loading indicator while monospace font is loading
+
+---
+
+## 2. Text Layout, Shaping & Styling (`Text`, `TextSupport`, `VText`)
+
+- [ ] **Wrapping**: `NoWrap`, `CharWrap`, `WordWrap(Separators)` with kerning-aware advances
+- [ ] **Overrun / Ellipsis**: `Visible`, `Leading` / `Center` / `Ending` reduction by character or by word, configurable `optEllipsis` (`'…'` or hard clip)
+- [ ] **Alignment & spacing**: horizontal (`Left`, `Center`, `Right`, `Justify`), vertical (`Top`, `Middle`, `Bottom`), `ScaledLineSpacing` & `ConstLineSpacing`
+- [ ] **Text transforms**: `Uppercase`, `Lowercase`, `UppercaseFirst`, `Capitalize`
+- [ ] **MSDF text effects (`TextEffects`)**: `TextOutline(color, width)` and `TextShadow(color, offset, blur)` with automatic `pxRange` expansion + multi-layer color glyphs
+- [ ] **Text decorations**: `underline`, `overline`, `lineThrough` (`Solid`, `Dashed`, `Dotted`, `Double`, `Wavy` — types existed in `framework/`, rendering was `todo()`)
+- [ ] **CSS color parser & lightness helpers**: 148 CSS named colors, `#RGB`/`#RRGGBB`, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `deriveColor`
+
+---
+
+## 3. Composite Controls (`Tabs`, `Tree`, `Table`, `Dropdown`)
+
+### 3.1 `Tabs` / `Tab` / `TabsSc` / `TabPane`
+- [ ] **Modes & placement**: `Basic` and `Flat` modes; tab strip on all 4 sides (`Top`, `Bottom`, `Left`, `Right`); `iconOnTop` (auto-hidden when shrunk)
+- [ ] **Discriminant**: secondary disambiguation sub-label displayed automatically only when multiple tabs share the same translated label (e.g. same filename in different folders)
+- [ ] **Badge**: pill/dot badge on tabs with `optMaxCharCount` truncation + `"+"` suffix
+- [ ] **Close & Pin**: per-tab close `X` button (independent hover/focus/arm), `pinned` state (8×8 dot + separate `Splitted` pinned pane in scrollable mode), MRU active-tab history on close, auto-activate newly added tab
+- [ ] **Progress & Placeholder**: per-tab progress bar (determinate or `85ms` indeterminate), `TabPane` placeholder text & loading spinner when content is `None()`
+- [ ] **Scrollable tab bar (`TabsSc`)**: left/right scroll arrow buttons with press-and-hold auto-repeat (`500/50ms`), mouse wheel (`±1` tab), auto-scroll on focus and on drag near edges
+- [ ] **Actions & context menu**: trailing action icon buttons on the tab bar; context menu (`Pin`/`Unpin`, `Close`, `Close others`, `Close right`, `Close left`, `Close all`)
+- [ ] **Drag & Drop**: tab reordering with drop indicator and auto-pin/unpin across pinned boundary
+
+### 3.2 `Tree` / `TreeItem`
+- [ ] **Lazy child loading (`getItems`)**: load children on demand per expanded node
+- [~] **Selection**: `Single` and `Multiple` selection (`optMain`, `Shift` range selection, `Ctrl` toggle, `Ctrl+A`, auto-prune when items disappear)
+- [ ] **Full keyboard navigation**: Arrows, `Ctrl+Arrows` (move focus without changing selection), `Space`, `Home`/`End`, keyboard context menu
+- [~] **Item anatomy**: chevron, icon, **badge**, left-edge progress bar, tooltip, double-click to fire/expand
+- [ ] **Drag & Drop**: `DropBefore` / `DropAfter` / `DropIn`, cycle detection, `500ms` spring-loaded auto-expand on hover, edge auto-scroll
+- [~] **Virtualization & scrollbar**: uniform-height virtualization + overlay scrollbar (`±2` items per wheel tick)
+
+### 3.3 `Table`
+- [~] **Columns & cells**: `Fixed` / `Flex` / `Percent` column widths, zebra striping (`odd`/`even`), separators, `TableCell` (leading icon, aligned text, trailing action button, dual tooltips)
+- [ ] **Engine Table model** *(defined in `engine/controls/Table.sk`, `build` was `todo()`)*: column headers, sorting, row selection, checkboxes, `Pager` (paged data provider), placeholder
+
+### 3.4 `Dropdown` & Context Menus
+- [ ] **Nested submenus**: drill-down submenu navigation with `Back` header and per-path selection memory
+- [ ] **Aligned columns**: icon + label + keyboard **shortcut** column (shortcut auto-hidden when width is tight)
+- [ ] **Polish & positioning**: deduplicated separators, drop shadow, wheel scroll when overflowing, smart screen-edge flip, focus restore on close
+- [ ] **Triggers**: secondary mouse button (`Menued`) and `ContextMenu` key
+
+---
+
+## 4. Basic Controls & Overlays
+
+- [~] **`Button`**: 6 modes (`Basic`, `Raised` with shadow, `Stroked`, `Flat`, `Icon`, `Fab` + `mini` variants), 4 semantic kinds (`Regular`, `Primary`, `Accent`, `Warn`), multi-click count callback, tooltip, `HandCursor`, `Enter`/`Space`/`Esc`
+- [~] **`Toggle`**: 3 kinds (`Toggle`/switch, `Checkbox`, `Radio` which cannot uncheck itself), **tri-state `indeterminate`** prop, icon/text/tooltip
+- [~] **`Slider`**: **range mode (2 thumbs)**, vertical orientation, `small` variant, `Step(value, first)`, ticks, value callout bubble on hover/focus, wheel & `Shift+wheel`, accelerating key repeat
+- [ ] **`Split` / `Splitted`**: horizontal & vertical resizable split pane, `Separation` (`FromStart` / `FromEnd` / `Percent`, preserving mode on drag), resize cursor, static `Splitted` with max ratio
+- [~] **`ScrollPane` / `ScrollBar`**: H/V policies (`Always`, `AsNeeded`, `Never`, `Hidden`), dual overlay pill scrollbars shortening at corner, `negative` mode for dark surfaces, track jump + thumb drag, `Shift+wheel`, keyboard navigation (`Arrows`/`PgUp`/`PgDn`/`Home`/`End`)
+- [ ] **`Dialogs` / `Dialog`**: modal dialog stack (ID, visibility, focus save/restore), veil + card (`400..600px`), presets `Alert`, `Question` (`YesNo`, `AcceptDecline`, `AgreeDisagree`, `ConfirmDismiss`, `QCustom` with optional neutral button), `InputDialog` (validation disables confirm), layouts (`LeftRight`/`Rows`/`Stacked`/`FullScreen`), `Enter`/`Esc`
+- [ ] **`Tooltip`**: `500ms` hover delay, suppressed during drag, `24px` vertical offset, smart screen-edge flip, word wrap
+- [ ] **`Indicator`**: determinate progress indicator + `85ms` 8-step animated spinner
+- [ ] **`ImageView`**: reactive image / texture rendering with scaling
+
+---
+
+## 5. Layouts, Decorations, Units & Geometry
+
+- [ ] **Layouts**:
+  - [ ] `Wrap` (multi-run horizontal/vertical flow with `spacing`, `runSpacing`, `mainAlignment`, `crossAlignment`, `runAlignment`)
+  - [ ] `AspectRatio` (explicit or intrinsic ratio, optional centering)
+  - [ ] `Constrained` (min/max width & height with `enforced` flag)
+  - [~] `Stack` (`opaque` flag blocking hit-test & focus underneath, `fit` modes)
+  - [~] `Flex` (`mainReversed`, `crossReversed`, `ignoreCross`)
+- [ ] **Composable decorations**: `Padding`, `Background` (with `Ui.Dim` radius), `BorderLine` (per-side widths & paint), `Shadow` (gaussian blur, corner radius, offset, spread, `clip` cutout for translucent elements, optional `fill`), `Nested` composition
+- [ ] **Dimension units (`Ui.Dim`)**: `px`, `pt`, `in`, `pc`, `cm`, `mm` (96 DPI) and relative `%w`, `%h`, `%min`, `%max` + string parser
+- [ ] **2D affine transforms (`Transform.Matrix`)**: translate, scale, skew, rotation around pivot, 2-point similarity, inversion
+
+---
+
+## 6. Icons, System Services, Input Engine & JS Bridge
+
+- [ ] **Icon system (`framework/src/icon/*`)**:
+  - [ ] Embedded icon fonts + lazy MSDF cache: **Material Icons (2,235 icons)** and **Themify (128 icons)** + 107 typed `UiIcon.Icon` variants + `Custom(name)`
+  - [ ] Built-in vector/primitive icons (`Arrow`, `Check`, `Uncheck`, `Indeterminate`, `Select`, `Unselect`, `Dot`, `Fill`), composite `LeftRight`, serializable `UiIcon.Description`
+  - [ ] 33 semantic `UiTheme.Icon` tokens
+- [ ] **Native cursor manager (`Cursor.sk`, `Pointer.sk`)**: 28 cursor variants (hand, text, 8 directional resize, wait, forbidden, 5 DnD…), `storeCursor`/`resetCursor` stack, native `applyCursor` hook
+- [ ] **Advanced pointer & keyboard engine**:
+  - [ ] Multi-click detection (double/triple/quadruple within `200ms`, reset on move/wheel)
+  - [ ] Drag initiation threshold (`5px`), wheel forwarding during drag, modal pointer capture (`Lock`), full **Drag & Drop transfer negotiation** (`TrCopy`/`TrMove`/`TrLink` bitmask, Ctrl/Shift modifiers, `Target` `In`/`OnTop`/`OnBottom`/`OnLeft`/`OnRight`, live DnD cursor feedback)
+  - [ ] Standard shortcuts (`SelectAll`, `Save`, `SaveAll`, `Find`, `FindAll`, `Replace`, `ReplaceAll`, `Copy`, `Cut`, `Paste`, `Undo`, `Redo`), auto-repeat for keys & mouse, `CapsLock`/`NumLock`/`Insert` state, AZERTY/AltGr/dead-key handling
+  - [ ] Global focus shortcuts (`Alt+F4` quit hook, `ContextMenu` key, one-shot programmatic focus requests)
+- [ ] **Clipboard (`FWKClipboard`)**: multi-MIME (`Plain`, `Html`, `Rtf`, `Files`, `Url`, `Mime`) copy & paste
+- [ ] **Localization / i18n (`Text`)**: `Raw`, `LocaleText` (`[[cat]]key`), `Format(pattern, params)` via `context.translate`
+- [ ] **Theme tokens**: complete `Font` / `Color` / `Thickness` / `Icon` token coverage (`Disabled`, `Error(level)`, `Highlight(focused/unfocused)`, `Target`, `Veil`, `Tooltip`, `WhiteSpace`, etc.)
+- [ ] **JS / WASM Bridge (`engine/`)**:
+  - [ ] WASM exports (`create`/`getValue`/`setValue`/`combine`/`alert`/`dialog`)
+  - [ ] JSON serialization (`SObject` / `Serializable`)
+  - [ ] JS component functions (`RenderableFn` with reactive scopes) & callback handle registry (`Handle.sk`)
+  - [ ] Reactive `Picture` store with power-of-2 downscaled texture cache
