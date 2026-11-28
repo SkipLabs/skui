@@ -14,8 +14,8 @@
 
 In `framework/`, viewports intentionally acted as **SKStore dependency boundaries** so state or geometry changes inside a bounded subtree did not cascade relayout/repaint to unrelated subtrees. In `RUi`, shader clipping replaces GL viewports for clipping, so dependency boundaries must be reintroduced as an explicit, independent mechanism:
 
-- [ ] **Layout & paint invalidation boundaries**: explicit boundary nodes (e.g. tight-constrained containers, `Scroll`, `Split`, `TabPane`, `Overlay`, `Monospace`) that decouple subtree relayout/repaint from parent/sibling SKStore keys without reintroducing GL viewports.
-- [ ] **Local redraw / incremental draw updates**: avoid rebuilding unaffected drawables or layout subtrees when a localized control changes (e.g. typing in an `Input`, hovering a `Button`, moving a `Slider`).
+- [x] **Layout & paint invalidation boundaries**: explicit `Boundary` node plus automatic boundaries on tight-constrained containers (`Constrained`, `Padding`, `Clip`, `Flex` tight, `Stack` tight, `TextEditor` tight) and bounded `Scroll`, plus per-boundary `ElementTree` expansion (`Component`/`Scroll`/`Overlay`/`Boundary`), per-element `SubtreeGeometry` / `geometryHdl`, structural projection for `depthHdl`, and sparse per-id `hoveredByIdHdl` / `focusedByIdHdl` (verified in `BoundaryTest.sk`).
+- [x] **Local redraw / incremental draw updates**: unaffected subtrees/siblings skip element expansion, layout, geometry, interaction, semantics, and paint (and `GLRender.ReactiveRenderer` caches GPU handles/textures per `ElementId` in SKStore).
 
 ---
 

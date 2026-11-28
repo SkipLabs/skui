@@ -38,6 +38,29 @@ class ElementGeometry(
   }
 }
 
+// Per-element geometry + outgoing child slots, memoized lazily per ElementId.
+// Splitting this out lets each element depend ONLY on its direct parent's
+// resolved placement + its own local layout, so changing layout or scroll
+// inside one tight/bounded subtree never recomputes geometry for ancestors
+// or sibling subtrees.
+class SubtreeGeometry(
+  geom: ElementGeometry,
+  childInputs: Map<ElementId, ChildGeomInput>,
+) extends SKStore.File
+
+// Top-down geometry inputs passed from a parent to one direct child.
+class ChildGeomInput(
+  constraints: BoxConstraints,
+  optVisible: ?VisibleWindow,
+  absOffset: Geometry.Offset,
+  optClip: ?ClipShape,
+) uses Hashable, Equality
+
+// Marker file for per-element hover/focus sparse directories (at most 1 key
+// present at a time, so changing hover or focus wakes O(1) elements instead
+// of every interactive element in the tree).
+class FlagFile() extends SKStore.File
+
 // Stacking order of an element, computed apart from layout and paint.
 // A higher order (or higher z) draws above a lower one.
 // `z` is mapped into (-1.0, 1.0) for OpenGL depth ordering; painter's
@@ -114,137 +137,163 @@ fun computeOverlayOffset(
   }
 }
 
-// Walks the layout tree from ElementId::root to compute absolute window
-// geometry, scroll translations, active clip shapes, and overlay portals
-// (escaping ancestor clips).
-fun collectGeometry(
+// Per-element lazy geometry resolver (PARITY.md section 0):
+// Each ElementId depends ONLY on:
+// - its direct parent's `SubtreeGeometry` (or `windowSizeHdl` for root),
+// - its own `Element`, `LayoutResult`, and (if `Clip`/`Scroll`) its own clip
+//   radius or `ScrollState`.
+// Combined with tight/bounded layout boundaries in `Layout.sk`, editing or
+// scrolling inside a bounded subtree never touches ancestors or siblings.
+fun buildSubtreeGeometryDir(
   context: mutable SKStore.Context,
   elementsHdl: SKStore.EHandle<ElementId, Element>,
+  windowSizeHdl: SKStore.EHandle<SKStore.UnitID, WindowSizeFile>,
   statesHdl: SKStore.EHandle<ElementId, ElementState>,
   layoutHdl: SKStore.LHandle<LayoutKey, LayoutResult>,
-  writer: mutable SKStore.TWriter<ElementId, ElementGeometry>,
-  id: ElementId,
-  constraints: BoxConstraints,
-  optVisible: ?VisibleWindow,
-  absOffset: Geometry.Offset,
-  optClip: ?ClipShape,
-  windowSize: Geometry.Size,
-): void {
-  res = layoutHdl.get(context, LayoutKey(id, constraints, optVisible));
-  ownRect = Geometry.Rect::fromOffsetSize(absOffset, res.size);
-  writer.set(
-    id,
-    ElementGeometry(id, absOffset, res.size, optClip, res.optContentSize),
-  );
-  element = elementsHdl.get(context, id);
-  intersectClip = (radius: Float) -> {
-    ownClip = ClipShape(ownRect, radius);
-    optClip match {
-    | Some(parentClip) -> Some(parentClip.intersect(ownClip))
-    | None() -> Some(ownClip)
-    }
-  };
-  (childClip, childTranslate) = element.node match {
-  | Clip{radius} -> (intersectClip(radius.get(context)), Geometry.Offset::zero)
-  | Scroll{radius} ->
-    st = statesHdl.maybeGet(context, id).default(ScrollState());
-    scrollDelta = st match {
-    | ScrollState(ox, oy) -> Geometry.Offset(-ox, -oy)
-    | _ -> Geometry.Offset::zero
-    };
-    (intersectClip(radius.get(context)), scrollDelta)
-  | _ -> (optClip, Geometry.Offset::zero)
-  };
-  for (placement in res.placements) {
-    collectGeometry(
-      context,
-      elementsHdl,
-      statesHdl,
-      layoutHdl,
-      writer,
-      placement.id,
-      placement.constraints,
-      placement.optVisible,
-      absOffset + placement.offset + childTranslate,
-      childClip,
-      windowSize,
-    )
-  };
-  // Overlay portal child: laid out loose against the full window, positioned
-  // from the anchor rect, with NO inherited ancestor clip.
-  element.node match {
-  | Overlay{placement => overlayPlace} if (element.childIds.size() >= 2) ->
-    overlayId = element.childIds[1];
-    winConstraints = BoxConstraints::loose(windowSize);
-    ovRes = layoutHdl.get(context, LayoutKey(overlayId, winConstraints));
-    ovOffset = computeOverlayOffset(
-      overlayPlace.get(context),
-      ownRect,
-      ovRes.size,
-      windowSize,
-    );
-    collectGeometry(
-      context,
-      elementsHdl,
-      statesHdl,
-      layoutHdl,
-      writer,
-      overlayId,
-      winConstraints,
-      None(),
-      ovOffset,
-      None(),
-      windowSize,
-    )
-  | _ -> void
-  }
+  dirName: SKStore.DirName,
+): SKStore.LHandle<ElementId, SubtreeGeometry> {
+  makeOptLazyDir(
+    ElementId::keyType,
+    SubtreeGeometry::type,
+    context,
+    dirName,
+    (context, self, id) ~> {
+      elementsHdl.maybeGet(context, id).flatMap(element -> {
+        optInput: ?ChildGeomInput = element.parent match {
+        | None() ->
+          win = windowSizeHdl.get(context, SKStore.UnitID::singleton).size;
+          Some(
+            ChildGeomInput(
+              BoxConstraints::tight(win.width, win.height),
+              None(),
+              Geometry.Offset::zero,
+              None(),
+            ),
+          )
+        | Some(pid) ->
+          self.maybeGet(context, pid).flatMap(parentSub ->
+            parentSub.childInputs.maybeGet(id)
+          )
+        };
+        optInput.map(inp -> {
+          res = layoutHdl.get(
+            context,
+            LayoutKey(id, inp.constraints, inp.optVisible),
+          );
+          ownRect = Geometry.Rect::fromOffsetSize(inp.absOffset, res.size);
+          geom = ElementGeometry(
+            id,
+            inp.absOffset,
+            res.size,
+            inp.optClip,
+            res.optContentSize,
+          );
+          intersectClip = (radius: Float) -> {
+            ownClip = ClipShape(ownRect, radius);
+            inp.optClip match {
+            | Some(parentClip) -> Some(parentClip.intersect(ownClip))
+            | None() -> Some(ownClip)
+            }
+          };
+          (childClip, childTranslate) = element.node match {
+          | Clip{radius} ->
+            (intersectClip(radius.get(context)), Geometry.Offset::zero)
+          | Scroll{radius} ->
+            st = statesHdl.maybeGet(context, id).default(ScrollState());
+            scrollDelta = st match {
+            | ScrollState(ox, oy) -> Geometry.Offset(-ox, -oy)
+            | _ -> Geometry.Offset::zero
+            };
+            (intersectClip(radius.get(context)), scrollDelta)
+          | _ -> (inp.optClip, Geometry.Offset::zero)
+          };
+          childInputs = mutable Map<ElementId, ChildGeomInput>[];
+          for (placement in res.placements) {
+            childInputs.set(
+              placement.id,
+              ChildGeomInput(
+                placement.constraints,
+                placement.optVisible,
+                inp.absOffset + placement.offset + childTranslate,
+                childClip,
+              ),
+            )
+          };
+          // Overlay portal child: laid out loose against the full window,
+          // positioned from the anchor rect, escaping all ancestor clips.
+          element.node match {
+          | Overlay{
+            placement => overlayPlace,
+          } if (element.childIds.size() >= 2) ->
+            overlayId = element.childIds[1];
+            win = windowSizeHdl.get(context, SKStore.UnitID::singleton).size;
+            winConstraints = BoxConstraints::loose(win);
+            ovRes = layoutHdl.get(
+              context,
+              LayoutKey(overlayId, winConstraints),
+            );
+            ovOffset = computeOverlayOffset(
+              overlayPlace.get(context),
+              ownRect,
+              ovRes.size,
+              win,
+            );
+            childInputs.set(
+              overlayId,
+              ChildGeomInput(winConstraints, None(), ovOffset, None()),
+            )
+          | _ -> void
+          };
+          SubtreeGeometry(geom, childInputs.chill())
+        })
+      })
+    },
+  )
 }
 
-// Walks the element tree in pre-order to collect (layer, preOrder, id) for
-// every element. `Layer` switches the stacking layer for its subtree;
-// `Overlay` keeps its anchor on the inherited layer and puts its overlay child
-// on `Overlay.layer` (default OverlayLayer).
+// Structural projection of an element for depth calculation: only its stacking
+// layer overrides and ordered `childIds`. Changes to non-structural node fields
+// (text, colors, callbacks, props) keep `DepthStructure` identical and stop
+// `depthHdl` from recalculating.
+private class DepthStructure(
+  optLayer: ?StackingLayer,
+  optOverlayLayer: ?StackingLayer,
+  childIds: Array<ElementId>,
+) extends SKStore.File
+
+// Walks the projected depth structure in pre-order to collect (layer, preOrder,
+// id) for every element.
 fun collectDepthItems(
   context: mutable SKStore.Context,
-  elementsHdl: SKStore.EHandle<ElementId, Element>,
+  structHdl: SKStore.EHandle<ElementId, DepthStructure>,
   id: ElementId,
   inheritedLayer: StackingLayer,
   counter: mutable Ref<Int>,
   out: mutable Vector<DepthItem>,
 ): void {
-  element = elementsHdl.get(context, id);
-  layer = element.node match {
-  | Layer{layer => layerVal} -> layerVal.get(context)
-  | _ -> inheritedLayer
-  };
+  st = structHdl.get(context, id);
+  layer = st.optLayer.default(inheritedLayer);
   order = counter.value;
   counter.!value = order + 1;
   out.push(DepthItem(layer, order, id));
-  element.node match {
-  | Overlay{layer => overlayLayer} ->
-    if (element.childIds.size() >= 1) {
-      collectDepthItems(
-        context,
-        elementsHdl,
-        element.childIds[0],
-        layer,
-        counter,
-        out,
-      )
+  st.optOverlayLayer match {
+  | Some(ovLayer) ->
+    if (st.childIds.size() >= 1) {
+      collectDepthItems(context, structHdl, st.childIds[0], layer, counter, out)
     };
-    if (element.childIds.size() >= 2) {
+    if (st.childIds.size() >= 2) {
       collectDepthItems(
         context,
-        elementsHdl,
-        element.childIds[1],
-        overlayLayer.get(context),
+        structHdl,
+        st.childIds[1],
+        ovLayer,
         counter,
         out,
       )
     }
-  | _ ->
-    for (cid in element.childIds) {
-      collectDepthItems(context, elementsHdl, cid, layer, counter, out)
+  | None() ->
+    for (cid in st.childIds) {
+      collectDepthItems(context, structHdl, cid, layer, counter, out)
     }
   }
 }
@@ -258,11 +307,27 @@ fun buildDepthDir(
   elementsHdl: SKStore.EHandle<ElementId, Element>,
   dirName: SKStore.DirName,
 ): SKStore.EHandle<ElementId, ElementDepth> {
-  // Drive from the root element so the whole tree's stacking order is computed
-  // in one pass without depending on layout or paint.
-  rootOnly = elementsHdl.map(
+  structHdl = elementsHdl.map(
+    ElementId::keyType,
+    DepthStructure::type,
+    context,
+    dirName.sub("structure"),
+    (context, writer, key, values) ~> {
+      el = values.first;
+      (optLayer, optOverlayLayer) = el.node match {
+      | Layer{layer => layerVal} -> (Some(layerVal.get(context)), None())
+      | Overlay{layer => overlayLayer} ->
+        (None(), Some(overlayLayer.get(context)))
+      | _ -> (None(), None())
+      };
+      writer.set(key, DepthStructure(optLayer, optOverlayLayer, el.childIds))
+    },
+  );
+  // Drive from the root element's projected structure so non-structural
+  // updates never trigger a depth recomputation.
+  rootOnly = structHdl.map(
     SKStore.UnitID::keyType,
-    Element::type,
+    DepthStructure::type,
     context,
     dirName.sub("trigger"),
     (_context, writer, key, values) ~> {
@@ -281,7 +346,7 @@ fun buildDepthDir(
       counter = mutable Ref(0);
       collectDepthItems(
         context,
-        elementsHdl,
+        structHdl,
         ElementId::root,
         BaseLayer(),
         counter,
@@ -571,26 +636,25 @@ class Pipeline private (
       fonts,
       baseDir.sub("layout"),
     );
-    geometryHdl = windowSizeHdl.map(
+    subtreeGeomHdl = buildSubtreeGeometryDir(
+      context,
+      elementsHdl,
+      windowSizeHdl,
+      statesHdl,
+      layoutHdl,
+      baseDir.sub("subtree-geometry"),
+    );
+    // Per-element geometry derived independently per ElementId from
+    // `subtreeGeomHdl`: changing layout or scroll inside one bounded subtree
+    // only recomputes keys in that subtree, never ancestors or siblings.
+    geometryHdl = elementsHdl.map(
       ElementId::keyType,
       ElementGeometry::type,
       context,
       baseDir.sub("geometry"),
-      (context, writer, _key, values) ~> {
-        win = values.first.size;
-        rootConstraints = BoxConstraints::tight(win.width, win.height);
-        collectGeometry(
-          context,
-          elementsHdl,
-          statesHdl,
-          layoutHdl,
-          writer,
-          ElementId::root,
-          rootConstraints,
-          None(),
-          Geometry.Offset::zero,
-          None(),
-          win,
+      (context, writer, key, _values) ~> {
+        subtreeGeomHdl.maybeGet(context, key).each(sg ->
+          writer.set(key, sg.geom)
         )
       },
     );
@@ -609,8 +673,30 @@ class Pipeline private (
         writer.set(key, BoxFile(optHover))
       },
     );
+    // Sparse per-element hover & focus projections (at most 1 key present):
+    // moving hover or focus from element A to B only wakes A and B in
+    // `interactionHdl` and `semanticsHdl`, never O(N) unrelated controls.
+    hoveredByIdHdl = hoveredHdl.map(
+      ElementId::keyType,
+      FlagFile::type,
+      context,
+      baseDir.sub("hovered-by-id"),
+      (_context, writer, _key, values) ~> {
+        values.first.value.each(hid -> writer.set(hid, FlagFile()))
+      },
+    );
+    focusedByIdHdl = focusHdl.map(
+      ElementId::keyType,
+      FlagFile::type,
+      context,
+      baseDir.sub("focused-by-id"),
+      (_context, writer, _key, values) ~> {
+        values.first.optFocused.each(fid -> writer.set(fid, FlagFile()))
+      },
+    );
     // Derived per-element interaction state (hover, pressed, focused, disabled).
-    // Only elements whose interaction flags actually change invalidate paint.
+    // Reads sparse per-id hover/focus keys so hover/focus transitions only
+    // re-evaluate the 2 affected elements.
     interactionHdl = elementsHdl.map(
       ElementId::keyType,
       InteractionState::type,
@@ -619,18 +705,15 @@ class Pipeline private (
       (context, writer, key, values) ~> {
         el = values.first;
         if (isInteractiveNode(el.node)) {
-          optHovered = hoveredHdl.get(context, SKStore.UnitID::singleton).value;
-          optFocused = focusHdl.get(
-            context,
-            SKStore.UnitID::singleton,
-          ).optFocused;
+          hovered = hoveredByIdHdl.maybeGet(context, key).isSome();
+          focused = focusedByIdHdl.maybeGet(context, key).isSome();
           st = statesHdl.maybeGet(context, key).default(EmptyState());
           writer.set(
             key,
             InteractionState{
-              hovered => optHovered == Some(key),
+              hovered,
               pressed => isStatePressed(st),
-              focused => optFocused == Some(key),
+              focused,
               disabled => isNodeDisabled(context, el.node),
             },
           )
@@ -648,17 +731,8 @@ class Pipeline private (
       (context, writer, key, values) ~> {
         el = elementsHdl.get(context, key);
         st = statesHdl.maybeGet(context, key).default(EmptyState());
-        optFocused = focusHdl.get(
-          context,
-          SKStore.UnitID::singleton,
-        ).optFocused;
-        info = computeSemantics(
-          context,
-          el,
-          st,
-          optFocused == Some(key),
-          values.first.rect(),
-        );
+        focused = focusedByIdHdl.maybeGet(context, key).isSome();
+        info = computeSemantics(context, el, st, focused, values.first.rect());
         writer.set(key, info)
       },
     );
@@ -681,6 +755,14 @@ class Pipeline private (
       baseDir.sub("paint"),
       (context, writer, key, values) ~> {
         element = elementsHdl.get(context, key);
+        // Pure layout/structural nodes never paint anything: return early
+        // without reading `statesHdl`, `interactionHdl`, `stylesHdl`, or
+        // `elementThemesHdl` so e.g. scrolling a `Scroll` never re-runs
+        // `paintHdl` for the `Scroll` node itself.
+        if (nodeSkinKey(context, element.node).isNone()) {
+          writer.set(key, ElementPaint(Array[]));
+          return void
+        };
         theme = elementThemesHdl.get(context, key);
         style = stylesHdl.get(context, key);
         state = statesHdl.maybeGet(context, key).default(EmptyState());
@@ -1031,7 +1113,20 @@ class Pipeline private (
         | Some(el) ->
           optGeom = this.geometryHdl.unsafeMaybeGet(context, tid);
           rect = optGeom.map(g -> g.rect()).default(Geometry.Rect::zero());
-          optContentSize = optGeom.flatMap(g -> g.optContentSize);
+          optContentSize = optGeom.flatMap(g -> g.optContentSize) match {
+          | s @ Some _ -> s
+          | None() ->
+            // Bounded Scroll skips measuring its child during layout (to act
+            // as an invalidation boundary), so read the child's committed size
+            // directly here when needed by `reduceScroll`.
+            if (el.node is Scroll _ && !el.childIds.isEmpty()) {
+              this.geometryHdl.unsafeMaybeGet(context, el.childIds[0]).map(
+                cg -> cg.size,
+              )
+            } else {
+              None()
+            }
+          };
           st = readState(tid, el.node);
           red = reduceElement(context, el, rect, optContentSize, st, event);
           if (red.state != st) {

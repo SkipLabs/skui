@@ -75,6 +75,9 @@ fun nodeKeyedChildren(
   | Clip{child} ->
     c = child.get(context);
     Array[(childKeyFor(c, 0), c)]
+  | Boundary{child} ->
+    c = child.get(context);
+    Array[(childKeyFor(c, 0), c)]
   | Scroll{child} ->
     c = child.get(context);
     Array[(childKeyFor(c, 0), c)]
@@ -117,23 +120,100 @@ fun nodeKeyedChildren(
   }
 }
 
-// Expands a Node recursively into an SKStore writer keyed by ElementId.
-// When expanding a `Scroll` node, computes its page-aligned visible window
-// from its current scroll state and the window size so a direct `LazyList`
-// child only materializes visible pages (scrolling within a page does not
-// re-expand items).
-fun expandElement(
+// A raw, unexpanded subtree boundary entry stored by ElementId so expanding a
+// `Component`, `Scroll`, `Overlay`, or `Boundary` runs under its own SKStore
+// key instead of re-expanding the entire application tree from the root.
+private class BoundarySeed(
+  parent: ?ElementId,
+  rawNode: Node,
+  inheritedParentData: ?ParentData,
+  optVisible: ?VisibleWindow,
+) extends SKStore.File
+
+// Whether `node` starts its own element-tree expansion boundary so reactive
+// changes inside its render/scroll/overlay subtree do not re-run expansion of
+// ancestors or siblings.
+private fun isExpansionBoundary(node: Node): Bool {
+  node match {
+  | Component _
+  | Scroll _
+  | Overlay _
+  | Boundary _ ->
+    true
+  | _ -> false
+  }
+}
+
+// Combined output of one expansion layer: either a finalized Element or a
+// deferred BoundarySeed to be expanded independently under its own ElementId
+// key in the next layer.
+private base class ExpandOut extends SKStore.File {
+  children =
+  | OutElement(el: Element)
+  | OutSeed(seed: BoundarySeed)
+
+  static fun outType(obj: SKStore.File): ExpandOut {
+    obj match {
+    | x @ ExpandOut _ -> x
+    | _ -> SKStore.cast_violation("RUi.ExpandOut", obj)
+    }
+  }
+}
+
+// Adapter TWriter that wraps Element/BoundarySeed writes into `ExpandOut`.
+private fun expandSegmentInto(
   context: mutable SKStore.Context,
-  writer: mutable SKStore.TWriter<ElementId, Element>,
+  writer: mutable SKStore.TWriter<ElementId, ExpandOut>,
   statesHdl: SKStore.EHandle<ElementId, ElementState>,
-  windowSize: Geometry.Size,
+  windowSizeHdl: SKStore.EHandle<SKStore.UnitID, WindowSizeFile>,
+  id: ElementId,
+  seed: BoundarySeed,
+  deferNested: Bool,
+): void {
+  elems = mutable Vector<(ElementId, Element)>[];
+  seeds = mutable Vector<(ElementId, BoundarySeed)>[];
+  collectSegment(
+    context,
+    elems,
+    seeds,
+    statesHdl,
+    windowSizeHdl,
+    id,
+    seed.parent,
+    seed.rawNode,
+    seed.inheritedParentData,
+    seed.optVisible,
+    true,
+    deferNested,
+  );
+  for (p in elems) {
+    writer.set(p.i0, OutElement(p.i1))
+  };
+  for (p in seeds) {
+    writer.set(p.i0, OutSeed(p.i1))
+  }
+}
+
+private fun collectSegment(
+  context: mutable SKStore.Context,
+  elems: mutable Vector<(ElementId, Element)>,
+  seeds: mutable Vector<(ElementId, BoundarySeed)>,
+  statesHdl: SKStore.EHandle<ElementId, ElementState>,
+  windowSizeHdl: SKStore.EHandle<SKStore.UnitID, WindowSizeFile>,
   id: ElementId,
   parent: ?ElementId,
   rawNode: Node,
-  inheritedParentData: ?ParentData = None(),
-  optVisible: ?VisibleWindow = None(),
+  inheritedParentData: ?ParentData,
+  optVisible: ?VisibleWindow,
+  isSegmentRoot: Bool,
+  deferNested: Bool,
 ): void {
-  // Unwrap nested Component nodes, preserving outermost parentData if any.
+  if (!isSegmentRoot && deferNested && isExpansionBoundary(rawNode)) {
+    seeds.push(
+      (id, BoundarySeed(parent, rawNode, inheritedParentData, optVisible)),
+    );
+    return void
+  };
   node = rawNode;
   parentData = inheritedParentData match {
   | Some(_) -> inheritedParentData
@@ -146,9 +226,6 @@ fun expandElement(
       !parentData = node.parentData
     }
   };
-  // Compute page-aligned visible window for a Scroll's direct child (used by
-  // LazyList). Rounded to pages via VisibleWindow::forScroll so scrolling
-  // within a page preserves the same window.
   childVisible: ?VisibleWindow = node match {
   | Scroll{axis, pageSize} ->
     ax = axis.get(context);
@@ -157,7 +234,8 @@ fun expandElement(
     | ScrollState(ox, oy) -> if (ax is Ui.HorizontalAxis _) ox else oy
     | _ -> 0.0
     };
-    vpExtent = ax.main(windowSize);
+    winSize = windowSizeHdl.get(context, SKStore.UnitID::singleton).size;
+    vpExtent = ax.main(winSize);
     Some(VisibleWindow::forScroll(scrollOff, vpExtent, pageSize.get(context)))
   | _ -> None()
   };
@@ -174,22 +252,34 @@ fun expandElement(
     seenKeys.add(ck);
     cid = id.child(ck);
     childIds.push(cid);
-    expandElement(
+    collectSegment(
       context,
-      writer,
+      elems,
+      seeds,
       statesHdl,
-      windowSize,
+      windowSizeHdl,
       cid,
       Some(id),
       childNode,
       childNode.parentData,
       childVisible,
+      false,
+      deferNested,
     )
   };
-  writer.set(id, Element(id, parent, node, parentData, childIds.toArray()))
+  elems.push((id, Element(id, parent, node, parentData, childIds.toArray())))
 }
 
-// Builds the eager element-tree directory from a root-node input directory.
+// Maximum number of independent nested expansion boundary depths (Component /
+// Scroll / Overlay / Boundary) kept as separate SKStore keys. Beyond this depth
+// expansion continues inline in the last layer, preserving correctness for
+// arbitrarily deep trees.
+const maxBoundaryDepth: Int = 8;
+
+// Builds the eager element-tree directory from a root-node input directory,
+// isolating each `Component`, `Scroll`, `Overlay`, and `Boundary` subtree
+// under its own SKStore key so local reactive/scroll changes never re-expand
+// ancestors or sibling subtrees.
 fun buildElementTree(
   context: mutable SKStore.Context,
   rootNodeHdl: SKStore.EHandle<SKStore.UnitID, NodeFile>,
@@ -197,23 +287,76 @@ fun buildElementTree(
   statesHdl: SKStore.EHandle<ElementId, ElementState>,
   dirName: SKStore.DirName,
 ): SKStore.EHandle<ElementId, Element> {
-  rootNodeHdl.map(
+  // Layer 0: expand root segment, emitting direct boundary children as seeds.
+  curSeeds = rootNodeHdl.map(
     ElementId::keyType,
-    Element::type,
+    ExpandOut::outType,
     context,
-    dirName,
+    dirName.sub("b0"),
     (context, writer, _key, values) ~> {
-      winSize = windowSizeHdl.get(context, SKStore.UnitID::singleton).size;
-      expandElement(
+      expandSegmentInto(
         context,
         writer,
         statesHdl,
-        winSize,
+        windowSizeHdl,
         ElementId::root,
-        None(),
-        values.first.node,
+        BoundarySeed(None(), values.first.node, None(), None()),
+        true,
       )
     },
+  );
+
+  // Accumulate per-layer element outputs for final union via `multiMap`.
+  layerHandles = mutable Vector<SKStore.EHandle<ElementId, ExpandOut>>[
+    curSeeds,
+  ];
+
+  for (depth in Range(1, maxBoundaryDepth + 1)) {
+    deferMore = depth < maxBoundaryDepth;
+    nextLayer = curSeeds.map(
+      ElementId::keyType,
+      ExpandOut::outType,
+      context,
+      dirName.sub(`b${depth}`),
+      (context, writer, key, values) ~> {
+        values.first match {
+        | OutSeed(seed) ->
+          expandSegmentInto(
+            context,
+            writer,
+            statesHdl,
+            windowSizeHdl,
+            key,
+            seed,
+            deferMore,
+          )
+        | OutElement _ -> void
+        }
+      },
+    );
+    layerHandles.push(nextLayer);
+    !curSeeds = nextLayer
+  };
+
+  // Merge finalized elements from all layers into one ElementId -> Element dir.
+  extractElement: SKStore.TMapFun<ElementId, ExpandOut, ElementId, Element> = (
+    _context,
+    writer,
+    key,
+    values,
+  ) ~> {
+    values.first match {
+    | OutElement(el) -> writer.set(key, el)
+    | OutSeed _ -> void
+    }
+  };
+  parents = layerHandles.toArray().map(hdl -> (hdl, (extractElement, None())));
+  SKStore.EHandle::multiMap(
+    ElementId::keyType,
+    Element::type,
+    context,
+    parents,
+    dirName,
   )
 }
 
