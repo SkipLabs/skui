@@ -1,0 +1,418 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for PARITY.md section 5: Wrap, AspectRatio, Constrained(enforced),
+// Flex(mainReversed/crossReversed/ignoreCross), Stack(opaque), composable
+// Decorated, Dim units, and Transform2D affine matrices.
+
+@test
+fun wrapLayoutMultiRunHorizontalAndVertical(): void {
+  context = SKStore.Context::create{}.mclone();
+  // 4 boxes of 40x20 inside 100px wide container with spacing=10, runSpacing=6:
+  // Run 0: b0 (0,0), b1 (50,0) -> width 90 <= 100; b2 would need 140 > 100.
+  // Run 1: b2 (0,26), b3 (50,26).
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("frame"),
+        constraints => RUi.Const(RUi.BoxConstraints::tight(100.0, 100.0)),
+        child => RUi.Const(
+          RUi.Wrap{
+            key => Some("wrap"),
+            spacing => RUi.Const(10.0),
+            runSpacing => RUi.Const(6.0),
+            items => RUi.Const(
+              RUi.NodeList::fromArray(
+                Array[
+                  box(40.0, 20.0, Colors.red(), Some("b0")),
+                  box(40.0, 20.0, Colors.green(), Some("b1")),
+                  box(40.0, 20.0, Colors.blue(), Some("b2")),
+                  box(40.0, 20.0, Colors.yellow(), Some("b3")),
+                ],
+              ),
+            ),
+          },
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 200.0),
+    MockSupport(),
+    "wrap-test",
+  );
+  context.update();
+
+  wId = RUi.ElementId::root.childNamed("frame").childNamed("wrap");
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, wId.childNamed("b0")).rect(),
+    0.0,
+    0.0,
+    40.0,
+    20.0,
+    "b0 run 0",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, wId.childNamed("b1")).rect(),
+    50.0,
+    0.0,
+    40.0,
+    20.0,
+    "b1 run 0",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, wId.childNamed("b2")).rect(),
+    0.0,
+    26.0,
+    40.0,
+    20.0,
+    "b2 run 1",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, wId.childNamed("b3")).rect(),
+    50.0,
+    26.0,
+    40.0,
+    20.0,
+    "b3 run 1",
+  );
+}
+
+@test
+fun aspectRatioConstrainedEnforcedAndFlexReversed(): void {
+  context = SKStore.Context::create{}.mclone();
+  // AspectRatio 2:1 centered inside 100x100 -> 100x50 at (0, 25).
+  // Constrained(enforced=false) allows child to exceed tight 40x40 parent.
+  // Flex(mainReversed=true, crossReversed=true) reverses order and cross edge.
+  root = RUi.Flex{
+    key => Some("row"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    mainReversed => RUi.Const(true),
+    crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+    crossReversed => RUi.Const(true),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Constrained{
+            key => Some("ar-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(100.0, 100.0)),
+            child => RUi.Const(
+              RUi.AspectRatio{
+                key => Some("ar"),
+                ratio => RUi.Const(2.0),
+                centered => RUi.Const(true),
+                child => RUi.Const(box(10.0, 10.0, Colors.red(), Some("in"))),
+              },
+            ),
+          },
+          RUi.Constrained{
+            key => Some("tight-parent"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(40.0, 40.0)),
+            child => RUi.Const(
+              RUi.Constrained{
+                key => Some("unenforced"),
+                constraints => RUi.Const(RUi.BoxConstraints::tight(60.0, 50.0)),
+                enforced => RUi.Const(false),
+                child => RUi.Const(
+                  box(10.0, 10.0, Colors.blue(), Some("over")),
+                ),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 120.0),
+    MockSupport(),
+    "layout-extras",
+  );
+  context.update();
+
+  // With mainReversed=true: tight-parent (40x40) comes first at x=0, ar-box (100x100) at x=40.
+  // With crossAxisAlignment=CrossStart + crossReversed=true: pinned to bottom of 120px height.
+  tightParentId = RUi.ElementId::root.childNamed("tight-parent");
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, tightParentId).rect(),
+    0.0,
+    80.0,
+    40.0,
+    40.0,
+    "reversed main & cross places tight-parent at bottom-left",
+  );
+  overId = tightParentId.childNamed("unenforced").childNamed("over");
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, overId).rect(),
+    0.0,
+    80.0,
+    60.0,
+    50.0,
+    "enforced=false breaks out of 40x40 parent constraints",
+  );
+  arInId = RUi.ElementId::root.childNamed("ar-box")
+    .childNamed("ar")
+    .childNamed("in");
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, arInId).rect(),
+    40.0,
+    45.0, // ar-box top=20 + centered offset 25 = 45
+    100.0,
+    50.0,
+    "AspectRatio 2:1 centered inside 100x100",
+  );
+}
+
+@test
+fun stackOpaqueBlocksHitTestHoverAndFocusBehind(): void {
+  context = SKStore.Context::create{}.mclone();
+  behindClicks = RUi.Prop::create(context, "behind-clicks", 0);
+  modalClicks = RUi.Prop::create(context, "modal-clicks", 0);
+
+  root = RUi.Stack{
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Align{
+            key => Some("bg-layer"),
+            alignment => RUi.Const(RUi.Alignment::topLeft),
+            child => RUi.Const(
+              RUi.Button{
+                key => Some("behind"),
+                text => RUi.Const("Behind"),
+                onPress => Some(ctx ~> {
+                  behindClicks.set(ctx, behindClicks.unsafeGet(ctx) + 1);
+                  ctx.update()
+                }),
+              },
+            ),
+          },
+          // Full-size opaque veil with a centered modal button inside.
+          RUi.Align{
+            key => Some("modal-layer"),
+            parentData => Some(RUi.StackData{opaque => true}),
+            alignment => RUi.Const(RUi.Alignment::bottomRight),
+            child => RUi.Const(
+              RUi.Button{
+                key => Some("modal-ok"),
+                text => RUi.Const("OK"),
+                onPress => Some(ctx ~> {
+                  modalClicks.set(ctx, modalClicks.unsafeGet(ctx) + 1);
+                  ctx.update()
+                }),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 200.0),
+    MockSupport(),
+    "stack-opaque",
+  );
+  context.update();
+
+  behindId = RUi.ElementId::root.childNamed("bg-layer").childNamed("behind");
+  modalId = RUi.ElementId::root.childNamed("modal-layer").childNamed(
+    "modal-ok",
+  );
+  behindCenter = pipe.geometryHdl.unsafeGet(context, behindId).rect().center();
+  modalCenter = pipe.geometryHdl.unsafeGet(context, modalId).rect().center();
+
+  // Clicking over the behind button is blocked by the opaque modal-layer.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerMove{position => behindCenter},
+      RUi.PointerDown{position => behindCenter},
+      RUi.PointerUp{position => behindCenter},
+    ],
+  );
+  T.expectEq(behindClicks.unsafeGet(context), 0, "behind button blocked");
+  T.expectEq(pipe.hovered(context), None(), "behind button not hovered");
+
+  // Focus traversal only includes modal-ok (excludes behind).
+  T.expectEq(
+    pipe.focusOrder(context),
+    Array[modalId],
+    "opaque layer traps focusOrder",
+  );
+
+  // Clicking modal-ok works normally.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => modalCenter},
+      RUi.PointerUp{position => modalCenter},
+    ],
+  );
+  T.expectEq(modalClicks.unsafeGet(context), 1, "modal button clickable");
+}
+
+@test
+fun decoratedNestedPaddingBorderShadowAndBackground(): void {
+  context = SKStore.Context::create{}.mclone();
+  dec = RUi.NestedDec(
+    Array[
+      RUi.ShadowDec{
+        blurRadius => 12.0,
+        color => Colors.black(),
+        optCornerRadius => Some(RUi.Px(8.0)),
+      },
+      RUi.BorderLineDec{
+        insets => Geometry.Insets::fromLTRB(2.0, 4.0, 2.0, 4.0),
+        color => Colors.gray(),
+      },
+      RUi.BackgroundDec{
+        color => Colors.white(),
+        padding => Geometry.Insets::all(6.0),
+        optRadius => Some(RUi.RMin(10.0)),
+      },
+    ],
+  );
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Decorated{
+        key => Some("card"),
+        decoration => RUi.Const(dec),
+        child => RUi.Const(box(100.0, 50.0, Colors.blue(), Some("inner"))),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 200.0),
+    MockSupport(),
+    "decorated-test",
+  );
+  context.update();
+
+  cardId = RUi.ElementId::root.childNamed("card");
+  innerId = cardId.childNamed("inner");
+  // Total padding: left=2+6=8, top=4+6=10, right=8, bottom=10 -> card = 116x70.
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, cardId).rect(),
+    0.0,
+    0.0,
+    116.0,
+    70.0,
+    "decorated total size",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, innerId).rect(),
+    8.0,
+    10.0,
+    100.0,
+    50.0,
+    "inner child inset by combined decoration padding",
+  );
+
+  // Drawables: 1 shadow + 4 border edges + 1 rounded background + 1 inner blue rect = 7.
+  list = pipe.drawList(context);
+  T.expectEq(list.size(), 7, "shadow + 4 borders + background + inner box");
+  dShadow = list[0].drawable as MockDrawable _;
+  T.expectEq(dShadow.kind, "shadow:4.0", "blurRadius 12 -> sigma 4");
+  T.expectEq(dShadow.radius, 8.0, "shadow corner radius");
+  dBg = list[5].drawable as MockDrawable _;
+  T.expectEq(dBg.kind, "rrect", "rounded background");
+  // Background size after border (2,4,2,4) is 112x62 -> 10%min = 6.2.
+  T.expectEq(Math.like(dBg.radius, 6.2, 0.01), true, "relative %min radius");
+}
+
+@test
+fun dimUnitsParserAndTransform2D(): void {
+  parent = Geometry.Size(200.0, 100.0);
+  T.expectEq(RUi.Dim::parse("12px"), Some(RUi.Px(12.0)), "parse px");
+  T.expectEq(RUi.Dim::parse("12"), Some(RUi.Px(12.0)), "bare number -> px");
+  T.expectEq(
+    Math.like(RUi.Dim::parse("9pt").fromSome().pixels(), 12.0, 0.001),
+    true,
+    "9pt = 12px at 96 DPI",
+  );
+  T.expectEq(
+    Math.like(RUi.Dim::parse("1in").fromSome().pixels(), 96.0, 0.001),
+    true,
+    "1in = 96px",
+  );
+  T.expectEq(
+    Math.like(RUi.Dim::parse("2.54cm").fromSome().pixels(), 96.0, 0.001),
+    true,
+    "2.54cm = 96px",
+  );
+  T.expectEq(
+    Math.like(RUi.Dim::parse("25.4mm").fromSome().pixels(), 96.0, 0.001),
+    true,
+    "25.4mm = 96px",
+  );
+  T.expectEq(
+    Math.like(RUi.Dim::parse("6pc").fromSome().pixels(), 96.0, 0.001),
+    true,
+    "6pc = 96px",
+  );
+  T.expectEq(
+    RUi.Dim::parse("50%w").fromSome().resolve(parent),
+    100.0,
+    "50%w of 200x100",
+  );
+  T.expectEq(
+    RUi.Dim::parse("25%h").fromSome().resolve(parent),
+    25.0,
+    "25%h of 200x100",
+  );
+  T.expectEq(
+    RUi.Dim::parse("10%").fromSome().resolve(parent),
+    10.0,
+    "bare % -> %min",
+  );
+  T.expectEq(
+    RUi.Dim::parse("10%max").fromSome().resolve(parent),
+    20.0,
+    "10%max of 200x100",
+  );
+  T.expectEq(RUi.Dim::parse("bogus"), None(), "invalid dim");
+
+  // Transform2D: rotate 90deg around (10, 10), then invert back.
+  rot = RUi.Transform2D::fromRotation(Math.PI * 0.5, 10.0, 10.0);
+  p = Geometry.Offset(20.0, 10.0);
+  rotated = rot.mapPoint(p);
+  T.expectEq(Math.like(rotated.dx, 10.0, 0.001), true, "rot x");
+  T.expectEq(Math.like(rotated.dy, 20.0, 0.001), true, "rot y");
+  back = rot.invert().mapPoint(rotated);
+  T.expectEq(Math.like(back.dx, p.dx, 0.001), true, "inv rot x");
+  T.expectEq(Math.like(back.dy, p.dy, 0.001), true, "inv rot y");
+
+  // 2-point similarity transform.
+  sim = RUi.Transform2D::fromPolyToPoly(
+    Geometry.Offset(0.0, 0.0),
+    Geometry.Offset(10.0, 0.0),
+    Geometry.Offset(5.0, 5.0),
+    Geometry.Offset(5.0, 25.0),
+  );
+  q1 = sim.mapPoint(Geometry.Offset(0.0, 0.0));
+  q2 = sim.mapPoint(Geometry.Offset(10.0, 0.0));
+  T.expectEq(
+    Math.like(q1.dx, 5.0, 0.001) && Math.like(q1.dy, 5.0, 0.001),
+    true,
+    "poly dst1",
+  );
+  T.expectEq(
+    Math.like(q2.dx, 5.0, 0.001) && Math.like(q2.dy, 25.0, 0.001),
+    true,
+    "poly dst2",
+  );
+}
+
+module end;

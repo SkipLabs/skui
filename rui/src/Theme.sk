@@ -172,6 +172,7 @@ class Theme(
       SkinKey("input") => DefaultInputSkin(),
       SkinKey("text-editor") => DefaultTextEditorSkin(),
       SkinKey("surface") => DefaultSurfaceSkin(),
+      SkinKey("decorated") => DefaultDecoratedSkin(),
     ];
     Theme(tokens, skins)
   }
@@ -269,11 +270,14 @@ fun nodeSkinKey(context: mutable SKStore.Context, node: Node): ?SkinKey {
   | Input{variant} -> Some(SkinKey("input", variant.get(context)))
   | TextEditor{variant} -> Some(SkinKey("text-editor", variant.get(context)))
   | Surface _ -> Some(SkinKey("surface"))
+  | Decorated _ -> Some(SkinKey("decorated"))
   | Flex _
+  | Wrap _
   | Stack _
   | Padding _
   | Align _
   | Constrained _
+  | AspectRatio _
   | Layer _
   | ThemeScope _
   | Semantics _
@@ -1255,6 +1259,31 @@ class DefaultSurfaceSkin() extends Skin {
       rawUniforms
     };
     Array[pctx.support.custom(Geometry.Offset::zero, size, mat, uniforms)]
+  }
+}
+
+class DefaultDecoratedSkin() extends Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: Node,
+    _theme: Theme,
+  ): ResolvedStyle {
+    ResolvedStyle::empty
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    _style: ResolvedStyle,
+    _state: ElementState,
+    _interaction: InteractionState,
+    _theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    dec = (node as Decorated _).decoration.get(pctx.context);
+    out = mutable Vector<Ui.Drawable>[];
+    dec.emitDrawables(pctx.support, Geometry.Offset::zero, size, out);
+    out.toArray()
   }
 }
 

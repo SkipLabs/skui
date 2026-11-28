@@ -45,6 +45,9 @@ class StackData{
   bottom: ?Float = None(),
   width: ?Float = None(),
   height: ?Float = None(),
+  // When true, this Stack child blocks hit-testing and focus traversal for
+  // siblings stacked behind it (used by modal dialogs, veils, and menus).
+  opaque: Bool = false,
 } extends ParentData
 
 base class MainAxisAlignment uses Hashable, Equality {
@@ -96,6 +99,22 @@ class Flex{
   crossAxisAlignment: Value<CrossAxisAlignment> = Const(CrossCenter()),
   mainAxisSize: Value<MainAxisSize> = Const(MainMax()),
   gap: Value<Float> = Const(0.0),
+  mainReversed: Value<Bool> = Const(false),
+  crossReversed: Value<Bool> = Const(false),
+  ignoreCross: Value<Bool> = Const(false),
+  items: Value<NodeList>,
+} extends Node
+
+// Multi-run wrapping flow container (PARITY.md section 5).
+class Wrap{
+  direction: Value<Ui.Axis> = Const(Ui.HorizontalAxis()),
+  mainAxisAlignment: Value<MainAxisAlignment> = Const(MainStart()),
+  crossAxisAlignment: Value<CrossAxisAlignment> = Const(CrossStart()),
+  runAlignment: Value<MainAxisAlignment> = Const(MainStart()),
+  spacing: Value<Float> = Const(0.0),
+  runSpacing: Value<Float> = Const(0.0),
+  mainReversed: Value<Bool> = Const(false),
+  crossReversed: Value<Bool> = Const(false),
   items: Value<NodeList>,
 } extends Node
 
@@ -116,8 +135,23 @@ class Align{
 
 class Constrained{
   constraints: Value<BoxConstraints>,
+  // When true (default), parent constraints clamp `constraints`; when false,
+  // `constraints` replaces the parent's bounds (unconstrained override).
+  enforced: Value<Bool> = Const(true),
   child: Value<Node>,
 } extends Node
+
+// Forces its child to a given width/height ratio (when `ratio <= 0.0`, keeps
+// the child's intrinsic ratio).
+class AspectRatio{
+  ratio: Value<Float> = Const(0.0),
+  centered: Value<Bool> = Const(true),
+  child: Value<Node>,
+} extends Node
+
+// Composable decoration wrapper (Padding, Background, BorderLine, Shadow,
+// Nested) painting behind its child and applying combined padding to layout.
+class Decorated{decoration: Value<Decoration>, child: Value<Node>} extends Node
 
 // Starts a stacking context on the given layer without affecting layout.
 class Layer{layer: Value<StackingLayer>, child: Value<Node>} extends Node

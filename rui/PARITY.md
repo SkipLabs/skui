@@ -159,15 +159,15 @@ Architecture decision:
 
 ## 5. Layouts, Decorations, Units & Geometry
 
-- [ ] **Layouts**:
-  - [ ] `Wrap` (multi-run horizontal/vertical flow with `spacing`, `runSpacing`, `mainAlignment`, `crossAlignment`, `runAlignment`)
-  - [ ] `AspectRatio` (explicit or intrinsic ratio, optional centering)
-  - [ ] `Constrained` (min/max width & height with `enforced` flag)
-  - [~] `Stack` (`opaque` flag blocking hit-test & focus underneath, `fit` modes)
-  - [~] `Flex` (`mainReversed`, `crossReversed`, `ignoreCross`)
-- [ ] **Composable decorations**: `Padding`, `Background` (with `Ui.Dim` radius), `BorderLine` (per-side widths & paint), `Shadow` (gaussian blur, corner radius, offset, spread, `clip` cutout for translucent elements, optional `fill`), `Nested` composition
-- [ ] **Dimension units (`Ui.Dim`)**: `px`, `pt`, `in`, `pc`, `cm`, `mm` (96 DPI) and relative `%w`, `%h`, `%min`, `%max` + string parser
-- [ ] **2D affine transforms (`Transform.Matrix`)**: translate, scale, skew, rotation around pivot, 2-point similarity, inversion
+- [x] **Layouts**:
+  - [x] `Wrap` (multi-run horizontal/vertical flow with `spacing`, `runSpacing`, `mainAxisAlignment`, `crossAxisAlignment`, `runAlignment`, `mainReversed`, `crossReversed`)
+  - [x] `AspectRatio` (explicit or intrinsic ratio when `<= 0`, optional centering)
+  - [x] `Constrained` (min/max width & height with `enforced` flag)
+  - [x] `Stack` (`StackData.opaque` blocking hit-test, hover, and focus traversal underneath; `StackLoose`/`StackExpand`/`StackPassthrough` fit modes)
+  - [x] `Flex` (`mainReversed`, `crossReversed`, `ignoreCross`)
+- [x] **Composable decorations (`Decorated` + `Decoration.sk`)**: `PaddingDec`, `BackgroundDec` (with `Dim` radius), `BorderLineDec` (per-side widths & color), `ShadowDec` (gaussian blur, `Dim` corner radius, offset, spread, `clip` cutout, optional `optFill`), `NestedDec` composition
+- [x] **Dimension units (`Dim` & `DimSize`)**: `px`, `pt`, `in`, `pc`, `cm`, `mm` (96 DPI) and relative `%w`, `%h`, `%min`, `%max` + `Dim::parse`
+- [x] **2D affine transforms (`Transform2D`)**: translate, scale, skew, rotation around pivot, 2-point similarity (`fromPolyToPoly`), fast-path `concat`, `invert`, and `mapPoint` / `mapper`
 
 ---
 

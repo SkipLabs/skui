@@ -1,0 +1,603 @@
+module RUi;
+
+// ============================================================================
+// Dimension Units (`Dim` & `DimSize`), Composable Decorations & 2D Affine
+// Transforms (`Transform2D`) — PARITY.md section 5.
+// ============================================================================
+
+// Dimension unit: either fixed (96 DPI CSS reference) or parent-relative (%).
+base class Dim uses Hashable, Orderable, Show {
+  children =
+  | Px(value: Float)
+  | Pt(value: Float)
+  | Inch(value: Float)
+  | Pica(value: Float)
+  | Cm(value: Float)
+  | Mm(value: Float)
+  | RWidth(percent: Float)
+  | RHeight(percent: Float)
+  | RMin(percent: Float)
+  | RMax(percent: Float)
+
+  // Resolves this dimension to logical pixels against `parentSize`.
+  fun resolve(parentSize: Geometry.Size = Geometry.Size::zero): Float
+  | Px(v) -> v
+  | Pt(v) -> v * 4.0 / 3.0
+  | Inch(v) -> v * 96.0
+  | Pica(v) -> v * 16.0
+  | Cm(v) -> v * 96.0 / 2.54
+  | Mm(v) -> v * 96.0 / 25.4
+  | RWidth(p) -> parentSize.width * p / 100.0
+  | RHeight(p) -> parentSize.height * p / 100.0
+  | RMin(p) -> Math.min(parentSize.width, parentSize.height) * p / 100.0
+  | RMax(p) -> Math.max(parentSize.width, parentSize.height) * p / 100.0
+
+  // Fixed-unit convenience converters (relative units evaluate against zero).
+  fun pixels(): Float {
+    this.resolve(Geometry.Size::zero)
+  }
+
+  fun points(): Float {
+    this.pixels() * 3.0 / 4.0
+  }
+
+  fun inches(): Float {
+    this.pixels() / 96.0
+  }
+
+  fun picas(): Float {
+    this.pixels() / 16.0
+  }
+
+  fun centimeters(): Float {
+    this.pixels() * 2.54 / 96.0
+  }
+
+  fun millimeters(): Float {
+    this.pixels() * 25.4 / 96.0
+  }
+
+  fun isRelative(): Bool {
+    this match {
+    | RWidth _
+    | RHeight _
+    | RMin _
+    | RMax _ ->
+      true
+    | _ -> false
+    }
+  }
+
+  fun toString(): String
+  | Px(v) -> `${v}px`
+  | Pt(v) -> `${v}pt`
+  | Inch(v) -> `${v}in`
+  | Pica(v) -> `${v}pc`
+  | Cm(v) -> `${v}cm`
+  | Mm(v) -> `${v}mm`
+  | RWidth(p) -> `${p}%w`
+  | RHeight(p) -> `${p}%h`
+  | RMin(p) -> `${p}%min`
+  | RMax(p) -> `${p}%max`
+
+  // Parses a CSS/skui dimension string (e.g. "12px", "10pt", "2.5cm", "50%w",
+  // "25%min", "50%" -> RMin, bare number -> Px). Case-insensitive, trims spaces.
+  static fun parse(raw: String): ?Dim {
+    s = raw.trim().lowercase();
+    if (s.isEmpty()) return None();
+    chars = s.chars().collect(Array);
+    n = chars.size();
+    i = 0;
+    if (i < n && (chars[i] == '+' || chars[i] == '-')) !i = i + 1;
+    hasDigits = false;
+    while (i < n && chars[i] >= '0' && chars[i] <= '9') {
+      !hasDigits = true;
+      !i = i + 1
+    };
+    if (i < n && chars[i] == '.') {
+      !i = i + 1;
+      while (i < n && chars[i] >= '0' && chars[i] <= '9') {
+        !hasDigits = true;
+        !i = i + 1
+      }
+    };
+    if (!hasDigits) return None();
+    numStr = String::fromChars(chars.slice(0, i));
+    unitStr = String::fromChars(chars.slice(i, n)).trim();
+    numStr.toFloatOption().flatMap(v ->
+      unitStr match {
+      | "" | "px" -> Some(Px(v))
+      | "pt" -> Some(Pt(v))
+      | "in" -> Some(Inch(v))
+      | "pc" -> Some(Pica(v))
+      | "cm" -> Some(Cm(v))
+      | "mm" -> Some(Mm(v))
+      | "%w" -> Some(RWidth(v))
+      | "%h" -> Some(RHeight(v))
+      | "%" | "%min" -> Some(RMin(v))
+      | "%max" -> Some(RMax(v))
+      | _ -> None()
+      }
+    )
+  }
+}
+
+// Dimensioned size pair that resolves against a parent size.
+class DimSize(
+  width: Dim,
+  height: Dim,
+  keepRatio: Bool = false,
+) uses Hashable, Orderable {
+  fun resolve(parentSize: Geometry.Size): Geometry.Size {
+    Geometry.Size(
+      this.width.resolve(parentSize),
+      this.height.resolve(parentSize),
+    )
+  }
+}
+
+// ============================================================================
+// Composable Decorations (`Decorated` node)
+// ============================================================================
+
+base class Decoration uses Hashable, Equality {
+  children =
+  // Layout-only inset decoration (emits no drawables).
+  | PaddingDec(insets: Geometry.Insets)
+  // Solid/rounded background fill with optional padding and Dim corner radius.
+  | BackgroundDec{
+    color: .Color,
+    padding: Geometry.Insets = Geometry.Insets::zero(),
+    optRadius: ?Dim = None(),
+    smooth: Float = 2.0,
+  }
+  // Per-side border lines (drawn inside the element's bounds, contributing
+  // their widths as layout padding for inner decorations / content).
+  | BorderLineDec{insets: Geometry.Insets, color: .Color}
+  // CSS-like gaussian box-shadow (radius = 3 * sigma, corner radius in Dim,
+  // offset, spread, optional cutout clip for translucent fills, optional fill).
+  | ShadowDec{
+    blurRadius: Float = 0.0,
+    color: .Color = Colors.black(),
+    padding: Geometry.Insets = Geometry.Insets::zero(),
+    optFill: ?.Color = None(),
+    optCornerRadius: ?Dim = None(),
+    offset: Geometry.Offset = Geometry.Offset::zero,
+    spread: Float = 0.0,
+    clip: Bool = false,
+  }
+  // Composes multiple decorations from outer to inner, deflating bounds by
+  // each layer's padding before painting the next.
+  | NestedDec(decorations: Array<Decoration>)
+
+  static fun borderAll(width: Float, color: .Color): Decoration {
+    BorderLineDec{insets => Geometry.Insets::all(width), color}
+  }
+
+  static fun paddingAll(value: Float): Decoration {
+    PaddingDec(Geometry.Insets::all(value))
+  }
+
+  fun totalPadding(): Geometry.Insets {
+    this match {
+    | PaddingDec(ins) -> ins
+    | BackgroundDec{padding} -> padding
+    | BorderLineDec{insets} -> insets
+    | ShadowDec{padding} -> padding
+    | NestedDec(decs) ->
+      l = 0.0;
+      t = 0.0;
+      r = 0.0;
+      b = 0.0;
+      for (d in decs) {
+        p = d.totalPadding();
+        !l = l + p.left;
+        !t = t + p.top;
+        !r = r + p.right;
+        !b = b + p.bottom
+      };
+      Geometry.Insets::fromLTRB(l, t, r, b)
+    }
+  }
+
+  fun emitDrawables(
+    support: Ui.DrawableSupport,
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    out: mutable Vector<Ui.Drawable>,
+  ): void {
+    this match {
+    | PaddingDec _ -> void
+    | BackgroundDec{color, optRadius, smooth} ->
+      optRadius match {
+      | Some(dim) ->
+        rad = dim.resolve(size);
+        if (rad > 0.0) {
+          out.push(support.roundedRectangle(offset, size, color, rad, smooth))
+        } else {
+          out.push(support.rectangle(offset, size, color))
+        }
+      | None() -> out.push(support.rectangle(offset, size, color))
+      }
+    | BorderLineDec{insets, color} ->
+      w = size.width;
+      h = size.height;
+      if (insets.top > 0.0) {
+        out.push(support.rectangle(offset, Geometry.Size(w, insets.top), color))
+      };
+      if (insets.bottom > 0.0) {
+        out.push(
+          support.rectangle(
+            Geometry.Offset(offset.dx, offset.dy + h - insets.bottom),
+            Geometry.Size(w, insets.bottom),
+            color,
+          ),
+        )
+      };
+      innerH = Math.max(0.0, h - insets.top - insets.bottom);
+      if (insets.left > 0.0 && innerH > 0.0) {
+        out.push(
+          support.rectangle(
+            Geometry.Offset(offset.dx, offset.dy + insets.top),
+            Geometry.Size(insets.left, innerH),
+            color,
+          ),
+        )
+      };
+      if (insets.right > 0.0 && innerH > 0.0) {
+        out.push(
+          support.rectangle(
+            Geometry.Offset(
+              offset.dx + w - insets.right,
+              offset.dy + insets.top,
+            ),
+            Geometry.Size(insets.right, innerH),
+            color,
+          ),
+        )
+      }
+    | ShadowDec{
+      blurRadius,
+      color,
+      optFill,
+      optCornerRadius,
+      offset => shadowOffset,
+      spread,
+      clip,
+    } ->
+      corner = optCornerRadius.map(d -> d.resolve(size)).default(0.0);
+      out.push(
+        support.boxShadow(
+          offset,
+          size,
+          blurRadius / 3.0,
+          color,
+          corner,
+          shadowOffset,
+          spread,
+          clip,
+        ),
+      );
+      optFill.each(fill ->
+        out.push(
+          support.boxShadow(offset, size, blurRadius / 30.0, fill, corner),
+        )
+      )
+    | NestedDec(decs) ->
+      curOff = offset;
+      curSz = size;
+      for (d in decs) {
+        d.emitDrawables(support, curOff, curSz, out);
+        pad = d.totalPadding();
+        !curOff = curOff + pad.topLeft();
+        !curSz = pad.deflateSize(curSz)
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 2D Affine Transform Matrix (`Transform2D`)
+// ============================================================================
+
+const transformNearbyZero: Float = 1.0 / (1.shl(12)).toFloat();
+
+value class TransformFlags(flags: Int) uses Hashable, Equality {
+  const identity: TransformFlags = TransformFlags(0x00);
+  const translate: TransformFlags = TransformFlags(0x01);
+  const scale: TransformFlags = TransformFlags(0x02);
+  const skew: TransformFlags = TransformFlags(0x04);
+
+  fun hasTranslate(): Bool {
+    this.flags.and(0x01) != 0
+  }
+
+  fun hasScale(): Bool {
+    this.flags.and(0x02) != 0
+  }
+
+  fun hasSkew(): Bool {
+    this.flags.and(0x04) != 0
+  }
+
+  fun isScaleTranslate(): Bool {
+    (this.hasScale() || this.hasTranslate()) && !this.hasSkew()
+  }
+
+  fun or(other: TransformFlags): TransformFlags {
+    TransformFlags(this.flags.or(other.flags))
+  }
+}
+
+// 6-element 2D affine matrix:
+//   x' = scaleX * x + skewX * y + translateX
+//   y' = skewY  * x + scaleY * y + translateY
+class Transform2D private (
+  scaleX: Float,
+  skewY: Float,
+  skewX: Float,
+  scaleY: Float,
+  translateX: Float,
+  translateY: Float,
+  flags: TransformFlags,
+) uses Hashable, Equality {
+  const identity: Transform2D = Transform2D(
+    1.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    TransformFlags::identity,
+  );
+
+  static fun fromRow(
+    scaleX: Float,
+    skewY: Float,
+    skewX: Float,
+    scaleY: Float,
+    translateX: Float,
+    translateY: Float,
+  ): Transform2D {
+    Transform2D(
+      scaleX,
+      skewY,
+      skewX,
+      scaleY,
+      translateX,
+      translateY,
+      static::computeFlags(
+        scaleX,
+        skewY,
+        skewX,
+        scaleY,
+        translateX,
+        translateY,
+      ),
+    )
+  }
+
+  static fun fromTranslate(tx: Float, ty: Float): Transform2D {
+    flags = if (tx != 0.0 || ty != 0.0) {
+      TransformFlags::translate
+    } else {
+      TransformFlags::identity
+    };
+    Transform2D(1.0, 0.0, 0.0, 1.0, tx, ty, flags)
+  }
+
+  static fun fromScale(sx: Float, sy: Float): Transform2D {
+    invariant(
+      sx != 0.0 && sy != 0.0,
+      "RUi.Transform2D: scale must not be zero",
+    );
+    flags = if (sx != 1.0 || sy != 1.0) {
+      TransformFlags::scale
+    } else {
+      TransformFlags::identity
+    };
+    Transform2D(sx, 0.0, 0.0, sy, 0.0, 0.0, flags)
+  }
+
+  static fun fromSkew(kx: Float, ky: Float): Transform2D {
+    flags = if (kx != 0.0 || ky != 0.0) {
+      TransformFlags::skew
+    } else {
+      TransformFlags::identity
+    };
+    Transform2D(1.0, ky, kx, 1.0, 0.0, 0.0, flags)
+  }
+
+  // Rotation by `radians` counter-clockwise around pivot `(px, py)`.
+  static fun fromRotation(
+    radians: Float,
+    px: Float = 0.0,
+    py: Float = 0.0,
+  ): Transform2D {
+    static::fromSinCosAt(Math.sin(radians), Math.cos(radians), px, py)
+  }
+
+  static fun fromSinCosAt(
+    sin: Float,
+    cos: Float,
+    x: Float,
+    y: Float,
+  ): Transform2D {
+    cosInv = 1.0 - cos;
+    static::fromRow(
+      cos,
+      sin,
+      -sin,
+      cos,
+      sin * y + cosInv * x,
+      -sin * x + cosInv * y,
+    )
+  }
+
+  static fun fromPoly(p0: Geometry.Offset, p1: Geometry.Offset): Transform2D {
+    static::fromRow(
+      p1.dy - p0.dy,
+      p0.dx - p1.dx,
+      p1.dx - p0.dx,
+      p1.dy - p0.dy,
+      p0.dx,
+      p0.dy,
+    )
+  }
+
+  // 2-point similarity transform mapping (src1, src2) -> (dst1, dst2).
+  static fun fromPolyToPoly(
+    src1: Geometry.Offset,
+    src2: Geometry.Offset,
+    dst1: Geometry.Offset,
+    dst2: Geometry.Offset,
+  ): Transform2D {
+    invSrc = static::fromPoly(src1, src2).invert();
+    static::fromPoly(dst1, dst2).concat(invSrc)
+  }
+
+  fun isIdentity(): Bool {
+    this.flags == TransformFlags::identity
+  }
+
+  fun isTranslate(): Bool {
+    this.flags == TransformFlags::translate
+  }
+
+  fun getScale(): (Float, Float) {
+    (this.scaleX, this.scaleY)
+  }
+
+  fun getSkew(): (Float, Float) {
+    (this.skewX, this.skewY)
+  }
+
+  fun getTranslate(): Geometry.Offset {
+    Geometry.Offset(this.translateX, this.translateY)
+  }
+
+  fun scale(sx: Float, sy: Float): Transform2D {
+    this.concat(static::fromScale(sx, sy))
+  }
+
+  fun postScale(sx: Float, sy: Float): Transform2D {
+    static::fromScale(sx, sy).concat(this)
+  }
+
+  fun translate(tx: Float, ty: Float): Transform2D {
+    this.concat(static::fromTranslate(tx, ty))
+  }
+
+  fun postTranslate(tx: Float, ty: Float): Transform2D {
+    static::fromTranslate(tx, ty).concat(this)
+  }
+
+  fun concat(other: Transform2D): Transform2D {
+    if (this.flags == TransformFlags::identity) {
+      other
+    } else if (other.flags == TransformFlags::identity) {
+      this
+    } else if (!this.flags.hasSkew() && !other.flags.hasSkew()) {
+      static::fromRow(
+        this.scaleX * other.scaleX,
+        0.0,
+        0.0,
+        this.scaleY * other.scaleY,
+        this.scaleX * other.translateX + this.translateX,
+        this.scaleY * other.translateY + this.translateY,
+      )
+    } else {
+      static::fromRow(
+        this.scaleX * other.scaleX + this.skewX * other.skewY,
+        this.skewY * other.scaleX + this.scaleY * other.skewY,
+        this.scaleX * other.skewX + this.skewX * other.scaleY,
+        this.skewY * other.skewX + this.scaleY * other.scaleY,
+        this.scaleX * other.translateX +
+          this.skewX * other.translateY +
+          this.translateX,
+        this.skewY * other.translateX +
+          this.scaleY * other.translateY +
+          this.translateY,
+      )
+    }
+  }
+
+  fun invert(): Transform2D {
+    if (this.flags == TransformFlags::identity) {
+      this
+    } else if (this.flags.isScaleTranslate()) {
+      if (this.flags.hasScale()) {
+        invariant(
+          this.scaleX != 0.0 && this.scaleY != 0.0,
+          "RUi.Transform2D: singular scale matrix",
+        );
+        invX = 1.0 / this.scaleX;
+        invY = 1.0 / this.scaleY;
+        static::fromRow(
+          invX,
+          0.0,
+          0.0,
+          invY,
+          -this.translateX * invX,
+          -this.translateY * invY,
+        )
+      } else {
+        static::fromTranslate(-this.translateX, -this.translateY)
+      }
+    } else {
+      det = this.scaleX * this.scaleY - this.skewX * this.skewY;
+      tol = transformNearbyZero * transformNearbyZero * transformNearbyZero;
+      invariant(
+        !Math.like(det, 0.0, tol),
+        "RUi.Transform2D: matrix cannot be inverted",
+      );
+      invDet = 1.0 / det;
+      static::fromRow(
+        this.scaleY * invDet,
+        -this.skewY * invDet,
+        -this.skewX * invDet,
+        this.scaleX * invDet,
+        (this.skewX * this.translateY - this.scaleY * this.translateX) * invDet,
+        (this.skewY * this.translateX - this.scaleX * this.translateY) * invDet,
+      )
+    }
+  }
+
+  fun mapPoint(offset: Geometry.Offset): Geometry.Offset {
+    if (this.flags == TransformFlags::identity) {
+      offset
+    } else if (this.flags == TransformFlags::translate) {
+      offset.translate(this.translateX, this.translateY)
+    } else if (this.flags.isScaleTranslate()) {
+      offset
+        .scale(this.scaleX, this.scaleY)
+        .translate(this.translateX, this.translateY)
+    } else {
+      Geometry.Offset(
+        offset.dx * this.scaleX + offset.dy * this.skewX + this.translateX,
+        offset.dx * this.skewY + offset.dy * this.scaleY + this.translateY,
+      )
+    }
+  }
+
+  fun mapper(): Geometry.Offset ~> Geometry.Offset {
+    offset ~> this.mapPoint(offset)
+  }
+
+  private static fun computeFlags(
+    sx: Float,
+    ky: Float,
+    kx: Float,
+    sy: Float,
+    tx: Float,
+    ty: Float,
+  ): TransformFlags {
+    flags = TransformFlags::identity;
+    if (sx != 1.0 || sy != 1.0) !flags = flags.or(TransformFlags::scale);
+    if (tx != 0.0 || ty != 0.0) !flags = flags.or(TransformFlags::translate);
+    if (ky != 0.0 || kx != 0.0) !flags = flags.or(TransformFlags::skew);
+    flags
+  }
+}
+
+module end;
