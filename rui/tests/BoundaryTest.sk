@@ -1,0 +1,495 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for Section 0 (PARITY.md): layout/geometry/element/interaction
+// invalidation boundaries. Each test stamps downstream SKStore map ticks on
+// unaffected subtrees/siblings to prove local updates stay strictly isolated.
+
+@test
+fun tightBoundaryIsolatesSiblingGeometryAndPaint(): void {
+  context = SKStore.Context::create{}.mclone();
+  leftText = RUi.Prop::create(context, "bnd-left-txt", "Hi");
+  rightText = RUi.Prop::create(context, "bnd-right-txt", "Stable");
+
+  // Two side-by-side tight Flex panes (like a split view). Changing the size
+  // of content inside the left pane must NOT touch geometry, style, or paint
+  // of anything in the right pane or the root Flex.
+  root = RUi.Flex{
+    key => Some("root-flex"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Boundary{
+            key => Some("left-pane"),
+            parentData => Some(RUi.FlexData{flex => 1}),
+            child => RUi.Const(
+              RUi.Align{
+                key => Some("left-align"),
+                alignment => RUi.Const(RUi.Alignment::topLeft),
+                child => RUi.Const(
+                  RUi.Text{
+                    key => Some("left-lbl"),
+                    text => RUi.Bound(leftText),
+                  },
+                ),
+              },
+            ),
+          },
+          RUi.Boundary{
+            key => Some("right-pane"),
+            parentData => Some(RUi.FlexData{flex => 1}),
+            child => RUi.Const(
+              RUi.Align{
+                key => Some("right-align"),
+                alignment => RUi.Const(RUi.Alignment::topLeft),
+                child => RUi.Const(
+                  RUi.Text{
+                    key => Some("right-lbl"),
+                    text => RUi.Bound(rightText),
+                  },
+                ),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 200.0),
+    MockSupport(),
+    "bnd-tight",
+  );
+  geomTick = pipe.geometryHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("bnd-tight", "geom-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  paintTick = pipe.paintHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("bnd-tight", "paint-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  depthTick = pipe.depthHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("bnd-tight", "depth-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  context.update();
+
+  leftLbl = RUi.ElementId::root.childNamed("left-pane")
+    .childNamed("left-align")
+    .childNamed("left-lbl");
+  rightPane = RUi.ElementId::root.childNamed("right-pane");
+  rightLbl = rightPane.childNamed("right-align").childNamed("right-lbl");
+
+  rootGeomBefore = geomTick.unsafeGet(context, RUi.ElementId::root).value;
+  rightPaneGeomBefore = geomTick.unsafeGet(context, rightPane).value;
+  rightLblGeomBefore = geomTick.unsafeGet(context, rightLbl).value;
+  rightLblPaintBefore = paintTick.unsafeGet(context, rightLbl).value;
+  depthBefore = depthTick.unsafeGet(context, rightLbl).value;
+
+  // Dramatically change left label width -> left-lbl resizes, but the tight
+  // left-pane stops invalidation before root-flex and right-pane.
+  leftText.set(context, "A much longer text that widens the left label");
+  context.update();
+
+  T.expectEq(
+    geomTick.unsafeGet(context, leftLbl).value > rootGeomBefore,
+    true,
+    "left label geometry updated",
+  );
+  T.expectEq(
+    geomTick.unsafeGet(context, RUi.ElementId::root).value,
+    rootGeomBefore,
+    "root geometry untouched across tight boundary",
+  );
+  T.expectEq(
+    geomTick.unsafeGet(context, rightPane).value,
+    rightPaneGeomBefore,
+    "right pane geometry untouched",
+  );
+  T.expectEq(
+    geomTick.unsafeGet(context, rightLbl).value,
+    rightLblGeomBefore,
+    "right label geometry untouched",
+  );
+  T.expectEq(
+    paintTick.unsafeGet(context, rightLbl).value,
+    rightLblPaintBefore,
+    "right label paint untouched",
+  );
+  T.expectEq(
+    depthTick.unsafeGet(context, rightLbl).value,
+    depthBefore,
+    "depth untouched on content change",
+  );
+}
+
+@test
+fun scrollActsAsGeometryAndLayoutBoundaryForSiblings(): void {
+  context = SKStore.Context::create{}.mclone();
+  itemHeight = RUi.Prop::create(context, "scr-item-h", 40.0);
+
+  // Bounded Scroll next to a sibling box. Scrolling or changing content size
+  // inside the Scroll must NOT recompute geometry of the Scroll itself, its
+  // parent Flex, or the sibling box.
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Scroll{
+            key => Some("scroll"),
+            parentData => Some(RUi.FlexData{flex => 1}),
+            axis => RUi.Const(Ui.VerticalAxis()),
+            child => RUi.Const(
+              RUi.Flex{
+                key => Some("col"),
+                direction => RUi.Const(Ui.VerticalAxis()),
+                mainAxisSize => RUi.Const(RUi.MainMin()),
+                items => RUi.Const(
+                  RUi.NodeList::fromArray(
+                    Array[
+                      RUi.Constrained{
+                        key => Some("dyn"),
+                        constraints => RUi.Bound(
+                          itemHeight.map(context, "scr-item-c", h ~>
+                            RUi.BoxConstraints::tight(100.0, h)
+                          ),
+                        ),
+                        child => RUi.Const(
+                          box(100.0, 40.0, Colors.red(), Some("dyn-box")),
+                        ),
+                      },
+                      box(100.0, 300.0, Colors.blue(), Some("tall")),
+                    ],
+                  ),
+                ),
+              },
+            ),
+          },
+          box(80.0, 80.0, Colors.green(), Some("sibling")),
+        ],
+      ),
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 120.0),
+    MockSupport(),
+    "bnd-scroll",
+  );
+  geomTick = pipe.geometryHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("bnd-scroll", "geom-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  context.update();
+
+  scrollId = RUi.ElementId::root.childNamed("scroll");
+  tallId = scrollId.childNamed("col").childNamed("tall");
+  siblingId = RUi.ElementId::root.childNamed("sibling");
+
+  rootTick0 = geomTick.unsafeGet(context, RUi.ElementId::root).value;
+  scrollTick0 = geomTick.unsafeGet(context, scrollId).value;
+  siblingTick0 = geomTick.unsafeGet(context, siblingId).value;
+
+  // 1. Scroll the Scroll pane: child moves, Scroll/root/sibling untouched.
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerWheel{position => Geometry.Offset(50.0, 50.0), deltaY => 50.0},
+  );
+  T.expectEq(
+    pipe.geometryHdl.unsafeGet(context, tallId).offset.dy,
+    -10.0,
+    "tall child scrolled by -50",
+  );
+  T.expectEq(
+    geomTick.unsafeGet(context, RUi.ElementId::root).value,
+    rootTick0,
+    "root geometry untouched on scroll",
+  );
+  T.expectEq(
+    geomTick.unsafeGet(context, scrollId).value,
+    scrollTick0,
+    "scroll frame geometry untouched on scroll",
+  );
+  T.expectEq(
+    geomTick.unsafeGet(context, siblingId).value,
+    siblingTick0,
+    "sibling geometry untouched on scroll",
+  );
+
+  // 2. Resize content inside the Scroll: tall child shifts, Scroll/root/sibling untouched.
+  itemHeight.set(context, 100.0);
+  context.update();
+  T.expectEq(
+    pipe.geometryHdl.unsafeGet(context, tallId).offset.dy,
+    50.0,
+    "tall child shifted inside scroll",
+  );
+  T.expectEq(
+    geomTick.unsafeGet(context, RUi.ElementId::root).value,
+    rootTick0,
+    "root geometry untouched when scroll content resizes",
+  );
+  T.expectEq(
+    geomTick.unsafeGet(context, siblingId).value,
+    siblingTick0,
+    "sibling geometry untouched when scroll content resizes",
+  );
+}
+
+@test
+fun componentBoundaryDoesNotReexpandSiblingComponent(): void {
+  context = SKStore.Context::create{}.mclone();
+  propA = RUi.Prop::create(context, "comp-a", 1);
+  propB = RUi.Prop::create(context, "comp-b", 10);
+
+  compA = RUi.Component{
+    key => Some("a"),
+    render => ctx ~> {
+      v = propA.get(ctx);
+      RUi.Text{key => Some("txt"), text => RUi.Const(`A=${v}`)}
+    },
+  };
+  compB = RUi.Component{
+    key => Some("b"),
+    render => ctx ~> {
+      v = propB.get(ctx);
+      RUi.Text{key => Some("txt"), text => RUi.Const(`B=${v}`)}
+    },
+  };
+  root = RUi.Flex{
+    items => RUi.Const(RUi.NodeList::fromArray(Array[compA, compB])),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 100.0),
+    MockSupport(),
+    "bnd-comp",
+  );
+  elemTick = pipe.elementsHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("bnd-comp", "elem-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  context.update();
+
+  idA = RUi.ElementId::root.childNamed("a");
+  idB = RUi.ElementId::root.childNamed("b");
+  rootElemBefore = elemTick.unsafeGet(context, RUi.ElementId::root).value;
+  bElemBefore = elemTick.unsafeGet(context, idB).value;
+
+  // Update propA -> only component A's subtree re-expands; root & B untouched.
+  propA.set(context, 2);
+  context.update();
+
+  T.expectEq(
+    elemTick.unsafeGet(context, idA).value > bElemBefore,
+    true,
+    "component A re-expanded",
+  );
+  T.expectEq(
+    elemTick.unsafeGet(context, RUi.ElementId::root).value,
+    rootElemBefore,
+    "root element untouched when child Component updates",
+  );
+  T.expectEq(
+    elemTick.unsafeGet(context, idB).value,
+    bElemBefore,
+    "sibling component B element untouched",
+  );
+}
+
+@test
+fun hoverAndFocusChangeWakeOnlyAffectedElements(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    gap => RUi.Const(10.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Button{key => Some("b1"), text => RUi.Const("One")},
+          RUi.Button{key => Some("b2"), text => RUi.Const("Two")},
+          RUi.Button{key => Some("b3"), text => RUi.Const("Three")},
+        ],
+      ),
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 100.0),
+    MockSupport(),
+    "bnd-interact",
+  );
+  interTick = pipe.interactionHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("bnd-interact", "inter-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  semTick = pipe.semanticsHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("bnd-interact", "sem-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  context.update();
+
+  b1 = RUi.ElementId::root.childNamed("b1");
+  b2 = RUi.ElementId::root.childNamed("b2");
+  b3 = RUi.ElementId::root.childNamed("b3");
+  r1 = pipe.geometryHdl.unsafeGet(context, b1).rect();
+  r2 = pipe.geometryHdl.unsafeGet(context, b2).rect();
+
+  b3Inter0 = interTick.unsafeGet(context, b3).value;
+  b3Sem0 = semTick.unsafeGet(context, b3).value;
+
+  // Hover b1, then move hover to b2, then focus b1 via Tab: b3 must never
+  // wake in interactionHdl or semanticsHdl.
+  _ = pipe.dispatch(context, RUi.PointerMove{position => r1.center()});
+  _ = pipe.dispatch(context, RUi.PointerMove{position => r2.center()});
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyTab()});
+
+  T.expectEq(pipe.hovered(context), Some(b2), "b2 hovered");
+  T.expectEq(pipe.focused(context), Some(b1), "b1 focused");
+  T.expectEq(
+    interTick.unsafeGet(context, b3).value,
+    b3Inter0,
+    "unrelated button b3 interaction untouched",
+  );
+  T.expectEq(
+    semTick.unsafeGet(context, b3).value,
+    b3Sem0,
+    "unrelated button b3 semantics untouched",
+  );
+}
+
+@test
+fun typingInBoundedTextEditorIsolatesSiblingPanel(): void {
+  context = SKStore.Context::create{}.mclone();
+  buf = RUi.TextBuffer::create(context, "bnd-ed-buf", "hello");
+
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Constrained{
+            key => Some("ed-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(240.0, 120.0)),
+            child => RUi.Const(
+              RUi.TextEditor{key => Some("ed"), buffer => buf},
+            ),
+          },
+          RUi.Button{key => Some("other"), text => RUi.Const("Other")},
+        ],
+      ),
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 120.0),
+    MockSupport(),
+    "bnd-editor",
+  );
+  geomTick = pipe.geometryHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("bnd-editor", "geom-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  paintTick = pipe.paintHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("bnd-editor", "paint-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  context.update();
+
+  edId = RUi.ElementId::root.childNamed("ed-box").childNamed("ed");
+  otherId = RUi.ElementId::root.childNamed("other");
+
+  edGeom0 = geomTick.unsafeGet(context, edId).value;
+  otherGeom0 = geomTick.unsafeGet(context, otherId).value;
+  otherPaint0 = paintTick.unsafeGet(context, otherId).value;
+
+  // Focus editor and insert a new line + text: editor size is tight, so
+  // neither editor's geometry nor the sibling button's geometry/paint moves.
+  pipe.setFocus(context, Some(edId));
+  context.update();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[RUi.KeyDown{key => RUi.KeyEnter()}, RUi.TextInput{text => "world"}],
+  );
+
+  T.expectEq(buf.lineCount(context), 2, "editor now has 2 lines");
+  T.expectEq(
+    geomTick.unsafeGet(context, edId).value,
+    edGeom0,
+    "tight editor geometry untouched on newline",
+  );
+  T.expectEq(
+    geomTick.unsafeGet(context, otherId).value,
+    otherGeom0,
+    "sibling geometry untouched while typing",
+  );
+  T.expectEq(
+    paintTick.unsafeGet(context, otherId).value,
+    otherPaint0,
+    "sibling paint untouched while typing",
+  );
+}
+
+module end;
