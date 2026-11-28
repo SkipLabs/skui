@@ -102,12 +102,17 @@ fun computeLayout(
 ): LayoutResult {
   element.node match {
   | node @ Flex _ -> layoutFlex(context, node, element, constraints, layouter)
+  | node @ Wrap _ -> layoutWrap(context, node, element, constraints, layouter)
   | node @ Stack _ -> layoutStack(context, node, element, constraints, layouter)
   | node @ Padding _ ->
     layoutPadding(context, node, element, constraints, layouter)
   | node @ Align _ -> layoutAlign(context, node, element, constraints, layouter)
   | node @ Constrained _ ->
     layoutConstrained(context, node, element, constraints, layouter)
+  | node @ AspectRatio _ ->
+    layoutAspectRatio(context, node, element, constraints, layouter)
+  | node @ Decorated _ ->
+    layoutDecorated(context, node, element, constraints, layouter)
   | Layer _
   | ThemeScope _
   | Semantics _
@@ -378,23 +383,121 @@ fun layoutConstrained(
   layouter: Layouter,
 ): LayoutResult {
   additional = node.constraints.get(context);
-  effective = constraints.enforce(additional);
+  enforced = node.enforced.get(context);
+  effective = if (enforced) constraints.enforce(additional) else additional;
   if (element.childIds.isEmpty()) {
-    return LayoutResult(effective.smallest())
+    sz = effective.smallest();
+    return LayoutResult(if (enforced) constraints.constrain(sz) else sz)
   };
   childId = element.childIds[0];
   // Tight effective constraints fix Constrained's size without depending on
   // the child's layout (acting as an automatic layout invalidation boundary).
   if (effective.isTight()) {
+    sz = effective.biggest();
     return LayoutResult(
-      constraints.constrain(effective.biggest()),
+      if (enforced) constraints.constrain(sz) else sz,
       Array[ChildPlacement(childId, Geometry.Offset::zero, effective)],
     )
   };
   childSize = layouter.measure(context, childId, effective);
   LayoutResult(
-    constraints.constrain(childSize),
+    if (enforced) constraints.constrain(childSize) else childSize,
     Array[ChildPlacement(childId, Geometry.Offset::zero, effective)],
+  )
+}
+
+fun layoutAspectRatio(
+  context: mutable SKStore.Context,
+  node: AspectRatio,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  if (element.childIds.isEmpty()) {
+    return LayoutResult(constraints.smallest())
+  };
+  childId = element.childIds[0];
+  rawRatio = node.ratio.get(context);
+  centered = node.centered.get(context);
+
+  // When ratio <= 0, probe the child's natural size to preserve its aspect ratio.
+  (ratio, baseSize) = if (rawRatio <= 0.0) {
+    nat = layouter.measure(context, childId, BoxConstraints::unbounded());
+    r = if (nat.width > 0.0 && nat.height > 0.0) {
+      nat.width / nat.height
+    } else {
+      1.0
+    };
+    (r, constraints.constrain(nat))
+  } else {
+    outerW = if (constraints.hasBoundedWidth()) constraints.maxWidth else {
+      constraints.minWidth
+    };
+    outerH = if (constraints.hasBoundedHeight()) constraints.maxHeight else {
+      constraints.minHeight
+    };
+    b = if (outerW > 0.0 && outerH > 0.0) {
+      Geometry.Size(outerW, outerH)
+    } else if (outerW > 0.0) {
+      Geometry.Size(outerW, outerW / rawRatio)
+    } else if (outerH > 0.0) {
+      Geometry.Size(outerH * rawRatio, outerH)
+    } else {
+      nat = layouter.measure(context, childId, BoxConstraints::unbounded());
+      constraints.constrain(nat)
+    };
+    (rawRatio, constraints.constrain(b))
+  };
+
+  w = baseSize.width;
+  h = w / ratio;
+  if (h > baseSize.height) {
+    !h = baseSize.height;
+    !w = h * ratio
+  };
+  childConstraints = BoxConstraints::tight(w, h);
+  offset = if (centered) {
+    Geometry.Offset(
+      Math.max(0.0, (baseSize.width - w) * 0.5),
+      Math.max(0.0, (baseSize.height - h) * 0.5),
+    )
+  } else {
+    Geometry.Offset::zero
+  };
+  LayoutResult(
+    baseSize,
+    Array[ChildPlacement(childId, offset, childConstraints)],
+  )
+}
+
+fun layoutDecorated(
+  context: mutable SKStore.Context,
+  node: Decorated,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  insets = node.decoration.get(context).totalPadding();
+  if (element.childIds.isEmpty()) {
+    return LayoutResult(
+      constraints.constrain(
+        Geometry.Size(insets.horizontal(), insets.vertical()),
+      ),
+    )
+  };
+  childId = element.childIds[0];
+  innerConstraints = constraints.deflate(insets);
+  if (constraints.isTight()) {
+    return LayoutResult(
+      constraints.biggest(),
+      Array[ChildPlacement(childId, insets.topLeft(), innerConstraints)],
+    )
+  };
+  childSize = layouter.measure(context, childId, innerConstraints);
+  totalSize = constraints.constrain(insets.inflateSize(childSize));
+  LayoutResult(
+    totalSize,
+    Array[ChildPlacement(childId, insets.topLeft(), innerConstraints)],
   )
 }
 
@@ -447,6 +550,9 @@ fun layoutFlex(
   crossAlign = node.crossAxisAlignment.get(context);
   mainAxisSize = node.mainAxisSize.get(context);
   gap = Math.max(0.0, node.gap.get(context));
+  mainReversed = node.mainReversed.get(context);
+  crossReversed = node.crossReversed.get(context);
+  ignoreCross = node.ignoreCross.get(context);
   childIds = element.childIds;
   n = childIds.size();
   if (n == 0) {
@@ -471,11 +577,12 @@ fun layoutFlex(
   crossExtent = 0.0;
 
   makeInnerConstraints = (minM: Float, maxM: Float, stretchCross: Bool) -> {
-    cMin = if (stretchCross && maxCross < Float::inf) maxCross else 0.0;
+    cMax = if (ignoreCross) Float::inf else maxCross;
+    cMin = if (stretchCross && cMax < Float::inf) cMax else 0.0;
     if (isHoriz) {
-      BoxConstraints(minM, maxM, cMin, maxCross)
+      BoxConstraints(minM, maxM, cMin, cMax)
     } else {
-      BoxConstraints(cMin, maxCross, minM, maxM)
+      BoxConstraints(cMin, cMax, minM, maxM)
     }
   };
   stretch = crossAlign is CrossStretch _;
@@ -560,14 +667,15 @@ fun layoutFlex(
 
   placements = mutable Vector<ChildPlacement>[];
   posMain = leadingSpace;
-  for (i in Range(0, n)) {
+  for (step in Range(0, n)) {
+    i = if (mainReversed) n - 1 - step else step;
     sz = childSizes[i];
     childCross = axis.cross(sz);
     posCross = crossAlign match {
     | CrossStart()
     | CrossStretch() ->
-      0.0
-    | CrossEnd() -> actualCross - childCross
+      if (crossReversed) actualCross - childCross else 0.0
+    | CrossEnd() -> if (crossReversed) 0.0 else actualCross - childCross
     | CrossCenter() -> (actualCross - childCross) * 0.5
     };
     placements.push(
@@ -578,6 +686,160 @@ fun layoutFlex(
       ),
     );
     !posMain = posMain + axis.main(sz) + betweenSpace
+  };
+
+  LayoutResult(containerSize, placements.toArray())
+}
+
+// Helper computing (leadingOffset, stepGap) for `MainAxisAlignment`.
+private fun distributeRunSpace(
+  align: MainAxisAlignment,
+  remaining: Float,
+  baseGap: Float,
+  count: Int,
+): (Float, Float) {
+  align match {
+  | MainStart() -> (0.0, baseGap)
+  | MainEnd() -> (remaining, baseGap)
+  | MainCenter() -> (remaining * 0.5, baseGap)
+  | MainSpaceBetween() ->
+    extra = if (count > 1) remaining / (count - 1).toFloat() else 0.0;
+    (0.0, baseGap + extra)
+  | MainSpaceAround() ->
+    extra = if (count > 0) remaining / count.toFloat() else 0.0;
+    (extra * 0.5, baseGap + extra)
+  | MainSpaceEvenly() ->
+    extra = remaining / (count + 1).toFloat();
+    (extra, baseGap + extra)
+  }
+}
+
+// Multi-run wrapping flow layout (Flutter-style Wrap): lays out children
+// along `direction`, starting a new run whenever a child would exceed the
+// bounded main-axis extent, then aligns runs (`runAlignment`) and items
+// within each run (`mainAxisAlignment`, `crossAxisAlignment`).
+fun layoutWrap(
+  context: mutable SKStore.Context,
+  node: Wrap,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  axis = node.direction.get(context);
+  mainAlign = node.mainAxisAlignment.get(context);
+  crossAlign = node.crossAxisAlignment.get(context);
+  runAlign = node.runAlignment.get(context);
+  spacing = Math.max(0.0, node.spacing.get(context));
+  runSpacing = Math.max(0.0, node.runSpacing.get(context));
+  mainReversed = node.mainReversed.get(context);
+  crossReversed = node.crossReversed.get(context);
+  childIds = element.childIds;
+  n = childIds.size();
+  if (n == 0) {
+    return LayoutResult(constraints.smallest())
+  };
+
+  isHoriz = axis is Ui.HorizontalAxis _;
+  maxMain = if (isHoriz) constraints.maxWidth else constraints.maxHeight;
+  minMain = if (isHoriz) constraints.minWidth else constraints.minHeight;
+  maxCross = if (isHoriz) constraints.maxHeight else constraints.maxWidth;
+  minCross = if (isHoriz) constraints.minHeight else constraints.minWidth;
+
+  childConstraint = if (isHoriz) {
+    BoxConstraints(0.0, maxMain, 0.0, maxCross)
+  } else {
+    BoxConstraints(0.0, maxCross, 0.0, maxMain)
+  };
+
+  // Measure every child loosely and group into runs.
+  childSizes = Array::mfill(n, Geometry.Size::zero);
+  // Each run: (indices, runMainExtent, runCrossExtent).
+  runs = mutable Vector<(Array<Int>, Float, Float)>[];
+  curIndices = mutable Vector<Int>[];
+  curMain = 0.0;
+  curCross = 0.0;
+
+  for (i in Range(0, n)) {
+    sz = layouter.measure(context, childIds[i], childConstraint);
+    childSizes.set(i, sz);
+    itemMain = axis.main(sz);
+    itemCross = axis.cross(sz);
+    nextMain = if (curIndices.isEmpty()) itemMain else {
+      curMain + spacing + itemMain
+    };
+    if (!curIndices.isEmpty() && maxMain < Float::inf && nextMain > maxMain) {
+      runs.push((curIndices.toArray(), curMain, curCross));
+      !curIndices = mutable Vector<Int>[i];
+      !curMain = itemMain;
+      !curCross = itemCross
+    } else {
+      curIndices.push(i);
+      !curMain = nextMain;
+      !curCross = Math.max(curCross, itemCross)
+    }
+  };
+  if (!curIndices.isEmpty()) {
+    runs.push((curIndices.toArray(), curMain, curCross))
+  };
+
+  runCount = runs.size();
+  contentMain = 0.0;
+  contentCross = runSpacing * Math.max(0, runCount - 1).toFloat();
+  for (run in runs) {
+    !contentMain = Math.max(contentMain, run.i1);
+    !contentCross = contentCross + run.i2
+  };
+
+  actualMain = Math.clamp(contentMain, minMain, maxMain);
+  actualCross = Math.clamp(contentCross, minCross, maxCross);
+  containerSize = axis.size(actualMain, actualCross);
+
+  remCross = Math.max(0.0, actualCross - contentCross);
+  (leadCross, stepRunGap) = distributeRunSpace(
+    runAlign,
+    remCross,
+    runSpacing,
+    runCount,
+  );
+
+  placements = mutable Vector<ChildPlacement>[];
+  posCross = leadCross;
+  for (rStep in Range(0, runCount)) {
+    rIdx = if (crossReversed) runCount - 1 - rStep else rStep;
+    (indices, runMain, runCross) = runs[rIdx];
+    remMain = Math.max(0.0, actualMain - runMain);
+    (leadMain, stepItemGap) = distributeRunSpace(
+      mainAlign,
+      remMain,
+      spacing,
+      indices.size(),
+    );
+    posMain = leadMain;
+    for (iStep in Range(0, indices.size())) {
+      idx = if (mainReversed) {
+        indices[indices.size() - 1 - iStep]
+      } else {
+        indices[iStep]
+      };
+      sz = childSizes[idx];
+      itemCross = axis.cross(sz);
+      localCross = crossAlign match {
+      | CrossStart()
+      | CrossStretch() ->
+        0.0
+      | CrossEnd() -> runCross - itemCross
+      | CrossCenter() -> (runCross - itemCross) * 0.5
+      };
+      placements.push(
+        ChildPlacement(
+          childIds[idx],
+          axis.offset(posMain, posCross + localCross),
+          childConstraint,
+        ),
+      );
+      !posMain = posMain + axis.main(sz) + stepItemGap
+    };
+    !posCross = posCross + runCross + stepRunGap
   };
 
   LayoutResult(containerSize, placements.toArray())

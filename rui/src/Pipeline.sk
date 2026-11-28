@@ -483,9 +483,19 @@ fun isStatePressed(state: ElementState): Bool {
   }
 }
 
+// Whether a Stack child carries `StackData{opaque => true}`, blocking
+// hit-testing and focus traversal for siblings stacked behind it.
+private fun isOpaqueStackChild(el: Element): Bool {
+  el.parentData match {
+  | Some(sd @ StackData _) -> sd.opaque
+  | _ -> false
+  }
+}
+
 // Finds the topmost interactive element at `pos` using tracked reads of
 // elements, geometry, and depth so hover updates automatically when layout
-// moves under a stationary pointer.
+// moves under a stationary pointer. Respects `StackData{opaque => true}`:
+// an opaque stack child covering `pos` blocks siblings stacked behind it.
 fun findHoveredElement(
   context: mutable SKStore.Context,
   elementsHdl: SKStore.EHandle<ElementId, Element>,
@@ -511,8 +521,29 @@ fun findHoveredElement(
           }
         })
       };
-      for (cid in el.childIds) {
-        stack.push(cid)
+      if (el.node is Stack _) {
+        // Traverse Stack children from topmost (last) down; stop descending
+        // into earlier siblings once an opaque child covers `pos`.
+        n = el.childIds.size();
+        i = n - 1;
+        while (i >= 0) {
+          cid = el.childIds[i];
+          stack.push(cid);
+          blocked = elementsHdl.maybeGet(context, cid) match {
+          | Some(cel) if (isOpaqueStackChild(cel)) ->
+            geometryHdl
+              .maybeGet(context, cid)
+              .map(g -> g.hitsPoint(pos))
+              .default(false)
+          | _ -> false
+          };
+          if (blocked) break void;
+          !i = i - 1
+        }
+      } else {
+        for (cid in el.childIds) {
+          stack.push(cid)
+        }
       }
     })
   };
@@ -851,6 +882,7 @@ class Pipeline private (
 
   // Hit tests the committed geometry (including active rounded clips) and
   // depth outside the graph, returning the topmost element containing `pos`.
+  // Respects `StackData{opaque => true}` (modal veils/dialogs block behind).
   fun hitTest(
     context: readonly SKStore.Context,
     pos: Geometry.Offset,
@@ -871,8 +903,26 @@ class Pipeline private (
             })
           }
         });
-        for (cid in el.childIds) {
-          stack.push(cid)
+        if (el.node is Stack _) {
+          n = el.childIds.size();
+          i = n - 1;
+          while (i >= 0) {
+            cid = el.childIds[i];
+            stack.push(cid);
+            blocked = this.elementsHdl.unsafeMaybeGet(context, cid) match {
+            | Some(cel) if (isOpaqueStackChild(cel)) ->
+              this.geometryHdl.unsafeMaybeGet(context, cid)
+                .map(g -> g.hitsPoint(pos))
+                .default(false)
+            | _ -> false
+            };
+            if (blocked) break void;
+            !i = i - 1
+          }
+        } else {
+          for (cid in el.childIds) {
+            stack.push(cid)
+          }
         }
       })
     };
@@ -941,8 +991,23 @@ class Pipeline private (
       }
     });
     this.elementsHdl.unsafeMaybeGet(context, id).each(el -> {
-      for (cid in el.childIds) {
-        this.collectFocusable(context, cid, out)
+      if (el.node is Stack _) {
+        // When a Stack has an opaque child (e.g. a modal dialog), restrict
+        // Tab focus traversal to the topmost opaque child and any siblings
+        // stacked above it.
+        startIdx = 0;
+        for (i in Range(0, el.childIds.size())) {
+          this.elementsHdl.unsafeMaybeGet(context, el.childIds[i]).each(cel -> {
+            if (isOpaqueStackChild(cel)) !startIdx = i
+          })
+        };
+        for (i in Range(startIdx, el.childIds.size())) {
+          this.collectFocusable(context, el.childIds[i], out)
+        }
+      } else {
+        for (cid in el.childIds) {
+          this.collectFocusable(context, cid, out)
+        }
       }
     })
   }
