@@ -162,13 +162,20 @@ fun layoutText(
 ): LayoutResult {
   style = layouter.style(context, element.id);
   spec = style.font.default(FontSpec{family => "sans", size => 14.0});
-  measured = layouter.fonts.measureText(
+  maxInnerW = if (constraints.hasBoundedWidth()) {
+    Math.max(0.0, constraints.maxWidth - style.padding.horizontal())
+  } else {
+    Float::inf
+  };
+  shaped = shapeText(
     context,
+    layouter.fonts,
     node.text.get(context),
     spec,
-    style.lineHeightFactor,
+    style.textLayout,
+    maxInnerW,
   );
-  padded = style.padding.inflateSize(measured).max(style.minSize);
+  padded = style.padding.inflateSize(shaped.size).max(style.minSize);
   baseline = layouter.fonts.face(context, spec).map(f ->
     style.padding.top + f.metrics.ascent.toFloat()
   );
