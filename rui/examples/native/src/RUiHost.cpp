@@ -2,6 +2,7 @@
 // Translates window/pointer/wheel/keyboard events into RUi's ordered event
 // dispatch and renders RUi's sorted draw list via GLRender.DrawList.
 #include "SDLWindow.h"
+#include <cmath>
 #include <iostream>
 
 #define TXT(from, to) std::string to(from, SKIP_String_byteSize(from))
@@ -93,12 +94,32 @@ void SKIP_RUiDemo_run(uint64_t demoId, uint64_t width, uint64_t height,
                       char *skTitle) {
   TXT(skTitle, title);
   try {
+    skui::initialize();
+    uint32_t w = (uint32_t)width;
+    uint32_t h = (uint32_t)height;
+    if (w == 0 || h == 0) {
+      SDL_DisplayID display = SDL_GetPrimaryDisplay();
+      SDL_Rect bounds;
+      if (SDL_GetDisplayBounds(display, &bounds) && bounds.w > 0 &&
+          bounds.h > 0) {
+        float scale = SDL_GetDisplayContentScale(display);
+        if (scale <= 0.0f) {
+          scale = 1.0f;
+        }
+        if (w == 0) {
+          w = (uint32_t)std::floor(bounds.w / scale);
+        }
+        if (h == 0) {
+          h = (uint32_t)std::floor(bounds.h / scale);
+        }
+      }
+    }
     RUiHandler handler(demoId);
     skui::WindowOptions options;
     options.wId = 0;
     options.title = title;
-    options.width = (uint32_t)width;
-    options.height = (uint32_t)height;
+    options.width = w;
+    options.height = h;
     options.framePerSecond = 60;
     skui::Window window(options, &handler);
     skui::run([](uint32_t, uint32_t, uint32_t) {});
