@@ -1,0 +1,988 @@
+module RUiDemo;
+
+// Interactive RUi example runner on SDL 3 + ANGLE using GLRender.DrawList.
+// Bridges RUi.Pipeline directly to OpenGL (rounded shader clipping, depth
+// sorting, MSDF text via Roboto, custom lit materials, and pure event
+// reducers).
+
+class App(
+  context: SKStore.Context,
+  pipeline: RUi.Pipeline,
+  lastTick: Int,
+  optDrawList: ?GLRender.DrawList,
+)
+
+const demoShowcase: Int = 0;
+const demoList: Int = 1;
+const demoSurfaces: Int = 2;
+
+fun main(): void {
+  command = Cli.Command("ruidemo")
+    .about("Interactive examples for RUi (Reactive UI)")
+    .subcommand(
+      Cli.Command("showcase").about(
+        "Buttons, toggles, theme switch, lit surface, scroll list and overlay",
+      ),
+    )
+    .subcommand(
+      Cli.Command("list").about(
+        "500-row page-virtualized LazyList inside a rounded Clip Scroll",
+      ),
+    )
+    .subcommand(
+      Cli.Command("surfaces").about(
+        "Custom lit shader surfaces driven by reactive Theme.lights",
+      ),
+    )
+    .help();
+  args = command.parseArgs();
+  args.maybeGetSubcommand() match {
+  | Some("showcase") -> run(demoShowcase, 920, 640, "RUi — Showcase")
+  | Some("list") -> run(demoList, 720, 560, "RUi — Virtualized LazyList")
+  | Some("surfaces") -> run(demoSurfaces, 860, 580, "RUi — Lit Surfaces")
+  | _ -> print_string(Cli.usage(args.cmd, true))
+  }
+}
+
+@cpp_extern("SKIP_RUiDemo_run")
+native fun run(demoId: Int, width: Int, height: Int, title: String): void;
+
+fun lightTheme(): RUi.Theme {
+  RUi.Theme::default()
+    .withColor(RUi.ThemeTokens::surfaceColor, .Color::rgbaInt(255, 255, 255))
+    .withColor(RUi.ThemeTokens::textColor, .Color::rgbaInt(24, 24, 27))
+    .withColor(RUi.ThemeTokens::accentColor, .Color::rgbaInt(37, 99, 235))
+    .withColor(RUi.ThemeTokens::borderColor, .Color::rgbaInt(203, 213, 225))
+    .withFont(
+      RUi.ThemeTokens::bodyFont,
+      RUi.FontSpec{family => "sans", size => 15.0, msdfSize => 32.0},
+    )
+    .withFont(
+      RUi.ThemeTokens::labelFont,
+      RUi.FontSpec{family => "sans", size => 15.0, msdfSize => 32.0},
+    )
+    .withFont(
+      RUi.ThemeTokens::actionFont,
+      RUi.FontSpec{family => "bold", size => 14.0, msdfSize => 32.0},
+    )
+}
+
+fun darkTheme(): RUi.Theme {
+  lightTheme()
+    .withColor(RUi.ThemeTokens::surfaceColor, .Color::rgbaInt(39, 44, 56))
+    .withColor(RUi.ThemeTokens::textColor, .Color::rgbaInt(241, 245, 249))
+    .withColor(RUi.ThemeTokens::accentColor, .Color::rgbaInt(96, 165, 250))
+    .withColor(RUi.ThemeTokens::onAccentColor, .Color::rgbaInt(15, 23, 42))
+    .withColor(RUi.ThemeTokens::borderColor, .Color::rgbaInt(71, 85, 105))
+    .withColor(
+      RUi.ThemeTokens::hoverOverlayColor,
+      .Color::rgbaInt(255, 255, 255, 24),
+    )
+    .withColor(
+      RUi.ThemeTokens::pressedOverlayColor,
+      .Color::rgbaInt(255, 255, 255, 48),
+    )
+    .withLights(
+      Array[
+        Ui.AmbientLight(Colors.white(), 0.22),
+        Ui.PointLight(.Color::rgbaInt(96, 165, 250), 0.15, 0.1, 1.3, 1.0),
+        Ui.PointLight(.Color::rgbaInt(244, 114, 182), 0.9, 0.9, 0.8, 0.85),
+      ],
+    )
+}
+
+fun makeFonts(context: mutable SKStore.Context, prefix: String): RUi.FontStore {
+  fonts = RUi.FontStore::create(context, prefix);
+  fonts.registerBytes(context, "sans", Base64.decode(Roboto.regularB64()));
+  fonts.registerBytes(context, "bold", Base64.decode(Roboto.boldB64()));
+  fonts
+}
+
+fun makeSupport(): Ui.DrawableSupport {
+  SKUIGL.DrawableSupport(SKUI.pictureToTexturable)
+}
+
+fun buildShowcase(
+  context: mutable SKStore.Context,
+  width: Int,
+  height: Int,
+): RUi.Pipeline {
+  countProp = RUi.Prop::create(context, "demo-count", 0);
+  darkProp = RUi.Prop::create(context, "demo-dark", false);
+  menuOpenProp = RUi.Prop::create(context, "demo-menu-open", false);
+  statusProp = RUi.Prop::create(
+    context,
+    "demo-status",
+    "Click a button or scroll the list",
+  );
+
+  themeProp = darkProp.map(context, "demo-theme", isDark ~>
+    if (isDark) darkTheme() else lightTheme()
+  );
+  bgColorProp = darkProp.map(context, "demo-bg", isDark ~>
+    if (isDark) .Color::rgbaInt(22, 25, 34) else .Color::rgbaInt(241, 245, 249)
+  );
+  cardColorProp = darkProp.map(context, "demo-card", isDark ~>
+    if (isDark) .Color::rgbaInt(30, 35, 48) else Colors.white()
+  );
+  countTextProp = countProp.map(context, "demo-count-txt", n ~> `Clicks: ${n}`);
+  mat = RUi.litSurfaceMaterial();
+
+  header = RUi.Flex{
+    key => Some("header"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+    gap => RUi.Const(14.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Text{
+            key => Some("title"),
+            text => RUi.Const("RUi Reactive Framework Demo"),
+            font => RUi.Const(
+              Some(
+                RUi.FontSpec{family => "bold", size => 22.0, msdfSize => 32.0},
+              ),
+            ),
+          },
+          RUi.Toggle{
+            key => Some("dark-switch"),
+            label => RUi.Const("Dark Theme"),
+            kind => RUi.Const(RUi.SwitchToggle()),
+            checked => RUi.Bound(darkProp),
+            checkedProp => Some(darkProp),
+          },
+        ],
+      ),
+    ),
+  };
+
+  actionsRow = RUi.Flex{
+    key => Some("actions"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+    gap => RUi.Const(12.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Button{
+            key => Some("inc"),
+            text => RUi.Const("Increment"),
+            kind => RUi.Const(RUi.PrimaryButton()),
+            onPress => Some(ctx ~> {
+              next = countProp.unsafeGet(ctx) + 1;
+              countProp.set(ctx, next);
+              statusProp.set(ctx, `Incremented to ${next}`);
+              ctx.update()
+            }),
+          },
+          RUi.Button{
+            key => Some("reset"),
+            text => RUi.Const("Reset"),
+            kind => RUi.Const(RUi.StandardButton()),
+            onPress => Some(ctx ~> {
+              countProp.set(ctx, 0);
+              statusProp.set(ctx, "Counter reset");
+              ctx.update()
+            }),
+          },
+          RUi.Overlay{
+            key => Some("menu-overlay"),
+            visible => RUi.Bound(menuOpenProp),
+            placement => RUi.Const(RUi.BelowStart(6.0)),
+            layer => RUi.Const(RUi.OverlayLayer()),
+            anchor => RUi.Const(
+              RUi.Button{
+                key => Some("menu-btn"),
+                text => RUi.Const("Menu Popup"),
+                kind => RUi.Const(RUi.StandardButton()),
+                onPress => Some(ctx ~> {
+                  menuOpenProp.set(ctx, !menuOpenProp.unsafeGet(ctx));
+                  ctx.update()
+                }),
+              },
+            ),
+            overlay => RUi.Const(
+              RUi.Constrained{
+                constraints => RUi.Const(
+                  RUi.BoxConstraints::tight(190.0, 108.0),
+                ),
+                child => RUi.Const(
+                  RUi.Stack{
+                    fit => RUi.Const(RUi.StackExpand()),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[
+                          RUi.Shape{
+                            key => Some("menu-bg"),
+                            kind => RUi.Const(RUi.RoundedRectShape(10.0)),
+                            color => RUi.Bound(cardColorProp),
+                            border => RUi.Const(
+                              Some(
+                                Ui.Border(.Color::rgbaInt(100, 116, 139), 1.5),
+                              ),
+                            ),
+                          },
+                          RUi.Padding{
+                            key => Some("menu-pad"),
+                            insets => RUi.Const(Geometry.Insets::all(10.0)),
+                            child => RUi.Const(
+                              RUi.Flex{
+                                direction => RUi.Const(Ui.VerticalAxis()),
+                                gap => RUi.Const(8.0),
+                                items => RUi.Const(
+                                  RUi.NodeList::fromArray(
+                                    Array[
+                                      RUi.Button{
+                                        key => Some("add10"),
+                                        text => RUi.Const("Add +10"),
+                                        kind => RUi.Const(RUi.PrimaryButton()),
+                                        onPress => Some(ctx ~> {
+                                          next = countProp.unsafeGet(ctx) + 10;
+                                          countProp.set(ctx, next);
+                                          statusProp.set(
+                                            ctx,
+                                            "Added +10 from overlay",
+                                          );
+                                          menuOpenProp.set(ctx, false);
+                                          ctx.update()
+                                        }),
+                                      },
+                                      RUi.Button{
+                                        key => Some("close"),
+                                        text => RUi.Const("Close"),
+                                        onPress => Some(ctx ~> {
+                                          menuOpenProp.set(ctx, false);
+                                          ctx.update()
+                                        }),
+                                      },
+                                    ],
+                                  ),
+                                ),
+                              },
+                            ),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+              },
+            ),
+          },
+          RUi.Text{
+            key => Some("counter"),
+            text => RUi.Bound(countTextProp),
+            font => RUi.Const(
+              Some(
+                RUi.FontSpec{family => "bold", size => 16.0, msdfSize => 32.0},
+              ),
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+
+  // Left card: Lit bevelled custom surface + status text.
+  leftCard = RUi.Constrained{
+    key => Some("left-card"),
+    constraints => RUi.Const(RUi.BoxConstraints::tight(360.0, 380.0)),
+    child => RUi.Const(
+      RUi.Stack{
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Shape{
+                key => Some("card-bg"),
+                kind => RUi.Const(RUi.RoundedRectShape(14.0)),
+                color => RUi.Bound(cardColorProp),
+                border => RUi.Const(
+                  Some(Ui.Border(.Color::rgbaInt(148, 163, 184, 120), 1.0)),
+                ),
+              },
+              RUi.Padding{
+                key => Some("card-pad"),
+                insets => RUi.Const(Geometry.Insets::all(20.0)),
+                child => RUi.Const(
+                  RUi.Flex{
+                    direction => RUi.Const(Ui.VerticalAxis()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+                    gap => RUi.Const(16.0),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[
+                          RUi.Text{
+                            key => Some("sec1"),
+                            text => RUi.Const("Lit Material Surface"),
+                            font => RUi.Const(
+                              Some(
+                                RUi.FontSpec{
+                                  family => "bold",
+                                  size => 16.0,
+                                  msdfSize => 32.0,
+                                },
+                              ),
+                            ),
+                          },
+                          RUi.Surface{
+                            key => Some("lit-panel"),
+                            material => RUi.Const(mat),
+                            uniforms => RUi.Const(
+                              Map[
+                                "u_baseColor" => Ui.UColor(
+                                  .Color::rgbaInt(59, 130, 246),
+                                ),
+                                "u_radius" => Ui.UFloat(18.0),
+                                "u_bevel" => Ui.UFloat(14.0),
+                                "u_shininess" => Ui.UFloat(28.0),
+                              ],
+                            ),
+                            preferredSize => RUi.Const(
+                              Geometry.Size(320.0, 120.0),
+                            ),
+                          },
+                          RUi.Surface{
+                            key => Some("lit-panel2"),
+                            material => RUi.Const(mat),
+                            uniforms => RUi.Const(
+                              Map[
+                                "u_baseColor" => Ui.UColor(
+                                  .Color::rgbaInt(16, 185, 129),
+                                ),
+                                "u_radius" => Ui.UFloat(24.0),
+                                "u_bevel" => Ui.UFloat(16.0),
+                                "u_shininess" => Ui.UFloat(18.0),
+                              ],
+                            ),
+                            preferredSize => RUi.Const(
+                              Geometry.Size(320.0, 90.0),
+                            ),
+                          },
+                          RUi.Text{
+                            key => Some("status"),
+                            text => RUi.Bound(statusProp),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  // Right card: 200-row virtualized LazyList clipped by a rounded Scroll.
+  rightCard = RUi.Constrained{
+    key => Some("right-card"),
+    constraints => RUi.Const(RUi.BoxConstraints::tight(480.0, 380.0)),
+    child => RUi.Const(
+      RUi.Stack{
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Shape{
+                key => Some("list-bg"),
+                kind => RUi.Const(RUi.RoundedRectShape(14.0)),
+                color => RUi.Bound(cardColorProp),
+                border => RUi.Const(
+                  Some(Ui.Border(.Color::rgbaInt(148, 163, 184, 120), 1.0)),
+                ),
+              },
+              RUi.Padding{
+                key => Some("list-pad"),
+                insets => RUi.Const(Geometry.Insets::all(16.0)),
+                child => RUi.Const(
+                  RUi.Flex{
+                    direction => RUi.Const(Ui.VerticalAxis()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+                    gap => RUi.Const(10.0),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[
+                          RUi.Text{
+                            key => Some("list-title"),
+                            text => RUi.Const(
+                              "Scrollable LazyList (200 rows, rounded shader clip)",
+                            ),
+                            font => RUi.Const(
+                              Some(
+                                RUi.FontSpec{
+                                  family => "bold",
+                                  size => 15.0,
+                                  msdfSize => 32.0,
+                                },
+                              ),
+                            ),
+                          },
+                          RUi.Scroll{
+                            key => Some("scroll"),
+                            parentData => Some(RUi.FlexData{flex => 1}),
+                            axis => RUi.Const(Ui.VerticalAxis()),
+                            radius => RUi.Const(12.0),
+                            pageSize => RUi.Const(200.0),
+                            child => RUi.Const(
+                              RUi.LazyList{
+                                key => Some("lazy"),
+                                itemCount => RUi.Const(200),
+                                itemExtent => RUi.Const(42.0),
+                                gap => RUi.Const(6.0),
+                                itemBuilder => (_ctx, i) ~> {
+                                  rowBg = if (i % 2 == 0) {
+                                    .Color::rgbaInt(59, 130, 246, 36)
+                                  } else {
+                                    .Color::rgbaInt(148, 163, 184, 30)
+                                  };
+                                  RUi.Stack{
+                                    key => Some(`row-${i}`),
+                                    fit => RUi.Const(RUi.StackExpand()),
+                                    items => RUi.Const(
+                                      RUi.NodeList::fromArray(
+                                        Array[
+                                          RUi.Shape{
+                                            key => Some("rbg"),
+                                            kind => RUi.Const(
+                                              RUi.RoundedRectShape(8.0),
+                                            ),
+                                            color => RUi.Const(rowBg),
+                                          },
+                                          RUi.Padding{
+                                            key => Some("rpad"),
+                                            insets => RUi.Const(
+                                              Geometry.Insets::fromLTRB(
+                                                12.0,
+                                                6.0,
+                                                12.0,
+                                                6.0,
+                                              ),
+                                            ),
+                                            child => RUi.Const(
+                                              RUi.Flex{
+                                                direction => RUi.Const(
+                                                  Ui.HorizontalAxis(),
+                                                ),
+                                                mainAxisAlignment => RUi.Const(
+                                                  RUi.MainSpaceBetween(),
+                                                ),
+                                                crossAxisAlignment => RUi.Const(
+                                                  RUi.CrossCenter(),
+                                                ),
+                                                items => RUi.Const(
+                                                  RUi.NodeList::fromArray(
+                                                    Array[
+                                                      RUi.Text{
+                                                        key => Some("lbl"),
+                                                        text => RUi.Const(
+                                                          `Virtualized Item #${i +
+                                                            1}`,
+                                                        ),
+                                                      },
+                                                      RUi.Button{
+                                                        key => Some("pick"),
+                                                        text => RUi.Const(
+                                                          "Pick",
+                                                        ),
+                                                        onPress => Some(ctx ~> {
+                                                          statusProp.set(
+                                                            ctx,
+                                                            `Picked row #${i +
+                                                              1}`,
+                                                          );
+                                                          ctx.update()
+                                                        }),
+                                                      },
+                                                    ],
+                                                  ),
+                                                ),
+                                              },
+                                            ),
+                                          },
+                                        ],
+                                      ),
+                                    ),
+                                  }
+                                },
+                              },
+                            ),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  root = RUi.ThemeScope{
+    theme => RUi.Bound(themeProp),
+    child => RUi.Const(
+      RUi.Stack{
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Shape{key => Some("bg"), color => RUi.Bound(bgColorProp)},
+              RUi.Padding{
+                key => Some("main-pad"),
+                insets => RUi.Const(Geometry.Insets::all(24.0)),
+                child => RUi.Const(
+                  RUi.Flex{
+                    direction => RUi.Const(Ui.VerticalAxis()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+                    gap => RUi.Const(18.0),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[
+                          header,
+                          actionsRow,
+                          RUi.Flex{
+                            key => Some("body"),
+                            direction => RUi.Const(Ui.HorizontalAxis()),
+                            crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+                            gap => RUi.Const(20.0),
+                            items => RUi.Const(
+                              RUi.NodeList::fromArray(
+                                Array[leftCard, rightCard],
+                              ),
+                            ),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  fonts = makeFonts(context, "showcase");
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+    makeSupport(),
+    "showcase",
+    Some(lightTheme()),
+    Some(fonts),
+  )
+}
+
+fun buildListDemo(
+  context: mutable SKStore.Context,
+  width: Int,
+  height: Int,
+): RUi.Pipeline {
+  root = RUi.Stack{
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Shape{
+            key => Some("bg"),
+            color => RUi.Const(.Color::rgbaInt(241, 245, 249)),
+          },
+          RUi.Padding{
+            key => Some("pad"),
+            insets => RUi.Const(Geometry.Insets::all(24.0)),
+            child => RUi.Const(
+              RUi.Scroll{
+                key => Some("scroll"),
+                axis => RUi.Const(Ui.VerticalAxis()),
+                radius => RUi.Const(16.0),
+                pageSize => RUi.Const(240.0),
+                child => RUi.Const(
+                  RUi.LazyList{
+                    key => Some("lazy"),
+                    itemCount => RUi.Const(500),
+                    itemExtent => RUi.Const(44.0),
+                    gap => RUi.Const(6.0),
+                    itemBuilder => (_ctx, i) ~> {
+                      c = if (i % 2 == 0) Colors.white() else {
+                        .Color::rgbaInt(226, 232, 240)
+                      };
+                      RUi.Stack{
+                        key => Some(`r-${i}`),
+                        fit => RUi.Const(RUi.StackExpand()),
+                        items => RUi.Const(
+                          RUi.NodeList::fromArray(
+                            Array[
+                              RUi.Shape{
+                                key => Some("bg"),
+                                kind => RUi.Const(RUi.RoundedRectShape(8.0)),
+                                color => RUi.Const(c),
+                              },
+                              RUi.Padding{
+                                key => Some("p"),
+                                insets => RUi.Const(
+                                  Geometry.Insets::fromLTRB(
+                                    14.0,
+                                    10.0,
+                                    14.0,
+                                    10.0,
+                                  ),
+                                ),
+                                child => RUi.Const(
+                                  RUi.Text{
+                                    key => Some("t"),
+                                    text => RUi.Const(`Row ${i + 1} / 500`),
+                                  },
+                                ),
+                              },
+                            ],
+                          ),
+                        ),
+                      }
+                    },
+                  },
+                ),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+  fonts = makeFonts(context, "listdemo");
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+    makeSupport(),
+    "listdemo",
+    Some(lightTheme()),
+    Some(fonts),
+  )
+}
+
+fun buildSurfacesDemo(
+  context: mutable SKStore.Context,
+  width: Int,
+  height: Int,
+): RUi.Pipeline {
+  presetProp = RUi.Prop::create(context, "light-preset", 0);
+  themeProp = presetProp.map(context, "surf-theme", p ~> {
+    lights = if (p == 0) {
+      Array[
+        Ui.AmbientLight(Colors.white(), 0.25),
+        Ui.DirectionalLight(Colors.white(), -0.4, -0.6, 0.8, 0.9),
+      ]
+    } else if (p == 1) {
+      Array[
+        Ui.AmbientLight(Colors.white(), 0.18),
+        Ui.PointLight(.Color::rgbaInt(80, 230, 140), 0.15, 0.2, 0.9, 1.0),
+        Ui.PointLight(.Color::rgbaInt(255, 95, 175), 0.85, 0.85, 0.9, 1.0),
+      ]
+    } else {
+      Array[
+        Ui.AmbientLight(.Color::rgbaInt(255, 220, 180), 0.25),
+        Ui.PointLight(.Color::rgbaInt(255, 190, 90), 0.5, 0.1, 1.2, 1.0),
+        Ui.DirectionalLight(.Color::rgbaInt(100, 150, 255), 0.6, 0.5, 0.6, 0.7),
+      ]
+    };
+    darkTheme().withLights(lights)
+  });
+  mat = RUi.litSurfaceMaterial();
+  root = RUi.ThemeScope{
+    theme => RUi.Bound(themeProp),
+    child => RUi.Const(
+      RUi.Stack{
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Shape{
+                key => Some("bg"),
+                color => RUi.Const(.Color::rgbaInt(18, 22, 30)),
+              },
+              RUi.Padding{
+                key => Some("pad"),
+                insets => RUi.Const(Geometry.Insets::all(28.0)),
+                child => RUi.Const(
+                  RUi.Flex{
+                    direction => RUi.Const(Ui.VerticalAxis()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+                    gap => RUi.Const(22.0),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[
+                          RUi.Flex{
+                            key => Some("btns"),
+                            direction => RUi.Const(Ui.HorizontalAxis()),
+                            gap => RUi.Const(12.0),
+                            items => RUi.Const(
+                              RUi.NodeList::fromArray(
+                                Array[
+                                  RUi.Button{
+                                    key => Some("p0"),
+                                    text => RUi.Const("Studio White"),
+                                    kind => RUi.Const(RUi.PrimaryButton()),
+                                    onPress => Some(ctx ~> {
+                                      presetProp.set(ctx, 0);
+                                      ctx.update()
+                                    }),
+                                  },
+                                  RUi.Button{
+                                    key => Some("p1"),
+                                    text => RUi.Const("Neon Dual"),
+                                    onPress => Some(ctx ~> {
+                                      presetProp.set(ctx, 1);
+                                      ctx.update()
+                                    }),
+                                  },
+                                  RUi.Button{
+                                    key => Some("p2"),
+                                    text => RUi.Const("Warm Sunset"),
+                                    onPress => Some(ctx ~> {
+                                      presetProp.set(ctx, 2);
+                                      ctx.update()
+                                    }),
+                                  },
+                                ],
+                              ),
+                            ),
+                          },
+                          RUi.Flex{
+                            key => Some("row1"),
+                            direction => RUi.Const(Ui.HorizontalAxis()),
+                            gap => RUi.Const(24.0),
+                            items => RUi.Const(
+                              RUi.NodeList::fromArray(
+                                Array[
+                                  RUi.Surface{
+                                    key => Some("s1"),
+                                    material => RUi.Const(mat),
+                                    uniforms => RUi.Const(
+                                      Map[
+                                        "u_baseColor" => Ui.UColor(
+                                          .Color::rgbaInt(59, 130, 246),
+                                        ),
+                                        "u_radius" => Ui.UFloat(22.0),
+                                        "u_bevel" => Ui.UFloat(18.0),
+                                        "u_shininess" => Ui.UFloat(32.0),
+                                      ],
+                                    ),
+                                    preferredSize => RUi.Const(
+                                      Geometry.Size(370.0, 200.0),
+                                    ),
+                                  },
+                                  RUi.Surface{
+                                    key => Some("s2"),
+                                    material => RUi.Const(mat),
+                                    uniforms => RUi.Const(
+                                      Map[
+                                        "u_baseColor" => Ui.UColor(
+                                          .Color::rgbaInt(226, 232, 240),
+                                        ),
+                                        "u_radius" => Ui.UFloat(95.0),
+                                        "u_bevel" => Ui.UFloat(34.0),
+                                        "u_shininess" => Ui.UFloat(48.0),
+                                      ],
+                                    ),
+                                    preferredSize => RUi.Const(
+                                      Geometry.Size(370.0, 200.0),
+                                    ),
+                                  },
+                                ],
+                              ),
+                            ),
+                          },
+                          RUi.Surface{
+                            key => Some("s3"),
+                            material => RUi.Const(mat),
+                            uniforms => RUi.Const(
+                              Map[
+                                "u_baseColor" => Ui.UColor(
+                                  .Color::rgbaInt(16, 185, 129),
+                                ),
+                                "u_radius" => Ui.UFloat(16.0),
+                                "u_bevel" => Ui.UFloat(14.0),
+                                "u_shininess" => Ui.UFloat(20.0),
+                              ],
+                            ),
+                            preferredSize => RUi.Const(
+                              Geometry.Size(764.0, 180.0),
+                            ),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+  fonts = makeFonts(context, "surfaces");
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+    makeSupport(),
+    "surfaces",
+    Some(darkTheme()),
+    Some(fonts),
+  )
+}
+
+@cpp_export("SKIP_RUiDemo_init")
+fun initApp(demoId: Int, width: Int, height: Int): App {
+  pos = SKStore.newSkuiObstack();
+  context = SKStore.Context::create{}.mclone();
+  pipeline = if (demoId == demoList) {
+    buildListDemo(context, width, height)
+  } else if (demoId == demoSurfaces) {
+    buildSurfacesDemo(context, width, height)
+  } else {
+    buildShowcase(context, width, height)
+  };
+  context.update();
+  app = App(context.clone(), pipeline, -1, None());
+  SKStore.destroySkuiObstackWithValue(pos, app)
+}
+
+@cpp_export("SKIP_RUiDemo_frame")
+fun renderFrame(
+  app: App,
+  cid: UInt32,
+  width: Int,
+  height: Int,
+  ratio: UInt32,
+  frames: UInt32,
+): App {
+  pos = SKStore.newSkuiObstack();
+  fRatio = ratio.toFloat() / 100.0;
+  ctx = GL.Ctx(cid);
+  ctx.bindMainFrameBuffer();
+  ctx.enableBlend();
+  ctx.straitAlphaBlending();
+  ctx.viewport(
+    int32(0),
+    int32(0),
+    uint32((width.toFloat() * fRatio).toInt()),
+    uint32((height.toFloat() * fRatio).toInt()),
+  );
+  ctx.clearColor(1.0, 1.0, 1.0, 1.0);
+  ctx.clear();
+
+  curTick = app.context.getTick().value;
+  (drawList, nextTick) = app.optDrawList match {
+  | Some(dl) if (app.lastTick == curTick) -> (dl, curTick)
+  | _ ->
+    entries = app.pipeline.drawList(app.context);
+    items = entries.map(entry -> {
+      optClip = entry.optClip.map(c -> GLRender.Clip(c.rect, c.radius));
+      GLRender.Item(
+        entry.drawable as GLDrawable _,
+        entry.depth.order,
+        entry.depth.z,
+        optClip,
+      )
+    });
+    (GLRender.DrawList::prepare(ctx, items), curTick)
+  };
+  drawList.draw(ctx, width, height, fRatio, frames.toInt());
+  ctx.flush();
+  next = App(app.context, app.pipeline, nextTick, Some(drawList));
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@cpp_export("SKIP_RUiDemo_resize")
+fun onResize(app: App, width: Int, height: Int): App {
+  pos = SKStore.newSkuiObstack();
+  context = app.context.mclone();
+  app.pipeline.setWindowSize(
+    context,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+  );
+  context.update();
+  next = App(context.clone(), app.pipeline, -1, None());
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+fun dispatchOne(app: App, event: RUi.Event): App {
+  pos = SKStore.newSkuiObstack();
+  context = app.context.mclone();
+  _ = app.pipeline.dispatch(context, event);
+  next = App(context.clone(), app.pipeline, app.lastTick, app.optDrawList);
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@cpp_export("SKIP_RUiDemo_pointerMove")
+fun onPointerMove(app: App, x: Float, y: Float): App {
+  dispatchOne(app, RUi.PointerMove{position => Geometry.Offset(x, y)})
+}
+
+@cpp_export("SKIP_RUiDemo_pointerButton")
+fun onPointerButton(
+  app: App,
+  x: Float,
+  y: Float,
+  button: UInt32,
+  pressed: Bool,
+): App {
+  btn: RUi.PointerButton = button.toInt() match {
+  | 2 -> RUi.PointerMiddle()
+  | 3 -> RUi.PointerSecondary()
+  | _ -> RUi.PointerPrimary()
+  };
+  pos = Geometry.Offset(x, y);
+  ev: RUi.Event = if (pressed) {
+    RUi.PointerDown{position => pos, button => btn}
+  } else {
+    RUi.PointerUp{position => pos, button => btn}
+  };
+  dispatchOne(app, ev)
+}
+
+@cpp_export("SKIP_RUiDemo_pointerWheel")
+fun onPointerWheel(app: App, x: Float, y: Float, deltaY: Float): App {
+  dispatchOne(app, RUi.PointerWheel{position => Geometry.Offset(x, y), deltaY})
+}
+
+@cpp_export("SKIP_RUiDemo_keyDown")
+fun onKeyDown(
+  app: App,
+  code: String,
+  shift: Bool,
+  ctrl: Bool,
+  alt: Bool,
+  meta: Bool,
+): App {
+  key: RUi.KeyCode = code match {
+  | "Enter" -> RUi.KeyEnter()
+  | "Space" -> RUi.KeySpace()
+  | "Tab" -> RUi.KeyTab()
+  | "Escape" -> RUi.KeyEscape()
+  | "Backspace" -> RUi.KeyBackspace()
+  | "Delete" -> RUi.KeyDelete()
+  | "ArrowUp" -> RUi.KeyArrowUp()
+  | "ArrowDown" -> RUi.KeyArrowDown()
+  | "ArrowLeft" -> RUi.KeyArrowLeft()
+  | "ArrowRight" -> RUi.KeyArrowRight()
+  | other -> RUi.KeyNamed(other)
+  };
+  dispatchOne(
+    app,
+    RUi.KeyDown{key, modifiers => RUi.Modifiers{shift, ctrl, alt, meta}},
+  )
+}
+
+module end;
