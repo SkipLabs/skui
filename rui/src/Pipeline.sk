@@ -112,7 +112,8 @@ private class DepthItem(
 }
 
 // Computes the window-space offset of an Overlay's popup relative to its
-// anchor rect and window size.
+// anchor rect and window size, with smart screen-edge flipping when the popup
+// would overflow the window (used by Dropdown menus and Tooltips).
 fun computeOverlayOffset(
   placement: OverlayPlacement,
   anchorRect: Geometry.Rect,
@@ -120,14 +121,51 @@ fun computeOverlayOffset(
   windowSize: Geometry.Size,
 ): Geometry.Offset {
   placement match {
-  | BelowStart(gap) -> Geometry.Offset(anchorRect.left, anchorRect.bottom + gap)
+  | BelowStart(gap) ->
+    rawY = anchorRect.bottom + gap;
+    y = if (
+      rawY + overlaySize.height > windowSize.height &&
+      anchorRect.top - gap - overlaySize.height >= 0.0
+    ) {
+      anchorRect.top - gap - overlaySize.height
+    } else {
+      rawY
+    };
+    rawX = anchorRect.left;
+    x = if (rawX + overlaySize.width > windowSize.width) {
+      Math.max(0.0, windowSize.width - overlaySize.width)
+    } else {
+      Math.max(0.0, rawX)
+    };
+    Geometry.Offset(x, y)
   | BelowEnd(gap) ->
-    Geometry.Offset(
-      anchorRect.right - overlaySize.width,
-      anchorRect.bottom + gap,
-    )
+    rawY = anchorRect.bottom + gap;
+    y = if (
+      rawY + overlaySize.height > windowSize.height &&
+      anchorRect.top - gap - overlaySize.height >= 0.0
+    ) {
+      anchorRect.top - gap - overlaySize.height
+    } else {
+      rawY
+    };
+    x = Math.max(0.0, anchorRect.right - overlaySize.width);
+    Geometry.Offset(x, y)
   | AboveStart(gap) ->
-    Geometry.Offset(anchorRect.left, anchorRect.top - overlaySize.height - gap)
+    rawY = anchorRect.top - overlaySize.height - gap;
+    y = if (
+      rawY < 0.0 &&
+      anchorRect.bottom + gap + overlaySize.height <= windowSize.height
+    ) {
+      anchorRect.bottom + gap
+    } else {
+      rawY
+    };
+    x = if (anchorRect.left + overlaySize.width > windowSize.width) {
+      Math.max(0.0, windowSize.width - overlaySize.width)
+    } else {
+      Math.max(0.0, anchorRect.left)
+    };
+    Geometry.Offset(x, y)
   | WindowCentered() ->
     Geometry.Offset(
       (windowSize.width - overlaySize.width) * 0.5,
@@ -201,7 +239,7 @@ fun buildSubtreeGeometryDir(
           | Scroll{radius} ->
             st = statesHdl.maybeGet(context, id).default(ScrollState());
             scrollDelta = st match {
-            | ScrollState(ox, oy) -> Geometry.Offset(-ox, -oy)
+            | ScrollState(ox, oy, _, _, _) -> Geometry.Offset(-ox, -oy)
             | _ -> Geometry.Offset::zero
             };
             (intersectClip(radius.get(context)), scrollDelta)
@@ -450,6 +488,8 @@ fun isInteractiveNode(node: Node): Bool {
   | Button _
   | Toggle _
   | Slider _
+  | Split _
+  | Scroll _
   | Input _
   | TextEditor _ ->
     true
@@ -463,6 +503,7 @@ fun isNodeDisabled(context: mutable SKStore.Context, node: Node): Bool {
   | Button{enabled} -> !enabled.get(context)
   | Toggle{enabled} -> !enabled.get(context)
   | Slider{enabled} -> !enabled.get(context)
+  | Split{resizable} -> !resizable.get(context)
   | Input{enabled} -> !enabled.get(context)
   | TextEditor{enabled} -> !enabled.get(context)
   | _ -> false
@@ -473,9 +514,10 @@ fun isNodeDisabled(context: mutable SKStore.Context, node: Node): Bool {
 fun isStatePressed(state: ElementState): Bool {
   state match {
   | ButtonState(armed) -> armed
-  | ToggleState(armed, _) -> armed
-  | SliderState(dragging, _) -> dragging
-  | ScrollState _
+  | ToggleState(armed, _, _) -> armed
+  | SliderState(dragging, _, _, _, _) -> dragging
+  | SplitState(dragging, _) -> dragging
+  | ScrollState(_, _, draggingAxis, _, _) -> draggingAxis != 0
   | InputState _
   | EditorState _
   | EmptyState() ->

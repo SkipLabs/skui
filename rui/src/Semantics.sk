@@ -289,6 +289,7 @@ fun computeSemantics(
     role: SemanticRole = kind.get(context) match {
     | CheckboxToggle() -> RoleCheckbox()
     | SwitchToggle() -> RoleSwitch()
+    | RadioToggle() -> RoleCheckbox()
     };
     SemanticsInfo{
       id => element.id,
@@ -537,7 +538,7 @@ fun resolveToggleChecked(
   | Bound(prop) -> prop.get(context)
   | Const(initial) ->
     state match {
-    | ToggleState(_, v) -> v
+    | ToggleState(_, v, _) -> v
     | _ -> initial
     }
   }
@@ -552,7 +553,37 @@ fun unsafeResolveToggleChecked(
   | Bound(prop) -> prop.unsafeGet(context)
   | Const(initial) ->
     state match {
-    | ToggleState(_, v) -> v
+    | ToggleState(_, v, _) -> v
+    | _ -> initial
+    }
+  }
+}
+
+fun resolveToggleIndeterminate(
+  context: mutable SKStore.Context,
+  indeterminate: Value<Bool>,
+  state: ElementState,
+): Bool {
+  indeterminate match {
+  | Bound(prop) -> prop.get(context)
+  | Const(initial) ->
+    state match {
+    | ToggleState(_, _, ind) -> ind
+    | _ -> initial
+    }
+  }
+}
+
+fun unsafeResolveToggleIndeterminate(
+  context: readonly SKStore.Context,
+  indeterminate: Value<Bool>,
+  state: ElementState,
+): Bool {
+  indeterminate match {
+  | Bound(prop) -> prop.unsafeGet(context)
+  | Const(initial) ->
+    state match {
+    | ToggleState(_, _, ind) -> ind
     | _ -> initial
     }
   }
@@ -569,7 +600,7 @@ fun resolveSliderValue(
   | Bound(prop) -> prop.get(context)
   | Const(initial) ->
     state match {
-    | SliderState(_, v) -> v
+    | SliderState(_, v, _, _, _) -> v
     | _ -> initial
     }
   };
@@ -587,11 +618,53 @@ fun unsafeResolveSliderValue(
   | Bound(prop) -> prop.unsafeGet(context)
   | Const(initial) ->
     state match {
-    | SliderState(_, v) -> v
+    | SliderState(_, v, _, _, _) -> v
     | _ -> initial
     }
   };
   Math.clamp(raw, minVal, Math.max(minVal, maxVal))
+}
+
+fun resolveSliderRangeEnd(
+  context: mutable SKStore.Context,
+  rangeEnd: Value<?Float>,
+  state: ElementState,
+  minVal: Float,
+  maxVal: Float,
+): ?Float {
+  rangeEnd match {
+  | Bound(prop) ->
+    prop.get(context).map(v -> Math.clamp(v, minVal, Math.max(minVal, maxVal)))
+  | Const(Some(initial)) ->
+    v = state match {
+    | SliderState(_, _, endV, _, _) -> endV
+    | _ -> initial
+    };
+    Some(Math.clamp(v, minVal, Math.max(minVal, maxVal)))
+  | Const(None()) -> None()
+  }
+}
+
+fun unsafeResolveSliderRangeEnd(
+  context: readonly SKStore.Context,
+  rangeEnd: Value<?Float>,
+  state: ElementState,
+  minVal: Float,
+  maxVal: Float,
+): ?Float {
+  rangeEnd match {
+  | Bound(prop) ->
+    prop.unsafeGet(context).map(v ->
+      Math.clamp(v, minVal, Math.max(minVal, maxVal))
+    )
+  | Const(Some(initial)) ->
+    v = state match {
+    | SliderState(_, _, endV, _, _) -> endV
+    | _ -> initial
+    };
+    Some(Math.clamp(v, minVal, Math.max(minVal, maxVal)))
+  | Const(None()) -> None()
+  }
 }
 
 fun resolveInputText(

@@ -88,6 +88,14 @@ fun nodeKeyedChildren(
   | Scroll{child} ->
     c = child.get(context);
     Array[(childKeyFor(c, 0), c)]
+  | Split{first, second} ->
+    f = first.get(context);
+    s = second.get(context);
+    Array[(NamedKey("first"), f), (NamedKey("second"), s)]
+  | Splitted{first, second} ->
+    f = first.get(context);
+    s = second.get(context);
+    Array[(NamedKey("first"), f), (NamedKey("second"), s)]
   | Overlay{anchor, overlay, visible} ->
     a = anchor.get(context);
     if (visible.get(context)) {
@@ -118,7 +126,9 @@ fun nodeKeyedChildren(
   | Toggle _
   | Slider _
   | Input _
-  | TextEditor _ ->
+  | TextEditor _
+  | Indicator _
+  | ImageView _ ->
     Array[]
   | Component _ ->
     invariant_violation(
@@ -144,6 +154,7 @@ private fun isExpansionBoundary(node: Node): Bool {
   node match {
   | Component _
   | Scroll _
+  | Split _
   | Overlay _
   | Boundary _ ->
     true
@@ -238,7 +249,7 @@ private fun collectSegment(
     ax = axis.get(context);
     st = statesHdl.maybeGet(context, id).default(ScrollState());
     scrollOff = st match {
-    | ScrollState(ox, oy) -> if (ax is Ui.HorizontalAxis _) ox else oy
+    | ScrollState(ox, oy, _, _, _) -> if (ax is Ui.HorizontalAxis _) ox else oy
     | _ -> 0.0
     };
     winSize = windowSizeHdl.get(context, SKStore.UnitID::singleton).size;

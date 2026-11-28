@@ -121,6 +121,9 @@ fun computeLayout(
     layoutPassthrough(context, element, constraints, layouter)
   | node @ Scroll _ ->
     layoutScroll(context, node, element, constraints, layouter)
+  | node @ Split _ -> layoutSplit(context, node, element, constraints, layouter)
+  | node @ Splitted _ ->
+    layoutSplitted(context, node, element, constraints, layouter)
   | node @ LazyList _ ->
     layoutLazyList(context, node, element, constraints, optVisible, layouter)
   | Overlay _ -> layoutOverlay(context, element, constraints, layouter)
@@ -137,6 +140,8 @@ fun computeLayout(
   | Input _ -> layoutMinStyled(context, element, constraints, layouter)
   | node @ TextEditor _ ->
     layoutTextEditor(context, node, element, constraints, layouter)
+  | Indicator _ -> layoutMinStyled(context, element, constraints, layouter)
+  | node @ ImageView _ -> layoutImageView(context, node, constraints)
   | Component _ ->
     invariant_violation("RUi: Component must be expanded before layout")
   }
@@ -985,6 +990,8 @@ fun layoutScroll(
     return LayoutResult(constraints.smallest())
   };
   axis = node.axis.get(context);
+  hPol = node.hPolicy.get(context);
+  vPol = node.vPolicy.get(context);
   childId = element.childIds[0];
   childEl = layouter.element(context, childId);
   isLazy = childEl.node is LazyList _;
@@ -996,21 +1003,19 @@ fun layoutScroll(
   vpHeight = if (constraints.hasBoundedHeight()) constraints.maxHeight else {
     constraints.minHeight
   };
-  childConstraints = axis match {
-  | Ui.VerticalAxis() ->
-    BoxConstraints(constraints.minWidth, constraints.maxWidth, 0.0, Float::inf)
-  | Ui.HorizontalAxis() ->
-    BoxConstraints(
-      0.0,
-      Float::inf,
-      constraints.minHeight,
-      constraints.maxHeight,
-    )
-  };
+  allowH = !(hPol is ScrollNever _) || axis is Ui.HorizontalAxis _;
+  allowV = !(vPol is ScrollNever _) || axis is Ui.VerticalAxis _;
+  childConstraints = BoxConstraints(
+    if (allowH) 0.0 else constraints.minWidth,
+    if (allowH) Float::inf else constraints.maxWidth,
+    if (allowV) 0.0 else constraints.minHeight,
+    if (allowV) Float::inf else constraints.maxHeight,
+  );
   optVisible: ?VisibleWindow = if (isLazy) {
     st = layouter.state(context, element.id);
     scrollOff = st match {
-    | ScrollState(ox, oy) -> if (axis is Ui.HorizontalAxis _) ox else oy
+    | ScrollState(ox, oy, _, _, _) ->
+      if (axis is Ui.HorizontalAxis _) ox else oy
     | _ -> 0.0
     };
     vpExtent = if (axis is Ui.HorizontalAxis _) vpWidth else vpHeight;
@@ -1143,6 +1148,171 @@ fun layoutOverlay(
   LayoutResult(
     constraints.constrain(size),
     Array[ChildPlacement(anchorId, Geometry.Offset::zero, constraints)],
+  )
+}
+
+fun layoutImageView(
+  context: mutable SKStore.Context,
+  node: ImageView,
+  constraints: BoxConstraints,
+): LayoutResult {
+  pref = node.preferredSize.get(context);
+  nat = if (pref.width > 0.0 || pref.height > 0.0) {
+    pref
+  } else {
+    node.picture.get(context) match {
+    | Some(pic) ->
+      pSize = pic.getSize();
+      Geometry.Size(pSize.width.toFloat(), pSize.height.toFloat())
+    | None() -> Geometry.Size::zero
+    }
+  };
+  LayoutResult(constraints.constrain(nat))
+}
+
+// Resolves the active Separation for a Split (controlled via Value<Separation>
+// or uncontrolled via SplitState).
+fun resolveSplitSeparation(
+  context: mutable SKStore.Context,
+  node: Split,
+  state: ElementState,
+): Separation {
+  node.separation match {
+  | Bound _ -> node.separation.get(context)
+  | Const(initial) ->
+    state match {
+    | SplitState(_, sep) -> sep
+    | _ -> initial
+    }
+  }
+}
+
+fun unsafeResolveSplitSeparation(
+  context: readonly SKStore.Context,
+  node: Split,
+  state: ElementState,
+): Separation {
+  node.separation match {
+  | Bound _ -> node.separation.unsafeGet(context)
+  | Const(initial) ->
+    state match {
+    | SplitState(_, sep) -> sep
+    | _ -> initial
+    }
+  }
+}
+
+// Resizable Split layout: tight-constrains both panes along the split axis
+// (acting as an automatic invalidation boundary when bounded on both axes).
+fun layoutSplit(
+  context: mutable SKStore.Context,
+  node: Split,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  if (element.childIds.size() < 2) {
+    return LayoutResult(constraints.smallest())
+  };
+  axis = node.axis.get(context);
+  divThick = Math.max(0.0, node.dividerThickness.get(context));
+  minPane = Math.max(0.0, node.minPaneSize.get(context));
+  st = layouter.state(context, element.id);
+  sep = resolveSplitSeparation(context, node, st);
+
+  outerW = if (constraints.hasBoundedWidth()) constraints.maxWidth else {
+    Math.max(constraints.minWidth, 200.0)
+  };
+  outerH = if (constraints.hasBoundedHeight()) constraints.maxHeight else {
+    Math.max(constraints.minHeight, 200.0)
+  };
+  totalSize = constraints.constrain(Geometry.Size(outerW, outerH));
+  totalMain = axis.main(totalSize);
+  totalCross = axis.cross(totalSize);
+  availMain = Math.max(0.0, totalMain - divThick);
+  rawFirst = sep.toOffset(availMain);
+  maxFirst = Math.max(0.0, availMain - minPane);
+  firstMain = if (availMain >= 2.0 * minPane) {
+    Math.clamp(rawFirst, minPane, maxFirst)
+  } else {
+    Math.clamp(rawFirst, 0.0, availMain)
+  };
+  secondMain = Math.max(0.0, availMain - firstMain);
+
+  firstC = if (axis is Ui.HorizontalAxis _) {
+    BoxConstraints::tight(firstMain, totalCross)
+  } else {
+    BoxConstraints::tight(totalCross, firstMain)
+  };
+  secondC = if (axis is Ui.HorizontalAxis _) {
+    BoxConstraints::tight(secondMain, totalCross)
+  } else {
+    BoxConstraints::tight(totalCross, secondMain)
+  };
+  secondOff = axis.offset(firstMain + divThick, 0.0);
+  LayoutResult(
+    totalSize,
+    Array[
+      ChildPlacement(element.childIds[0], Geometry.Offset::zero, firstC),
+      ChildPlacement(element.childIds[1], secondOff, secondC),
+    ],
+  )
+}
+
+// Static Splitted layout: first pane takes up to `maxFirstRatio` of the main
+// extent (shrinking to its natural size if smaller); second pane fills the rest.
+fun layoutSplitted(
+  context: mutable SKStore.Context,
+  node: Splitted,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  if (element.childIds.size() < 2) {
+    return LayoutResult(constraints.smallest())
+  };
+  axis = node.axis.get(context);
+  maxRatio = Math.clamp(node.maxFirstRatio.get(context), 0.0, 1.0);
+  gap = Math.max(0.0, node.gap.get(context));
+
+  outerW = if (constraints.hasBoundedWidth()) constraints.maxWidth else {
+    constraints.minWidth
+  };
+  outerH = if (constraints.hasBoundedHeight()) constraints.maxHeight else {
+    constraints.minHeight
+  };
+  totalSize = constraints.constrain(Geometry.Size(outerW, outerH));
+  totalMain = axis.main(totalSize);
+  totalCross = axis.cross(totalSize);
+  availMain = Math.max(0.0, totalMain - gap);
+  capFirst = availMain * maxRatio;
+
+  firstProbeC = if (axis is Ui.HorizontalAxis _) {
+    BoxConstraints(0.0, capFirst, totalCross, totalCross)
+  } else {
+    BoxConstraints(totalCross, totalCross, 0.0, capFirst)
+  };
+  firstNat = layouter.measure(context, element.childIds[0], firstProbeC);
+  firstMain = Math.min(capFirst, axis.main(firstNat));
+  secondMain = Math.max(0.0, availMain - firstMain);
+
+  firstC = if (axis is Ui.HorizontalAxis _) {
+    BoxConstraints::tight(firstMain, totalCross)
+  } else {
+    BoxConstraints::tight(totalCross, firstMain)
+  };
+  secondC = if (axis is Ui.HorizontalAxis _) {
+    BoxConstraints::tight(secondMain, totalCross)
+  } else {
+    BoxConstraints::tight(totalCross, secondMain)
+  };
+  secondOff = axis.offset(firstMain + gap, 0.0);
+  LayoutResult(
+    totalSize,
+    Array[
+      ChildPlacement(element.childIds[0], Geometry.Offset::zero, firstC),
+      ChildPlacement(element.childIds[1], secondOff, secondC),
+    ],
   )
 }
 

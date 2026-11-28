@@ -374,6 +374,9 @@ class Theme(
       SkinKey("text-editor") => DefaultTextEditorSkin(),
       SkinKey("surface") => DefaultSurfaceSkin(),
       SkinKey("decorated") => DefaultDecoratedSkin(),
+      SkinKey("split") => DefaultSplitSkin(),
+      SkinKey("indicator") => DefaultIndicatorSkin(),
+      SkinKey("image") => DefaultImageViewSkin(),
     ];
     Theme(tokens, skins)
   }
@@ -483,6 +486,9 @@ fun nodeSkinKey(context: mutable SKStore.Context, node: Node): ?SkinKey {
   | TextEditor{variant} -> Some(SkinKey("text-editor", variant.get(context)))
   | Surface _ -> Some(SkinKey("surface"))
   | Decorated _ -> Some(SkinKey("decorated"))
+  | Split _ -> Some(SkinKey("split"))
+  | Indicator{variant} -> Some(SkinKey("indicator", variant.get(context)))
+  | ImageView{variant} -> Some(SkinKey("image", variant.get(context)))
   | Flex _
   | Wrap _
   | Stack _
@@ -496,6 +502,7 @@ fun nodeSkinKey(context: mutable SKStore.Context, node: Node): ?SkinKey {
   | Clip _
   | Boundary _
   | Scroll _
+  | Splitted _
   | LazyList _
   | Overlay _ ->
     None()
@@ -774,34 +781,125 @@ class DefaultButtonSkin() extends Skin {
   ): ResolvedStyle {
     btn = node as Button _;
     kind = btn.kind.get(context);
-    (bg, fg, border) = kind match {
-    | PrimaryButton() ->
+    mode = btn.mode.get(context);
+    accent = theme.color(ThemeTokens::accentColor);
+    onAccent = theme.color(ThemeTokens::onAccentColor, Colors.white());
+    warn = theme.color(ThemeTokens::warnColor);
+    textC = theme.color(ThemeTokens::textColor);
+    surfaceC = theme.color(ThemeTokens::surfaceColor);
+    borderC = theme.color(ThemeTokens::borderColor);
+
+    semanticColor = kind match {
+    | PrimaryButton() -> accent
+    | AccentButton() -> .Color::rgbaInt(216, 137, 74, 255)
+    | WarnButton() -> warn
+    | StandardButton()
+    | SubtleButton() ->
+      textC
+    };
+
+    (bg, fg, border, radius, minSz, pad) = mode match {
+    | FlatButtonMode() ->
       (
-        Some(theme.color(ThemeTokens::accentColor)),
-        theme.color(ThemeTokens::onAccentColor, Colors.white()),
+        Some(semanticColor),
+        onAccent,
         None(),
+        theme.float(ThemeTokens::buttonRadius, 6.0),
+        Geometry.Size(
+          theme.float(ThemeTokens::buttonMinWidth, 64.0),
+          theme.float(ThemeTokens::buttonMinHeight, 34.0),
+        ),
+        theme.insets(
+          ThemeTokens::buttonPadding,
+          Geometry.Insets::fromLTRB(14.0, 8.0, 14.0, 8.0),
+        ),
       )
-    | SubtleButton() -> (None(), theme.color(ThemeTokens::textColor), None())
-    | StandardButton() ->
+    | RaisedButtonMode() ->
       (
-        Some(theme.color(ThemeTokens::surfaceColor)),
-        theme.color(ThemeTokens::textColor),
-        Some(Ui.Border(theme.color(ThemeTokens::borderColor), 1.0)),
+        Some(if (kind is StandardButton _) surfaceC else semanticColor),
+        if (kind is StandardButton _) textC else onAccent,
+        None(),
+        theme.float(ThemeTokens::buttonRadius, 6.0),
+        Geometry.Size(
+          theme.float(ThemeTokens::buttonMinWidth, 64.0),
+          theme.float(ThemeTokens::buttonMinHeight, 34.0),
+        ),
+        theme.insets(
+          ThemeTokens::buttonPadding,
+          Geometry.Insets::fromLTRB(14.0, 8.0, 14.0, 8.0),
+        ),
+      )
+    | StrokedButtonMode() ->
+      (
+        Some(surfaceC),
+        semanticColor,
+        Some(
+          Ui.Border(
+            if (kind is StandardButton _) borderC else semanticColor,
+            1.5,
+          ),
+        ),
+        theme.float(ThemeTokens::buttonRadius, 6.0),
+        Geometry.Size(
+          theme.float(ThemeTokens::buttonMinWidth, 64.0),
+          theme.float(ThemeTokens::buttonMinHeight, 34.0),
+        ),
+        theme.insets(
+          ThemeTokens::buttonPadding,
+          Geometry.Insets::fromLTRB(14.0, 8.0, 14.0, 8.0),
+        ),
+      )
+    | IconButtonMode(mini) ->
+      side = if (mini) 28.0 else 36.0;
+      (
+        None(),
+        semanticColor,
+        None(),
+        side * 0.5,
+        Geometry.Size(side, side),
+        Geometry.Insets::all(4.0),
+      )
+    | FabButtonMode(mini) ->
+      side = if (mini) 40.0 else 56.0;
+      (
+        Some(if (kind is StandardButton _) accent else semanticColor),
+        onAccent,
+        None(),
+        side * 0.5,
+        Geometry.Size(side, side),
+        Geometry.Insets::all(8.0),
+      )
+    | BasicButtonMode() ->
+      (bBg, bFg, bBorder) = kind match {
+      | PrimaryButton() -> (Some(accent), onAccent, None())
+      | AccentButton() -> (Some(semanticColor), onAccent, None())
+      | WarnButton() -> (Some(warn), onAccent, None())
+      | SubtleButton() -> (None(), textC, None())
+      | StandardButton() ->
+        (Some(surfaceC), textC, Some(Ui.Border(borderC, 1.0)))
+      };
+      (
+        bBg,
+        bFg,
+        bBorder,
+        theme.float(ThemeTokens::buttonRadius, 6.0),
+        Geometry.Size(
+          theme.float(ThemeTokens::buttonMinWidth, 64.0),
+          theme.float(ThemeTokens::buttonMinHeight, 34.0),
+        ),
+        theme.insets(
+          ThemeTokens::buttonPadding,
+          Geometry.Insets::fromLTRB(14.0, 8.0, 14.0, 8.0),
+        ),
       )
     };
     ResolvedStyle{
       color => fg,
       background => bg,
       border,
-      cornerRadius => theme.float(ThemeTokens::buttonRadius, 6.0),
-      padding => theme.insets(
-        ThemeTokens::buttonPadding,
-        Geometry.Insets::fromLTRB(14.0, 8.0, 14.0, 8.0),
-      ),
-      minSize => Geometry.Size(
-        theme.float(ThemeTokens::buttonMinWidth, 64.0),
-        theme.float(ThemeTokens::buttonMinHeight, 34.0),
-      ),
+      cornerRadius => radius,
+      padding => pad,
+      minSize => minSz,
       gap => theme.float(ThemeTokens::labelGap, 6.0),
       iconSize => theme.float(ThemeTokens::iconSize, 18.0),
       font => Some(theme.font(ThemeTokens::actionFont)),
@@ -819,12 +917,35 @@ class DefaultButtonSkin() extends Skin {
     size: Geometry.Size,
   ): Array<Ui.Drawable> {
     btn = node as Button _;
+    mode = btn.mode.get(pctx.context);
     out = mutable Vector<Ui.Drawable>[];
     origin = Geometry.Offset::zero;
     fg = if (interaction.disabled) {
       theme.color(ThemeTokens::disabledColor)
     } else {
       style.color
+    };
+
+    // Raised & Fab modes cast a soft shadow when enabled.
+    hasShadow =
+      !interaction.disabled &&
+      (mode match {
+      | RaisedButtonMode()
+      | FabButtonMode _ ->
+        true
+      | _ -> false
+      });
+    if (hasShadow) {
+      out.push(
+        pctx.support.boxShadow(
+          origin,
+          size,
+          3.0,
+          theme.color(ThemeTokens::shadowColor),
+          style.cornerRadius,
+          Geometry.Offset(0.0, 2.0),
+        ),
+      )
     };
 
     // Background + border.
@@ -937,12 +1058,14 @@ class DefaultToggleSkin() extends Skin {
   ): ResolvedStyle {
     t = node as Toggle _;
     boxSize = theme.float(ThemeTokens::toggleBoxSize, 18.0);
-    isSwitch = t.kind.get(context) is SwitchToggle _;
+    kind = t.kind.get(context);
+    isSwitch = kind is SwitchToggle _;
+    isRadio = kind is RadioToggle _;
     ResolvedStyle{
       color => theme.color(ThemeTokens::textColor),
       background => Some(theme.color(ThemeTokens::surfaceColor)),
       border => Some(Ui.Border(theme.color(ThemeTokens::borderColor), 1.5)),
-      cornerRadius => if (isSwitch) boxSize * 0.5 else 4.0,
+      cornerRadius => if (isSwitch || isRadio) boxSize * 0.5 else 4.0,
       iconSize => if (isSwitch) boxSize * 1.8 else boxSize,
       gap => theme.float(ThemeTokens::labelGap, 8.0),
       minSize => Geometry.Size(boxSize, boxSize),
@@ -962,7 +1085,10 @@ class DefaultToggleSkin() extends Skin {
   ): Array<Ui.Drawable> {
     t = node as Toggle _;
     isChecked = resolveToggleChecked(pctx.context, t.checked, state);
-    isSwitch = t.kind.get(pctx.context) is SwitchToggle _;
+    isInd = resolveToggleIndeterminate(pctx.context, t.indeterminate, state);
+    kind = t.kind.get(pctx.context);
+    isSwitch = kind is SwitchToggle _;
+    isRadio = kind is RadioToggle _;
     boxH = theme.float(ThemeTokens::toggleBoxSize, 18.0);
     boxW = style.iconSize;
     boxY = (size.height - boxH) * 0.5;
@@ -976,7 +1102,7 @@ class DefaultToggleSkin() extends Skin {
     };
 
     out = mutable Vector<Ui.Drawable>[];
-    fillColor = if (isChecked) {
+    fillColor = if (isChecked || isInd) {
       if (interaction.disabled) theme.color(ThemeTokens::disabledColor) else {
         accent
       }
@@ -988,39 +1114,95 @@ class DefaultToggleSkin() extends Skin {
     } else {
       style.border
     };
-    out.push(
-      pctx.support.roundedRectangle(
-        boxOrigin,
-        boxSize,
-        fillColor,
-        style.cornerRadius,
-        2.0,
-        border,
-      ),
-    );
-    if (isSwitch) {
-      knobSize = boxH - 4.0;
-      knobX = if (isChecked) boxW - knobSize - 2.0 else 2.0;
+    if (isRadio) {
       out.push(
-        pctx.support.ellipse(
-          Geometry.Offset(knobX, boxY + 2.0),
-          Geometry.Size(knobSize, knobSize),
-          Colors.white(),
+        pctx.support.disk(
+          boxOrigin,
+          boxSize,
+          if (isChecked || isInd) fillColor else {
+            theme.color(ThemeTokens::borderColor)
+          },
+          2.0,
         ),
-      )
-    } else if (isChecked) {
-      // Inner mark for checked checkbox.
-      inset = 4.0;
+      );
+      if (isInd) {
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(4.0, boxY + boxH * 0.5 - 1.5),
+            Geometry.Size(boxW - 8.0, 3.0),
+            fillColor,
+          ),
+        )
+      } else if (isChecked) {
+        out.push(
+          pctx.support.ellipse(
+            Geometry.Offset(4.0, boxY + 4.0),
+            Geometry.Size(boxW - 8.0, boxH - 8.0),
+            fillColor,
+          ),
+        )
+      }
+    } else {
       out.push(
         pctx.support.roundedRectangle(
-          Geometry.Offset(inset, boxY + inset),
-          Geometry.Size(boxW - 2.0 * inset, boxH - 2.0 * inset),
-          theme.color(ThemeTokens::onAccentColor, Colors.white()),
+          boxOrigin,
+          boxSize,
+          fillColor,
+          style.cornerRadius,
           2.0,
-          1.0,
+          border,
         ),
-      )
+      );
+      if (isSwitch) {
+        knobSize = boxH - 4.0;
+        knobX = if (isInd) {
+          (boxW - knobSize) * 0.5
+        } else if (isChecked) {
+          boxW - knobSize - 2.0
+        } else {
+          2.0
+        };
+        out.push(
+          pctx.support.ellipse(
+            Geometry.Offset(knobX, boxY + 2.0),
+            Geometry.Size(knobSize, knobSize),
+            Colors.white(),
+          ),
+        )
+      } else if (isInd) {
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(4.0, boxY + boxH * 0.5 - 1.5),
+            Geometry.Size(boxW - 8.0, 3.0),
+            theme.color(ThemeTokens::onAccentColor, Colors.white()),
+          ),
+        )
+      } else if (isChecked) {
+        inset = 4.0;
+        out.push(
+          pctx.support.roundedRectangle(
+            Geometry.Offset(inset, boxY + inset),
+            Geometry.Size(boxW - 2.0 * inset, boxH - 2.0 * inset),
+            theme.color(ThemeTokens::onAccentColor, Colors.white()),
+            2.0,
+            1.0,
+          ),
+        )
+      }
     };
+    x = boxW + style.gap;
+    t.icon.get(pctx.context).each(ic -> {
+      icSz = boxH;
+      paintIconData(
+        pctx,
+        ic,
+        Geometry.Rect::fromLTWH(x, boxY, icSz, icSz),
+        fg,
+        theme.color(ThemeTokens::surfaceColor),
+        out,
+      );
+      !x = x + icSz + style.gap
+    });
     labelStr = t.label.get(pctx.context);
     if (!labelStr.isEmpty()) {
       spec = style.font.default(FontSpec{family => "sans", size => 14.0});
@@ -1037,7 +1219,7 @@ class DefaultToggleSkin() extends Skin {
         labelStr,
         spec,
         fg,
-        Geometry.Offset(boxW + style.gap, ty),
+        Geometry.Offset(x, ty),
         style.lineHeightFactor,
         style.effects,
       )) {
@@ -1050,15 +1232,22 @@ class DefaultToggleSkin() extends Skin {
 
 class DefaultSliderSkin() extends Skin {
   fun resolveStyle(
-    _context: mutable SKStore.Context,
-    _node: Node,
+    context: mutable SKStore.Context,
+    node: Node,
     theme: Theme,
   ): ResolvedStyle {
+    sld = node as Slider _;
+    isVert = sld.axis.get(context) is Ui.VerticalAxis _;
+    isSmall = sld.small.get(context);
+    cross = if (isSmall) 18.0 else 26.0;
     ResolvedStyle{
       color => theme.color(ThemeTokens::accentColor),
       background => Some(theme.color(ThemeTokens::borderColor)),
-      minSize => Geometry.Size(160.0, 26.0),
+      minSize => if (isVert) Geometry.Size(cross, 160.0) else {
+        Geometry.Size(160.0, cross)
+      },
       cornerRadius => 3.0,
+      font => Some(theme.font(ThemeTokens::tooltipFont)),
     }
   }
 
@@ -1074,63 +1263,231 @@ class DefaultSliderSkin() extends Skin {
     sld = node as Slider _;
     minVal = sld.min.get(pctx.context);
     maxVal = Math.max(minVal, sld.max.get(pctx.context));
+    isVert = sld.axis.get(pctx.context) is Ui.VerticalAxis _;
+    isSmall = sld.small.get(pctx.context);
+    showTicks = sld.ticks.get(pctx.context);
+    showLabel = sld.labeled.get(pctx.context);
+    optStep = sld.step.get(pctx.context);
+    stepFirst = sld.stepFirst.get(pctx.context);
     curVal = resolveSliderValue(pctx.context, sld.value, state, minVal, maxVal);
-    t = if (maxVal > minVal) {
-      Math.clamp((curVal - minVal) / (maxVal - minVal), 0.0, 1.0)
-    } else {
-      0.0
-    };
-    pad = 10.0;
-    trackH = 6.0;
-    trackW = Math.max(1.0, size.width - 2.0 * pad);
-    trackY = (size.height - trackH) * 0.5;
-    fillW = trackW * t;
+    optEnd = resolveSliderRangeEnd(
+      pctx.context,
+      sld.rangeEnd,
+      state,
+      minVal,
+      maxVal,
+    );
+    isRange = optEnd.isSome();
+    curEnd = optEnd.default(curVal);
+    span = Math.max(1e-6, maxVal - minVal);
+    t0 = Math.clamp((curVal - minVal) / span, 0.0, 1.0);
+    t1 = Math.clamp((curEnd - minVal) / span, 0.0, 1.0);
+
+    pad = if (isSmall) 7.0 else 10.0;
+    trackThick = if (isSmall) 4.0 else 6.0;
     accent = if (interaction.disabled) {
       theme.color(ThemeTokens::disabledColor)
     } else {
       style.color
     };
     trackBg = style.background.default(theme.color(ThemeTokens::borderColor));
-    thumbR = if (interaction.pressed || interaction.hovered) 9.0 else 8.0;
-    thumbX = pad + fillW - thumbR;
-    thumbY = size.height * 0.5 - thumbR;
+    baseR = if (isSmall) 6.0 else 8.0;
+    thumbR = if (interaction.pressed || interaction.hovered) baseR + 1.0 else {
+      baseR
+    };
 
-    out = mutable Vector<Ui.Drawable>[
-      pctx.support.roundedRectangle(
-        Geometry.Offset(pad, trackY),
-        Geometry.Size(trackW, trackH),
-        trackBg,
-        trackH * 0.5,
-        1.5,
-      ),
-    ];
-    if (fillW > 0.5) {
+    out = mutable Vector<Ui.Drawable>[];
+    if (isVert) {
+      trackLen = Math.max(1.0, size.height - 2.0 * pad);
+      trackX = (size.width - trackThick) * 0.5;
+      out.push(
+        pctx.support.roundedRectangle(
+          Geometry.Offset(trackX, pad),
+          Geometry.Size(trackThick, trackLen),
+          trackBg,
+          trackThick * 0.5,
+          1.5,
+        ),
+      );
+      yLo = pad + trackLen * (1.0 - (if (isRange) t1 else t0));
+      yHi = pad + trackLen * (1.0 - (if (isRange) t0 else 0.0));
+      if (yHi - yLo > 0.5) {
+        out.push(
+          pctx.support.roundedRectangle(
+            Geometry.Offset(trackX, yLo),
+            Geometry.Size(trackThick, yHi - yLo),
+            accent,
+            trackThick * 0.5,
+            1.5,
+          ),
+        )
+      };
+      if (showTicks) {
+        optStep.each(step -> {
+          if (step > 0.0) {
+            v = minVal + stepFirst;
+            count = 0;
+            while (v <= maxVal + 1e-6 && count < 64) {
+              tv = (v - minVal) / span;
+              ty = pad + trackLen * (1.0 - tv) - 1.0;
+              out.push(
+                pctx.support.rectangle(
+                  Geometry.Offset(trackX + trackThick + 2.0, ty),
+                  Geometry.Size(4.0, 2.0),
+                  trackBg,
+                ),
+              );
+              !v = v + step;
+              !count = count + 1
+            }
+          }
+        })
+      };
+      drawThumb = (tv: Float, valNum: Float) -> {
+        cx = size.width * 0.5;
+        cy = pad + trackLen * (1.0 - tv);
+        if (interaction.focused && !interaction.disabled) {
+          out.push(
+            pctx.support.ellipse(
+              Geometry.Offset(cx - thumbR - 3.0, cy - thumbR - 3.0),
+              Geometry.Size((thumbR + 3.0) * 2.0, (thumbR + 3.0) * 2.0),
+              theme.color(ThemeTokens::focusRingColor),
+            ),
+          )
+        };
+        out.push(
+          pctx.support.ellipse(
+            Geometry.Offset(cx - thumbR, cy - thumbR),
+            Geometry.Size(thumbR * 2.0, thumbR * 2.0),
+            accent,
+          ),
+        );
+        if (
+          showLabel &&
+          (interaction.hovered || interaction.focused || interaction.pressed)
+        ) {
+          valStr = `${Math.round(valNum).toInt()}`;
+          out.push(
+            pctx.support.roundedRectangle(
+              Geometry.Offset(cx + thumbR + 4.0, cy - 10.0),
+              Geometry.Size(28.0, 20.0),
+              theme.color(ThemeTokens::tooltipBgColor),
+              4.0,
+              1.0,
+            ),
+          );
+          style.font.each(spec -> {
+            for (d in pctx.fonts.paintText(
+              pctx.context,
+              pctx.support,
+              valStr,
+              spec,
+              theme.color(ThemeTokens::tooltipTextColor),
+              Geometry.Offset(cx + thumbR + 8.0, cy - 7.0),
+            )) {
+              out.push(d)
+            }
+          })
+        }
+      };
+      drawThumb(t0, curVal);
+      if (isRange) drawThumb(t1, curEnd)
+    } else {
+      trackLen = Math.max(1.0, size.width - 2.0 * pad);
+      trackY = (size.height - trackThick) * 0.5;
       out.push(
         pctx.support.roundedRectangle(
           Geometry.Offset(pad, trackY),
-          Geometry.Size(fillW, trackH),
-          accent,
-          trackH * 0.5,
+          Geometry.Size(trackLen, trackThick),
+          trackBg,
+          trackThick * 0.5,
           1.5,
         ),
-      )
+      );
+      xLo = pad + (if (isRange) trackLen * t0 else 0.0);
+      xHi = pad + trackLen * (if (isRange) t1 else t0);
+      if (xHi - xLo > 0.5) {
+        out.push(
+          pctx.support.roundedRectangle(
+            Geometry.Offset(xLo, trackY),
+            Geometry.Size(xHi - xLo, trackThick),
+            accent,
+            trackThick * 0.5,
+            1.5,
+          ),
+        )
+      };
+      if (showTicks) {
+        optStep.each(step -> {
+          if (step > 0.0) {
+            v = minVal + stepFirst;
+            count = 0;
+            while (v <= maxVal + 1e-6 && count < 64) {
+              tv = (v - minVal) / span;
+              tx = pad + trackLen * tv - 1.0;
+              out.push(
+                pctx.support.rectangle(
+                  Geometry.Offset(tx, trackY + trackThick + 2.0),
+                  Geometry.Size(2.0, 4.0),
+                  trackBg,
+                ),
+              );
+              !v = v + step;
+              !count = count + 1
+            }
+          }
+        })
+      };
+      drawThumb = (tv: Float, valNum: Float) -> {
+        cx = pad + trackLen * tv;
+        cy = size.height * 0.5;
+        if (interaction.focused && !interaction.disabled) {
+          out.push(
+            pctx.support.ellipse(
+              Geometry.Offset(cx - thumbR - 3.0, cy - thumbR - 3.0),
+              Geometry.Size((thumbR + 3.0) * 2.0, (thumbR + 3.0) * 2.0),
+              theme.color(ThemeTokens::focusRingColor),
+            ),
+          )
+        };
+        out.push(
+          pctx.support.ellipse(
+            Geometry.Offset(cx - thumbR, cy - thumbR),
+            Geometry.Size(thumbR * 2.0, thumbR * 2.0),
+            accent,
+          ),
+        );
+        if (
+          showLabel &&
+          (interaction.hovered || interaction.focused || interaction.pressed)
+        ) {
+          valStr = `${Math.round(valNum).toInt()}`;
+          out.push(
+            pctx.support.roundedRectangle(
+              Geometry.Offset(cx - 14.0, cy - thumbR - 24.0),
+              Geometry.Size(28.0, 20.0),
+              theme.color(ThemeTokens::tooltipBgColor),
+              4.0,
+              1.0,
+            ),
+          );
+          style.font.each(spec -> {
+            for (d in pctx.fonts.paintText(
+              pctx.context,
+              pctx.support,
+              valStr,
+              spec,
+              theme.color(ThemeTokens::tooltipTextColor),
+              Geometry.Offset(cx - 10.0, cy - thumbR - 21.0),
+            )) {
+              out.push(d)
+            }
+          })
+        }
+      };
+      drawThumb(t0, curVal);
+      if (isRange) drawThumb(t1, curEnd)
     };
-    if (interaction.focused && !interaction.disabled) {
-      out.push(
-        pctx.support.ellipse(
-          Geometry.Offset(thumbX - 3.0, thumbY - 3.0),
-          Geometry.Size((thumbR + 3.0) * 2.0, (thumbR + 3.0) * 2.0),
-          theme.color(ThemeTokens::focusRingColor),
-        ),
-      )
-    };
-    out.push(
-      pctx.support.ellipse(
-        Geometry.Offset(thumbX, thumbY),
-        Geometry.Size(thumbR * 2.0, thumbR * 2.0),
-        accent,
-      ),
-    );
     out.toArray()
   }
 }
@@ -1448,6 +1805,161 @@ class DefaultDecoratedSkin() extends Skin {
     out = mutable Vector<Ui.Drawable>[];
     dec.emitDrawables(pctx.support, Geometry.Offset::zero, size, out);
     out.toArray()
+  }
+}
+
+class DefaultSplitSkin() extends Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: Node,
+    theme: Theme,
+  ): ResolvedStyle {
+    ResolvedStyle{
+      color => theme.color(ThemeTokens::borderColor),
+      background => Some(theme.color(ThemeTokens::accentColor)),
+    }
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    style: ResolvedStyle,
+    state: ElementState,
+    interaction: InteractionState,
+    _theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    spl = node as Split _;
+    axis = spl.axis.get(pctx.context);
+    divThick = Math.max(0.0, spl.dividerThickness.get(pctx.context));
+    if (divThick <= 0.0) return Array[];
+    minPane = Math.max(0.0, spl.minPaneSize.get(pctx.context));
+    sep = resolveSplitSeparation(pctx.context, spl, state);
+    totalMain = axis.main(size);
+    availMain = Math.max(0.0, totalMain - divThick);
+    rawFirst = sep.toOffset(availMain);
+    firstMain = if (availMain >= 2.0 * minPane) {
+      Math.clamp(rawFirst, minPane, availMain - minPane)
+    } else {
+      Math.clamp(rawFirst, 0.0, availMain)
+    };
+    col = if (interaction.pressed) {
+      style.background.default(style.color)
+    } else {
+      style.color
+    };
+    (off, sz) = if (axis is Ui.HorizontalAxis _) {
+      (Geometry.Offset(firstMain, 0.0), Geometry.Size(divThick, size.height))
+    } else {
+      (Geometry.Offset(0.0, firstMain), Geometry.Size(size.width, divThick))
+    };
+    Array[pctx.support.rectangle(off, sz, col)]
+  }
+}
+
+class DefaultIndicatorSkin() extends Skin {
+  fun resolveStyle(
+    context: mutable SKStore.Context,
+    node: Node,
+    theme: Theme,
+  ): ResolvedStyle {
+    ind = node as Indicator _;
+    sz = ind.size
+      .get(context)
+      .default(theme.float(ThemeTokens::indicatorSize, 48.0));
+    ResolvedStyle{
+      color => theme.color(ThemeTokens::primaryLoadingColor),
+      background => Some(theme.color(ThemeTokens::secondaryLoadingColor)),
+      minSize => Geometry.Size(sz, sz),
+    }
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    style: ResolvedStyle,
+    _state: ElementState,
+    _interaction: InteractionState,
+    theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    ind = node as Indicator _;
+    c1 = style.color;
+    c2 = style.background.default(
+      theme.color(ThemeTokens::secondaryLoadingColor),
+    );
+    ind.progress.get(pctx.context) match {
+    | Some(pct) ->
+      thick = Math.max(1.0, ind.thickness.get(pctx.context));
+      Array[
+        pctx.support.progress(
+          Geometry.Offset::zero,
+          size,
+          Math.clamp(pct, 0.0, 100.0) / 100.0,
+          c1,
+          c2,
+          thick,
+        ),
+      ]
+    | None() ->
+      step = ind.step.get(pctx.context) % 8;
+      Array[pctx.support.loading(Geometry.Offset::zero, size, c1, c2, step)]
+    }
+  }
+}
+
+class DefaultImageViewSkin() extends Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: Node,
+    _theme: Theme,
+  ): ResolvedStyle {
+    ResolvedStyle::empty
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    _style: ResolvedStyle,
+    _state: ElementState,
+    _interaction: InteractionState,
+    _theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    iv = node as ImageView _;
+    iv.picture.get(pctx.context) match {
+    | None() -> Array[]
+    | Some(pic) ->
+      pSize = pic.getSize();
+      pw = Math.max(1.0, pSize.width.toFloat());
+      ph = Math.max(1.0, pSize.height.toFloat());
+      fit = iv.fit.get(pctx.context);
+      (drawOff, drawSz) = fit match {
+      | ImageFill() -> (Geometry.Offset::zero, size)
+      | ImageNone() ->
+        (
+          Geometry.Offset((size.width - pw) * 0.5, (size.height - ph) * 0.5),
+          Geometry.Size(pw, ph),
+        )
+      | ImageContain() ->
+        s = Math.min(size.width / pw, size.height / ph);
+        w = pw * s;
+        h = ph * s;
+        (
+          Geometry.Offset((size.width - w) * 0.5, (size.height - h) * 0.5),
+          Geometry.Size(w, h),
+        )
+      | ImageCover() ->
+        s = Math.max(size.width / pw, size.height / ph);
+        w = pw * s;
+        h = ph * s;
+        (
+          Geometry.Offset((size.width - w) * 0.5, (size.height - h) * 0.5),
+          Geometry.Size(w, h),
+        )
+      };
+      Array[pctx.support.image(drawOff, drawSz, pic)]
+    }
   }
 }
 

@@ -188,16 +188,95 @@ class Clip{radius: Value<Float> = Const(0.0), child: Value<Node>} extends Node
 // subtrees (editors, panels, panes) without introducing GL viewports.
 class Boundary{child: Value<Node>} extends Node
 
-// Scrollable container (DESIGN.md section 5.1 & 8.2).
+// Scrollbar visibility policy (matching framework/src/widgets/control/Scroll.sk).
+base class ScrollPolicy uses Hashable, Equality, Show {
+  children =
+  | ScrollAlways()
+  | ScrollAsNeeded()
+  | ScrollNever()
+  | ScrollHidden()
+
+  fun toString(): String
+  | ScrollAlways() -> "always"
+  | ScrollAsNeeded() -> "as-needed"
+  | ScrollNever() -> "never"
+  | ScrollHidden() -> "hidden"
+}
+
+// Scrollable container (DESIGN.md section 5.1 & 8.2, PARITY.md section 4).
 // - Clips its content to its own bounds (with optional corner radius).
 // - Translates content by `-scrollOffset` at geometry/draw time.
+// - Supports H/V scrollbar policies, overlay pill scrollbars (with corner
+//   shortening & `negative` mode for dark surfaces), track jump + thumb drag,
+//   Shift+wheel horizontal scroll, and keyboard navigation.
 // - When its direct child is a `LazyList`, passes the visible page range
 //   down in the same layout pass (no pre directories).
 class Scroll{
   axis: Value<Ui.Axis> = Const(Ui.VerticalAxis()),
   radius: Value<Float> = Const(0.0),
   pageSize: Value<Float> = Const(256.0),
+  hPolicy: Value<ScrollPolicy> = Const(ScrollNever()),
+  vPolicy: Value<ScrollPolicy> = Const(ScrollAsNeeded()),
+  negative: Value<Bool> = Const(false),
+  scrollUnit: Value<Float> = Const(40.0),
   child: Value<Node>,
+} extends Node
+
+// Resizable split separation mode (preserved during drag).
+base class Separation uses Hashable, Equality, Show {
+  children =
+  | FromStart(pixels: Float)
+  | FromEnd(pixels: Float)
+  | Percent(ratio: Float)
+
+  fun toOffset(total: Float): Float {
+    clampedTotal = Math.max(0.0, total);
+    this match {
+    | FromStart(px) -> Math.clamp(px, 0.0, clampedTotal)
+    | FromEnd(px) -> Math.clamp(clampedTotal - px, 0.0, clampedTotal)
+    | Percent(r) -> Math.clamp(clampedTotal * r, 0.0, clampedTotal)
+    }
+  }
+
+  // Updates separation from a new pixel offset while preserving the mode.
+  fun updateFromOffset(offset: Float, total: Float): Separation {
+    clampedTotal = Math.max(1.0, total);
+    c = Math.clamp(offset, 0.0, clampedTotal);
+    this match {
+    | FromStart _ -> FromStart(c)
+    | FromEnd _ -> FromEnd(clampedTotal - c)
+    | Percent _ -> Percent(c / clampedTotal)
+    }
+  }
+
+  fun toString(): String
+  | FromStart(px) -> `start(${px})`
+  | FromEnd(px) -> `end(${px})`
+  | Percent(r) -> `${Math.round(r * 100.0).toInt()}%`
+}
+
+// Resizable horizontal or vertical split pane (PARITY.md section 4).
+// Acts as a layout invalidation boundary for both panes when bounded.
+class Split{
+  axis: Value<Ui.Axis> = Const(Ui.HorizontalAxis()),
+  separation: Value<Separation> = Const(Percent(0.5)),
+  separationProp: ?Prop<Separation> = None(),
+  dividerThickness: Value<Float> = Const(6.0),
+  minPaneSize: Value<Float> = Const(24.0),
+  resizable: Value<Bool> = Const(true),
+  onSeparationChange: ?((mutable SKStore.Context, Separation) ~> void) = None(),
+  first: Value<Node>,
+  second: Value<Node>,
+} extends Node
+
+// Static two-pane split capping the first pane to at most `maxFirstRatio`
+// (matching framework's `Splitted`, used e.g. for pinned tabs).
+class Splitted{
+  axis: Value<Ui.Axis> = Const(Ui.HorizontalAxis()),
+  maxFirstRatio: Value<Float> = Const(0.5),
+  gap: Value<Float> = Const(0.0),
+  first: Value<Node>,
+  second: Value<Node>,
 } extends Node
 
 // Virtualized list for long contents (tables, trees, editors).
@@ -238,19 +317,35 @@ class Overlay{
 // Control nodes: semantic descriptions only (look comes from Skins, behavior
 // comes from pure reducers in Behavior.sk).
 
+// Button semantic kind & visual mode (PARITY.md section 4).
 base class ButtonKind uses Hashable, Equality {
   children =
   | StandardButton()
   | PrimaryButton()
+  | AccentButton()
+  | WarnButton()
   | SubtleButton()
 }
 
+base class ButtonMode uses Hashable, Equality {
+  children =
+  | BasicButtonMode()
+  | RaisedButtonMode()
+  | StrokedButtonMode()
+  | FlatButtonMode()
+  | IconButtonMode(mini: Bool = false)
+  | FabButtonMode(mini: Bool = false)
+}
+
 class Button{
-  text: Value<String>,
+  text: Value<String> = Const(""),
   icon: Value<?IconData> = Const(None()),
   kind: Value<ButtonKind> = Const(StandardButton()),
+  mode: Value<ButtonMode> = Const(BasicButtonMode()),
   enabled: Value<Bool> = Const(true),
+  tooltip: Value<?String> = Const(None()),
   onPress: ?(mutable SKStore.Context ~> void) = None(),
+  onClickCount: ?((mutable SKStore.Context, Int) ~> void) = None(),
   variant: Value<?String> = Const(None()),
 } extends Node
 
@@ -258,34 +353,80 @@ base class ToggleKind uses Hashable, Equality {
   children =
   | CheckboxToggle()
   | SwitchToggle()
+  | RadioToggle()
 }
 
-// A checkbox or switch control.
+// A checkbox, switch, or radio control with optional tri-state indeterminate.
+// - RadioToggle cannot be unchecked by clicking itself (selects only).
 // - Controlled: pass `checked => Bound(prop)` together with `checkedProp =>
-//   Some(prop)` (so the reducer writes directly to `prop` in the same
-//   transaction) and/or `onChange`.
+//   Some(prop)` (and optionally `indeterminate` / `indeterminateProp`).
 // - Uncontrolled: pass `checked => Const(initial)`; ToggleState holds the value.
 class Toggle{
   label: Value<String> = Const(""),
+  icon: Value<?IconData> = Const(None()),
   kind: Value<ToggleKind> = Const(CheckboxToggle()),
   checked: Value<Bool> = Const(false),
   checkedProp: ?Prop<Bool> = None(),
+  indeterminate: Value<Bool> = Const(false),
+  indeterminateProp: ?Prop<Bool> = None(),
   enabled: Value<Bool> = Const(true),
+  tooltip: Value<?String> = Const(None()),
   onChange: ?((mutable SKStore.Context, Bool) ~> void) = None(),
   variant: Value<?String> = Const(None()),
 } extends Node
 
-// Range slider control (controlled when `valueProp` is provided, uncontrolled
-// via `SliderState.value` otherwise).
+// Step specification for Slider (optional starting offset `first`).
+value class SliderStep(
+  value: Float,
+  first: Float = 0.0,
+) uses Hashable, Equality
+
+// Single-value or two-thumb range slider control (H/V, small variant, ticks,
+// value callout bubble on hover/focus, wheel & Shift+wheel, accelerating repeat).
 class Slider{
   value: Value<Float> = Const(0.0),
   valueProp: ?Prop<Float> = None(),
+  // When `rangeEnd` is Some, Slider runs in 2-thumb range mode [value, rangeEnd].
+  rangeEnd: Value<?Float> = Const(None()),
+  rangeEndProp: ?Prop<Float> = None(),
   min: Value<Float> = Const(0.0),
   max: Value<Float> = Const(1.0),
   step: Value<?Float> = Const(None()),
+  stepFirst: Value<Float> = Const(0.0),
+  axis: Value<Ui.Axis> = Const(Ui.HorizontalAxis()),
+  small: Value<Bool> = Const(false),
+  ticks: Value<Bool> = Const(false),
+  labeled: Value<Bool> = Const(false),
   enabled: Value<Bool> = Const(true),
   label: Value<String> = Const(""),
   onChange: ?((mutable SKStore.Context, Float) ~> void) = None(),
+  onRangeChange: ?((mutable SKStore.Context, Float, Float) ~> void) = None(),
+  variant: Value<?String> = Const(None()),
+} extends Node
+
+// Determinate progress indicator or 8-step animated loading spinner (`85ms`).
+class Indicator{
+  // None() -> animated indeterminate spinner; Some(0..100) -> determinate ring/bar.
+  progress: Value<?Float> = Const(None()),
+  step: Value<Int> = Const(0),
+  size: Value<?Float> = Const(None()),
+  thickness: Value<Float> = Const(4.0),
+  variant: Value<?String> = Const(None()),
+} extends Node
+
+// Reactive image / texture view with fit scaling modes.
+base class ImageFit uses Hashable, Equality {
+  children =
+  | ImageContain()
+  | ImageCover()
+  | ImageFill()
+  | ImageNone()
+}
+
+class ImageView{
+  picture: Value<?Ui.Picture>,
+  fit: Value<ImageFit> = Const(ImageContain()),
+  preferredSize: Value<Geometry.Size> = Const(Geometry.Size::zero),
   variant: Value<?String> = Const(None()),
 } extends Node
 
