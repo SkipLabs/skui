@@ -8,8 +8,9 @@ module RUiDemo;
 class App(
   context: SKStore.Context,
   pipeline: RUi.Pipeline,
+  renderer: GLRender.ReactiveRenderer<RUi.ElementId>,
   lastTick: Int,
-  optDrawList: ?GLRender.DrawList,
+  slots: Array<GLRender.RenderSlot<RUi.ElementId>>,
 )
 
 const demoShowcase: Int = 0;
@@ -853,8 +854,15 @@ fun initApp(demoId: Int, width: Int, height: Int): App {
   } else {
     buildShowcase(context, width, height)
   };
+  renderer = GLRender.ReactiveRenderer::create(
+    RUi.ElementId::keyType,
+    context,
+    pipeline.paintHdl,
+    p ~> p.drawables,
+    RUi.stageDir("demo", "gl"),
+  );
   context.update();
-  app = App(context.clone(), pipeline, -1, None());
+  app = App(context.clone(), pipeline, renderer, -1, Array[]);
   SKStore.destroySkuiObstackWithValue(pos, app)
 }
 
@@ -870,6 +878,33 @@ fun renderFrame(
   pos = SKStore.newSkuiObstack();
   fRatio = ratio.toFloat() / 100.0;
   ctx = GL.Ctx(cid);
+
+  // Bind the GL context once in SKStore so shaders/buffers/textures compile
+  // and upload incrementally on the first frame (and only for changed keys
+  // afterwards).
+  ctxObj = app.context;
+  if (!app.renderer.hasContext(ctxObj, ctx)) {
+    mctx = ctxObj.mclone();
+    _ = app.renderer.ensureContext(mctx, ctx);
+    mctx.update();
+    !ctxObj = mctx.clone()
+  };
+
+  curTick = ctxObj.getTick().value;
+  slots = if (app.lastTick == curTick) {
+    app.slots
+  } else {
+    app.pipeline.visibleSlots(ctxObj).map(s ->
+      GLRender.RenderSlot(
+        s.id,
+        s.offset,
+        s.depth.order,
+        s.depth.z,
+        s.optClip.map(c -> GLRender.Clip(c.rect, c.radius)),
+      )
+    )
+  };
+
   ctx.bindMainFrameBuffer();
   ctx.enableBlend();
   ctx.straitAlphaBlending();
@@ -881,26 +916,18 @@ fun renderFrame(
   );
   ctx.clearColor(1.0, 1.0, 1.0, 1.0);
   ctx.clear();
-
-  curTick = app.context.getTick().value;
-  (drawList, nextTick) = app.optDrawList match {
-  | Some(dl) if (app.lastTick == curTick) -> (dl, curTick)
-  | _ ->
-    entries = app.pipeline.drawList(app.context);
-    items = entries.map(entry -> {
-      optClip = entry.optClip.map(c -> GLRender.Clip(c.rect, c.radius));
-      GLRender.Item(
-        entry.drawable as GLDrawable _,
-        entry.depth.order,
-        entry.depth.z,
-        optClip,
-      )
-    });
-    (GLRender.DrawList::prepare(ctx, items), curTick)
-  };
-  drawList.draw(ctx, width, height, fRatio, frames.toInt());
+  app.renderer.drawSlots(
+    ctxObj,
+    ctx,
+    slots,
+    width,
+    height,
+    fRatio,
+    frames.toInt(),
+  );
   ctx.flush();
-  next = App(app.context, app.pipeline, nextTick, Some(drawList));
+
+  next = App(ctxObj, app.pipeline, app.renderer, curTick, slots);
   SKStore.destroySkuiObstackWithValue(pos, next)
 }
 
@@ -913,7 +940,7 @@ fun onResize(app: App, width: Int, height: Int): App {
     Geometry.Size(width.toFloat(), height.toFloat()),
   );
   context.update();
-  next = App(context.clone(), app.pipeline, -1, None());
+  next = App(context.clone(), app.pipeline, app.renderer, -1, Array[]);
   SKStore.destroySkuiObstackWithValue(pos, next)
 }
 
@@ -921,7 +948,13 @@ fun dispatchOne(app: App, event: RUi.Event): App {
   pos = SKStore.newSkuiObstack();
   context = app.context.mclone();
   _ = app.pipeline.dispatch(context, event);
-  next = App(context.clone(), app.pipeline, app.lastTick, app.optDrawList);
+  next = App(
+    context.clone(),
+    app.pipeline,
+    app.renderer,
+    app.lastTick,
+    app.slots,
+  );
   SKStore.destroySkuiObstackWithValue(pos, next)
 }
 

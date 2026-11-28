@@ -33,6 +33,9 @@ private class PreparedItem(
 // Prepares and sorts a list of draw items by (order, submission index) so
 // translucent antialiased primitives blend correctly back-to-front while
 // writing z to `gl_Position.z` and applying per-item rounded shader clips.
+// Use this for one-shot rendering (offscreen tests, static scenes). For
+// interactive UIs, use `ReactiveRenderer` below so GL programs, buffers,
+// VAOs and uploaded textures are cached incrementally in SKStore.
 class DrawList private (items: Array<PreparedItem>) {
   static fun prepare(ctx: GL.Ctx, rawItems: Array<Item>): DrawList {
     initializer = mutable GLProgram.Initializer();
@@ -91,6 +94,263 @@ class DrawList private (items: Array<PreparedItem>) {
       for (h in item.handles) {
         h.draw(shift, window, height, ratio, frame)
       }
+    };
+    ctx.clearClip();
+    ctx.setDepth(0.0)
+  }
+}
+
+// Per-element prepared GL drawables + handles, stored in SKStore so only
+// elements whose local paint actually changed upload textures or rebuild
+// handles (matching the incremental GL cache of SKUIGL.DrawableSupport).
+private class LocalPrepared(
+  items: Array<(GLProgram.Used, GLDrawable)>,
+) extends SKStore.File
+
+class ElementHandles(handles: Array<Ui.Handle>) extends SKStore.File
+
+// Descriptor supplied by a UI framework (such as RUi) for one visible element
+// at frame time: local handles are cached per key K in `ReactiveRenderer`,
+// while offset, clip, order and z are resolved cheaply at draw time.
+class RenderSlot<K: SKStore.Key>(
+  key: K,
+  offset: Geometry.Offset,
+  order: Int,
+  z: Float,
+  optClip: ?Clip,
+)
+
+// Incremental SKStore-backed GL renderer for a local-coordinate paint dir:
+// - GL programs, vertex buffers and VAOs are compiled/allocated ONCE per
+//   (GL context, id) and memoized in SKStore directories.
+// - Per-element `Ui.Handle`s (including MSDF / image texture uploads) are
+//   built ONCE per key `K` in local coordinates (origin 0, 0), so shifting,
+//   scrolling, restacking, or hovering another element NEVER recompiles
+//   shaders or re-uploads untouched textures.
+// - At draw time, each slot's offset is passed via `Ui.Shift`, clip via
+//   `ctx.setClip`, and depth via `ctx.setDepth`.
+class ReactiveRenderer<K: SKStore.Key> private (
+  ctxHdl: SKStore.EHandle<SKStore.UnitID, SKStore.IntFile>,
+  handlesHdl: SKStore.EHandle<K, ElementHandles>,
+) {
+  static fun create<P: SKStore.File>(
+    keyType: SKStore.Key ~> K,
+    context: mutable SKStore.Context,
+    paintHdl: SKStore.EHandle<K, P>,
+    extractDrawables: P ~> Array<Ui.Drawable>,
+    baseDir: SKStore.DirName,
+  ): ReactiveRenderer<K> {
+    ctxHdl = context.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.IntFile::type,
+      baseDir.sub("gl-ctx"),
+    );
+
+    // 1. Collect per-element program/buffer/array usages from local drawables.
+    preparedHdl = paintHdl.map(
+      k ~> k,
+      f ~> f,
+      context,
+      baseDir.sub("prepared"),
+      (context, writer, key, values) ~> {
+        ctxHdl.maybeGet(context, SKStore.UnitID::singleton).each(ctxFile -> {
+          cid = ctxFile.value;
+          drawables = extractDrawables(values.first);
+          if (drawables.isEmpty()) return void;
+          initializer = mutable GLProgram.Initializer();
+          items = drawables.map(d -> {
+            glD = d as GLDrawable _;
+            (glD.prepare(initializer), glD)
+          });
+          writer.set(key, LocalPrepared(items));
+          initializer.programs.each((k, v) ->
+            writer.set(SKUIGL.PrgKey(cid, k, v), SKStore.KeyFile(key))
+          );
+          initializer.buffers.each((k, v) ->
+            writer.set(SKUIGL.BufKey(cid, k, v), SKStore.KeyFile(key))
+          );
+          initializer.arrays.each((k, v) ->
+            writer.set(SKUIGL.ArrayKey(cid, k, v), SKStore.KeyFile(key))
+          )
+        })
+      },
+    );
+
+    // 2. Deduplicate program/buffer/array keys across all elements.
+    dedupHdl = preparedHdl.map(
+      k ~> k,
+      f ~> f,
+      context,
+      baseDir.sub("dedup"),
+      (_context, writer, key, values) ~> {
+        key match {
+        | SKUIGL.BufKey _
+        | SKUIGL.ArrayKey _
+        | SKUIGL.PrgKey _ ->
+          writer.set(key, SKStore.IntFile(0))
+        | _ -> writer.set(key, values.first)
+        }
+      },
+    );
+
+    // 3. Compile/allocate each unique buffer, VAO, and shader program once.
+    buffersHdl = dedupHdl.map(
+      SKUIGL.BufId::keyType,
+      GLProgram.Buffer::type,
+      context,
+      baseDir.sub("buffers"),
+      (_context, writer, key, _values) ~> {
+        key match {
+        | bk @ SKUIGL.BufKey _ ->
+          gl = GL.Ctx(UInt32::truncate(bk.webgl));
+          writer.set(bk.toBufId(), bk.builder(gl))
+        | _ -> void
+        }
+      },
+    );
+    arraysHdl = dedupHdl.map(
+      SKUIGL.ArrayId::keyType,
+      GLProgram.ArrayInfo::type,
+      context,
+      baseDir.sub("arrays"),
+      (context, writer, key, _values) ~> {
+        key match {
+        | ak @ SKUIGL.ArrayKey _ ->
+          gl = GL.Ctx(UInt32::truncate(ak.webgl));
+          array = ak.builder(gl);
+          buffer = buffersHdl.get(
+            context,
+            SKUIGL.BufId(ak.webgl, array.buffer.value),
+          );
+          writer.set(ak.toArrayId(), GLProgram.ArrayInfo(array, buffer))
+        | _ -> void
+        }
+      },
+    );
+    programsHdl = dedupHdl.map(
+      SKUIGL.PrgId::keyType,
+      GLProgram.TriangleProgram::type,
+      context,
+      baseDir.sub("programs"),
+      (_context, writer, key, _values) ~> {
+        key match {
+        | pk @ SKUIGL.PrgKey _ ->
+          gl = GL.Ctx(UInt32::truncate(pk.webgl));
+          writer.set(pk.toPrgId(), pk.builder(gl))
+        | _ -> void
+        }
+      },
+    );
+
+    // 4. Build local-coordinate Ui.Handles (and upload textures) per element.
+    // Only elements whose LocalPrepared changed are rebuilt!
+    handlesHdl = dedupHdl.map(
+      keyType,
+      ElementHandles::type,
+      context,
+      baseDir.sub("handles"),
+      (context, writer, key, values) ~> {
+        values.first match {
+        | lp @ LocalPrepared _ ->
+          ctxHdl.maybeGet(context, SKStore.UnitID::singleton).each(ctxFile -> {
+            cid = ctxFile.value;
+            gl = GL.Ctx(UInt32::truncate(cid));
+            // Collect program names used by this element via tracked reads so
+            // handlesHdl stays properly ordered after programsHdl in SKStore.
+            localInit = mutable GLProgram.Initializer();
+            for (item in lp.items) {
+              _ = item.i1.prepare(localInit)
+            };
+            progs = mutable Map<String, GLProgram.TriangleProgram>[];
+            localInit.programs.each((name, _builder) ->
+              programsHdl.maybeGet(context, SKUIGL.PrgId(cid, name)).each(p ->
+                progs.set(name, p)
+              )
+            );
+            frozenProgs = progs.chill();
+            supplier = GLProgram.Supplier(frozenProgs.maybeGet);
+            bufGetter = id ->
+              buffersHdl.maybeGet(context, SKUIGL.BufId(cid, id));
+            arrGetter = id ->
+              arraysHdl.maybeGet(context, SKUIGL.ArrayId(cid, id));
+            out = mutable Vector<Ui.Handle>[];
+            for (item in lp.items) {
+              SKUIGL.DrawableSupport::toHandles(
+                gl,
+                item,
+                bufGetter,
+                arrGetter,
+                supplier,
+                out,
+              )
+            };
+            if (!out.isEmpty()) {
+              writer.set(keyType(key), ElementHandles(out.toArray()))
+            }
+          })
+        | _ -> void
+        }
+      },
+    );
+
+    ReactiveRenderer(ctxHdl, handlesHdl)
+  }
+
+  fun hasContext(context: readonly SKStore.Context, ctx: GL.Ctx): Bool {
+    cid = ctx.id.toInt();
+    this.ctxHdl.unsafeMaybeGet(context, SKStore.UnitID::singleton) match {
+    | Some(existing) -> existing.value == cid
+    | None() -> false
+    }
+  }
+
+  // Binds the active GL context id once the GL context is current, triggering
+  // initial compilation/upload on the next `context.update()`.
+  fun ensureContext(context: mutable SKStore.Context, ctx: GL.Ctx): Bool {
+    cid = ctx.id.toInt();
+    this.ctxHdl.unsafeMaybeGet(context, SKStore.UnitID::singleton) match {
+    | Some(existing) if (existing.value == cid) -> false
+    | _ ->
+      this.ctxHdl.writeArray(
+        context,
+        SKStore.UnitID::singleton,
+        Array[SKStore.IntFile(cid)],
+      );
+      true
+    }
+  }
+
+  // Draws the given sorted slots using the incrementally cached per-element
+  // GL handles, passing each slot's window offset via Ui.Shift, clip via
+  // ctx.setClip, and depth via ctx.setDepth.
+  fun drawSlots(
+    context: readonly SKStore.Context,
+    ctx: GL.Ctx,
+    slots: Array<RenderSlot<K>>,
+    width: Int,
+    height: Int,
+    ratio: Float = 1.0,
+    frame: Int = 0,
+  ): void {
+    window = Geometry.Rectangle(
+      Geometry.Point(0, 0),
+      Geometry.Point(width, height),
+    );
+    for (slot in slots) {
+      this.handlesHdl.unsafeMaybeGet(context, slot.key).each(eh -> {
+        slot.optClip match {
+        | Some(clip) -> ctx.setClip(clip.rect.scale(ratio), clip.radius * ratio)
+        | None() -> ctx.clearClip()
+        };
+        ctx.setDepth(slot.z);
+        shift = Ui.Shift(
+          Math.round(slot.offset.dx).toInt(),
+          Math.round(slot.offset.dy).toInt(),
+        );
+        for (h in eh.handles) {
+          h.draw(shift, window, height, ratio, frame)
+        }
+      })
     };
     ctx.clearClip();
     ctx.setDepth(0.0)

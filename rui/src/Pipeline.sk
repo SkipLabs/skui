@@ -64,6 +64,16 @@ class DrawEntry(
   optClip: ?ClipShape = None(),
 )
 
+// Visible element slot sorted by depth order (for incremental renderers such
+// as GLRender.ReactiveRenderer that cache local-coordinate GPU handles per
+// ElementId and apply offset, clip, and z at draw time).
+class VisibleSlot(
+  id: ElementId,
+  offset: Geometry.Offset,
+  depth: ElementDepth,
+  optClip: ?ClipShape = None(),
+)
+
 // Helper for depth sorting: collects (layer, preOrder, id) entries.
 private class DepthItem(
   layer: StackingLayer,
@@ -1061,6 +1071,24 @@ class Pipeline private (
       fn(context)
     };
     hostEffects.toArray()
+  }
+
+  // Returns visible elements sorted back to front by depth order without
+  // touching or translating drawables (paired with `GLRender.ReactiveRenderer`).
+  fun visibleSlots(context: readonly SKStore.Context): Array<VisibleSlot> {
+    depthEntries = mutable Vector<(Int, ElementDepth)>[];
+    this.collectDrawDepths(context, ElementId::root, depthEntries);
+    sorted = depthEntries.toArray().sortedBy(pair ~> pair.i0);
+    result = mutable Vector<VisibleSlot>[];
+    for (pair in sorted) {
+      depth = pair.i1;
+      this.geometryHdl.unsafeMaybeGet(context, depth.id).each(g -> {
+        if (g.isVisible()) {
+          result.push(VisibleSlot(depth.id, g.offset, depth, g.optClip))
+        }
+      })
+    };
+    result.toArray()
   }
 
   // Builds the sorted draw list (back to front by ElementDepth.order),
