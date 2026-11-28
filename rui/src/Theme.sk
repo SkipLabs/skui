@@ -109,6 +109,10 @@ value class SkinKey(
 class Theme(
   tokens: Map<String, ThemeToken>,
   skins: Map<SkinKey, Skin>,
+  lights: Array<Ui.Light> = Array[
+    Ui.AmbientLight(Colors.white(), 0.28),
+    Ui.DirectionalLight(Colors.white(), -0.35, -0.55, 0.75, 0.85),
+  ],
 ) extends SKStore.File {
   static fun default(): Theme {
     tokens: Map<String, ThemeToken> = Map[
@@ -163,6 +167,7 @@ class Theme(
       SkinKey("label") => DefaultLabelSkin(),
       SkinKey("button") => DefaultButtonSkin(),
       SkinKey("toggle") => DefaultToggleSkin(),
+      SkinKey("surface") => DefaultSurfaceSkin(),
     ];
     Theme(tokens, skins)
   }
@@ -204,7 +209,7 @@ class Theme(
   fun withToken(name: String, token: ThemeToken): Theme {
     next = this.tokens.clone();
     next.set(name, token);
-    Theme(next.chill(), this.skins)
+    Theme(next.chill(), this.skins, this.lights)
   }
 
   fun withColor(name: String, color: .Color): Theme {
@@ -226,7 +231,11 @@ class Theme(
   fun withSkin(kind: String, skin: Skin, variant: ?String = None()): Theme {
     next = this.skins.clone();
     next.set(SkinKey(kind, variant), skin);
-    Theme(this.tokens, next.chill())
+    Theme(this.tokens, next.chill(), this.lights)
+  }
+
+  fun withLights(lights: Array<Ui.Light>): Theme {
+    Theme(this.tokens, this.skins, lights)
   }
 
   // Looks up the skin for (kind, variant), falling back to (kind, None()).
@@ -252,6 +261,7 @@ fun nodeSkinKey(context: mutable SKStore.Context, node: Node): ?SkinKey {
   | Label{variant} -> Some(SkinKey("label", variant.get(context)))
   | Button{variant} -> Some(SkinKey("button", variant.get(context)))
   | Toggle{variant} -> Some(SkinKey("toggle", variant.get(context)))
+  | Surface _ -> Some(SkinKey("surface"))
   | Flex _
   | Stack _
   | Padding _
@@ -835,6 +845,40 @@ class DefaultToggleSkin() extends Skin {
       }
     };
     out.toArray()
+  }
+}
+
+class DefaultSurfaceSkin() extends Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: Node,
+    _theme: Theme,
+  ): ResolvedStyle {
+    ResolvedStyle::empty
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    _style: ResolvedStyle,
+    _state: ElementState,
+    _interaction: InteractionState,
+    theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    surf = node as Surface _;
+    mat = surf.material.get(pctx.context);
+    rawUniforms = surf.uniforms.get(pctx.context);
+    uniforms = if (surf.useThemeLights.get(pctx.context)) {
+      merged = themeLightUniforms(theme.lights).clone();
+      for (kv in rawUniforms.items()) {
+        merged.set(kv.i0, kv.i1)
+      };
+      merged.chill()
+    } else {
+      rawUniforms
+    };
+    Array[pctx.support.custom(Geometry.Offset::zero, size, mat, uniforms)]
   }
 }
 

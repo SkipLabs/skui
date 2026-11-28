@@ -1,0 +1,110 @@
+module GLProgram;
+
+// Custom material shader program (DESIGN.md section 10.2).
+// Compiles any `Ui.Material` with the shared clip and depth prelude, looks up
+// uniform locations by name once per linked program, and binds typed
+// `Ui.UniformValue` entries plus built-in `u_size` and `u_frame`.
+
+class MaterialParameters(
+  uniforms: Map<String, Ui.UniformValue>,
+  textures: Map<String, GL.Texture>,
+  size: Geometry.Size,
+  frame: Int,
+) extends Parameters {
+  static fun fromParams(obj: Parameters): this {
+    obj match {
+    | x @ MaterialParameters _ -> x
+    | _ -> SKStore.cast_violation("GLProgram.MaterialParameters", obj)
+    }
+  }
+}
+
+class MaterialFragmentBuilder(
+  material: Ui.Material,
+) extends FragmentShaderBuilder {
+  fun source(): String {
+    this.material.fragmentSource
+  }
+
+  fun build(program: GL.Prepared): FragmentShader {
+    sizeLoc = program.getUniformLocation("u_size");
+    frameLoc = program.getUniformLocation("u_frame");
+    // Pre-scan `uniform <type> <name>` declarations in the fragment source so
+    // all uniform locations are looked up once when the program is linked.
+    uniformLocs = mutable Map<String, GL.UniformLocation>[];
+    for (rawLine in this.material.fragmentSource.split("\n")) {
+      trimmed = rawLine.trim();
+      if (trimmed.startsWith("uniform ")) {
+        noSemi = trimmed.split(";")[0].trim();
+        parts = noSemi.split(" ").filter(p -> !p.isEmpty());
+        if (parts.size() >= 3) {
+          rawName = parts[parts.size() - 1];
+          name = rawName.split("[")[0].trim();
+          if (!name.isEmpty()) {
+            uniformLocs.set(name, program.getUniformLocation(name))
+          }
+        }
+      }
+    };
+    locs = uniformLocs.chill();
+    LambdaFragmentShader((parameters, _) ~> {
+      ctx = program.context();
+      ps = MaterialParameters::fromParams(parameters);
+      if (sizeLoc.toInt() >= 0) {
+        ctx.uniform2f(sizeLoc, ps.size.width, ps.size.height)
+      };
+      if (frameLoc.toInt() >= 0) {
+        ctx.uniform1f(frameLoc, ps.frame.toFloat())
+      };
+      texUnit = 0;
+      for (kv in ps.uniforms.items()) {
+        (name, value) = kv;
+        loc = locs.maybeGet(name) match {
+        | Some(l) -> l
+        | None() -> program.getUniformLocation(name)
+        };
+        if (loc.toInt() < 0) continue;
+        value match {
+        | Ui.UFloat(v) -> ctx.uniform1f(loc, v)
+        | Ui.UInt(v) -> ctx.uniform1i(loc, Int32::truncate(v))
+        | Ui.UVec2(x, y) -> ctx.uniform2f(loc, x, y)
+        | Ui.UVec3(x, y, z) ->
+          ctx.uniform3fv(loc, UInt32::truncate(1), Array[x, y, z])
+        | Ui.UVec4(x, y, z, w) -> ctx.uniform4f(loc, x, y, z, w)
+        | Ui.UColor(c) -> ctx.uniform4f(loc, c.red, c.green, c.blue, c.alpha)
+        | Ui.UFloatArray(arr) ->
+          if (!arr.isEmpty()) {
+            ctx.uniform1fv(loc, UInt32::truncate(arr.size()), arr)
+          }
+        | Ui.UImage _ ->
+          ps.textures.maybeGet(name).each(tex -> {
+            activateTexture(ctx, texUnit, tex, loc);
+            !texUnit = texUnit + 1
+          })
+        }
+      }
+    })
+  }
+}
+
+class CustomVertexBuilder(vertexSource: String) extends RectangleBaseShader {
+  fun source(): String {
+    this.vertexSource
+  }
+
+  fun getSize(): Int {
+    6
+  }
+}
+
+class CustomEsVertexBuilder(vertexSource: String) extends BoundsBaseShader {
+  fun source(): String {
+    this.vertexSource
+  }
+
+  fun getSize(): Int {
+    6
+  }
+}
+
+module end;

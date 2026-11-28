@@ -100,6 +100,10 @@ class Supplier(programs: GetProgram) {
   fun solidVertexes(normalized: Bool): ?TriangleProgram {
     this.programs(`FWK.SolidVertexesDrawer.${normalized}`);
   }
+
+  fun materialDrawer(material: Ui.Material): ?TriangleProgram {
+    this.programs(`FWK.Material.${material.name}.${material.hash()}`);
+  }
 }
 
 base class Used extends SKStore.File {
@@ -267,6 +271,30 @@ mutable class Initializer(
       this.programs.set(id, fn);
     };
     UBuffer(bId)
+  }
+
+  mutable fun material(material: Ui.Material): Used {
+    id = `FWK.Material.${material.name}.${material.hash()}`;
+    if (this.programs.maybeGet(id).isNone()) {
+      fShader = MaterialFragmentBuilder(material);
+      vShader: VertexShaderBuilder = if (material.es3) {
+        material.vertexSource match {
+        | Some(src) -> CustomEsVertexBuilder(src)
+        | None() -> EsRectangleShader()
+        }
+      } else {
+        material.vertexSource match {
+        | Some(src) -> CustomVertexBuilder(src)
+        | None() -> RectangleShader()
+        }
+      };
+      this.programs.set(id, gl ~> triangleProgram(gl, fShader, vShader))
+    };
+    if (material.es3) {
+      this.bilinearVertexArray()
+    } else {
+      this.rectanglePositionBuffer()
+    }
   }
 
   private mutable fun rectangleBase(

@@ -1,0 +1,73 @@
+module GLDrawable;
+
+// Drawable rendered with an arbitrary `Ui.Material` and typed uniforms
+// (DESIGN.md section 10.2). Supports GLSL 1.00 and ES 3.00 shaders, textures
+// passed via `Ui.UImage`, and automatically participates in rounded shader
+// clipping and depth z via `GLProgram.triangleProgram`.
+class CustomMaterial(
+  material: Ui.Material,
+  uniforms: Map<String, Ui.UniformValue>,
+) extends GLRectangleDrawable {
+  fun prepare(initializer: mutable GLProgram.Initializer): GLProgram.Used {
+    initializer.material(this.material)
+  }
+
+  fun build(
+    gl: GL.Ctx,
+    data: GLProgram.Data,
+    supplier: GLProgram.Supplier,
+  ): ?Ui.Handle {
+    supplier.materialDrawer(this.material).map(drawer -> {
+      textures = mutable Map<String, GL.Texture>[];
+      for (kv in this.uniforms.items()) {
+        (name, value) = kv;
+        value match {
+        | Ui.UImage(img) ->
+          tex = GLTexture.Image(
+            Some(img.data),
+            true,
+            img.width,
+            img.height,
+          ).asTexture(gl);
+          textures.set(name, tex)
+        | _ -> void
+        }
+      };
+      frozenTextures = textures.chill();
+      if (this.material.es3) {
+        arrInfo = data as GLProgram.ArrayInfo _;
+        arrInfo.init(0);
+        Ui.LambdaHandle((shift, window, _height, ratio, frame) ~> {
+          rect = this.bounds.shift(shift.toOffset()).scale(ratio);
+          drawer.run(
+            GLProgram.MaterialParameters(
+              this.uniforms,
+              frozenTextures,
+              rect.size(),
+              frame,
+            ),
+            GLProgram.BoundsParameters(rect, arrInfo.array),
+            window.size() * ratio,
+          )
+        })
+      } else {
+        buffer = data as GLProgram.Buffer _;
+        Ui.LambdaHandle((shift, window, _height, ratio, frame) ~> {
+          rect = this.bounds.shift(shift.toOffset()).scale(ratio);
+          drawer.run(
+            GLProgram.MaterialParameters(
+              this.uniforms,
+              frozenTextures,
+              rect.size(),
+              frame,
+            ),
+            GLProgram.RectangleParameters(rect, buffer),
+            window.size() * ratio,
+          )
+        })
+      }
+    })
+  }
+}
+
+module end;

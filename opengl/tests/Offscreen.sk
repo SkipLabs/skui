@@ -1218,4 +1218,54 @@ fun glslLightingRespectsLightColorAndDirection(): void {
   expectPixel(img, 60, 40, white, "GLSL shader clipped at x=50");
 }
 
+@test
+fun customMaterialWithUniformsTextureAndClip(): void {
+  // Custom GLSL 1.00 material combining a color uniform, a float weight, and
+  // a 2x2 procedural texture, rendered through GLDrawable.CustomMaterial with
+  // a rounded shader clip.
+  frag = Array[
+    "precision highp float;",
+    "varying vec2 v_position;",
+    "uniform vec4 u_tint;",
+    "uniform float u_mix;",
+    "uniform sampler2D u_tex;",
+    "void main() {",
+    "  vec4 tex = texture2D(u_tex, v_position);",
+    "  gl_FragColor = mix(tex, u_tint, u_mix);",
+    "}",
+    "",
+  ].join("\n");
+  mat = Ui.Material{name => "test-tint-tex", fragmentSource => frag};
+  // Solid green 2x2 image.
+  greenImg = Ui.Image::make(2, 2, (_x, _y) ->
+    Ui.Pix(
+      UInt8::truncate(0),
+      UInt8::truncate(255),
+      UInt8::truncate(0),
+      UInt8::truncate(255),
+    )
+  );
+  drawable = GLDrawable.CustomMaterial(
+    mat,
+    Map[
+      "u_tint" => Ui.UColor(Colors.red()),
+      "u_mix" => Ui.UFloat(0.5),
+      "u_tex" => Ui.UImage(greenImg),
+    ],
+    Geometry.Rect::fromLTWH(0.0, 0.0, 60.0, 60.0),
+  );
+  clip = GLRender.Clip(Geometry.Rect::fromLTWH(10.0, 10.0, 40.0, 40.0), 12.0);
+  img = renderList(
+    "custom_material",
+    Array[GLRender.Item(drawable, 0, 0.0, Some(clip))],
+    60,
+    60,
+  );
+  // Center (30, 30): 50% red + 50% green = (128, 128, 0).
+  expectPixel(img, 30, 30, (128, 128, 0), "custom material center");
+  // Outside clip (5, 30) and cut rounded corner (11, 11): white.
+  expectPixel(img, 5, 30, white, "custom material clipped outside");
+  expectPixel(img, 11, 11, white, "custom material rounded corner clipped");
+}
+
 module end;
