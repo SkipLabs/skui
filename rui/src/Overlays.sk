@@ -1,0 +1,710 @@
+module RUi;
+
+// ============================================================================
+// Overlays: Modal Dialog Stack (`DialogStack`, `Alert`, `Question`,
+// `InputDialog`, `CustomDialog`), ScrollPane with overlay pill scrollbars,
+// and Tooltip (500ms delay, drag suppression, 24px gap, smart screen-edge flip).
+// (PARITY.md section 4)
+// ============================================================================
+
+// ============================================================================
+// 1. ScrollPane with Overlay Pill Scrollbars
+// ============================================================================
+
+// Wraps `Scroll` with reactive overlay pill scrollbars (corner shortening when
+// both H & V bars are visible, `negative` light-on-dark mode, hover/drag state).
+fun scrollPane{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  axis: Value<Ui.Axis> = Const(Ui.VerticalAxis()),
+  radius: Value<Float> = Const(0.0),
+  pageSize: Value<Float> = Const(256.0),
+  hPolicy: Value<ScrollPolicy> = Const(ScrollNever()),
+  vPolicy: Value<ScrollPolicy> = Const(ScrollAsNeeded()),
+  negative: Value<Bool> = Const(false),
+  scrollUnit: Value<Float> = Const(40.0),
+  child: Value<Node>,
+}: Node {
+  Scroll{
+    key,
+    parentData,
+    axis,
+    radius,
+    pageSize,
+    hPolicy,
+    vPolicy,
+    negative,
+    scrollUnit,
+    child,
+  }
+}
+
+// Computes overlay scrollbar thumb rects in local Scroll coordinates.
+// Returns (optVThumbRect, optHThumbRect).
+fun computeScrollThumbRects(
+  viewSize: Geometry.Size,
+  contentSize: Geometry.Size,
+  offsetX: Float,
+  offsetY: Float,
+  hPolicy: ScrollPolicy,
+  vPolicy: ScrollPolicy,
+  thickness: Float = 8.0,
+): (?Geometry.Rect, ?Geometry.Rect) {
+  (showH, showV, hTrack, vTrack) = scrollBarMetrics(
+    viewSize.width,
+    viewSize.height,
+    contentSize.width,
+    contentSize.height,
+    hPolicy,
+    vPolicy,
+    thickness,
+  );
+  optV: ?Geometry.Rect = if (
+    showV &&
+    contentSize.height > viewSize.height + 0.5
+  ) {
+    maxY = contentSize.height - viewSize.height;
+    thumbLen = Math.min(
+      vTrack,
+      Math.max(20.0, vTrack * (viewSize.height / contentSize.height)),
+    );
+    travel = Math.max(0.0, vTrack - thumbLen);
+    y =
+      2.0 +
+      (if (maxY > 0.0) Math.clamp(offsetY / maxY, 0.0, 1.0) else 0.0) * travel;
+    Some(
+      Geometry.Rect::fromLTWH(
+        Math.max(0.0, viewSize.width - thickness - 2.0),
+        y,
+        thickness,
+        thumbLen,
+      ),
+    )
+  } else {
+    None()
+  };
+  optH: ?Geometry.Rect = if (
+    showH &&
+    contentSize.width > viewSize.width + 0.5
+  ) {
+    maxX = contentSize.width - viewSize.width;
+    thumbLen = Math.min(
+      hTrack,
+      Math.max(20.0, hTrack * (viewSize.width / contentSize.width)),
+    );
+    travel = Math.max(0.0, hTrack - thumbLen);
+    x =
+      2.0 +
+      (if (maxX > 0.0) Math.clamp(offsetX / maxX, 0.0, 1.0) else 0.0) * travel;
+    Some(
+      Geometry.Rect::fromLTWH(
+        x,
+        Math.max(0.0, viewSize.height - thickness - 2.0),
+        thumbLen,
+        thickness,
+      ),
+    )
+  } else {
+    None()
+  };
+  (optV, optH)
+}
+
+// Paints overlay pill scrollbars (V & H) for a Scroll viewport into `out`.
+// Used by `scrollBarOverlay` or custom skins; respects `negative` (light pill
+// on dark background) and hover/drag opacity (0.5 active vs 0.22 idle).
+fun paintScrollBars(
+  support: Ui.DrawableSupport,
+  viewSize: Geometry.Size,
+  contentSize: Geometry.Size,
+  offsetX: Float,
+  offsetY: Float,
+  hPolicy: ScrollPolicy,
+  vPolicy: ScrollPolicy,
+  negative: Bool,
+  active: Bool,
+  thickness: Float = 8.0,
+): Array<Ui.Drawable> {
+  (optV, optH) = computeScrollThumbRects(
+    viewSize,
+    contentSize,
+    offsetX,
+    offsetY,
+    hPolicy,
+    vPolicy,
+    thickness,
+  );
+  alpha = if (active) 0.5 else 0.22;
+  baseColor = if (negative) Colors.white() else Colors.black();
+  pillColor = baseColor.withAlpha(alpha);
+  radius = thickness * 0.5;
+  out = mutable Vector<Ui.Drawable>[];
+  optV.each(r ->
+    out.push(
+      support.roundedRectangle(
+        r.topLeft(),
+        Geometry.Size(r.width(), r.height()),
+        pillColor,
+        radius,
+        1.5,
+      ),
+    )
+  );
+  optH.each(r ->
+    out.push(
+      support.roundedRectangle(
+        r.topLeft(),
+        Geometry.Size(r.width(), r.height()),
+        pillColor,
+        radius,
+        1.5,
+      ),
+    )
+  );
+  out.toArray()
+}
+
+// ============================================================================
+// 2. Tooltip (500ms delay, drag suppression, 24px gap, smart screen-edge flip)
+// ============================================================================
+
+const tooltipHoverDelayMs: Int = 500;
+const tooltipVerticalGapPx: Float = 24.0;
+
+// Computes smart flipped window-space tooltip offset given pointer/anchor
+// position, tooltip size, and window bounds (stays inside the window).
+fun computeTooltipOffset(
+  anchorPos: Geometry.Offset,
+  tipSize: Geometry.Size,
+  windowSize: Geometry.Size,
+  verticalGap: Float = tooltipVerticalGapPx,
+): Geometry.Offset {
+  // Default: below anchor with `verticalGap`; flip above if overflowing bottom.
+  rawY = anchorPos.dy + verticalGap;
+  y = if (rawY + tipSize.height > windowSize.height) {
+    Math.max(4.0, anchorPos.dy - tipSize.height - 6.0)
+  } else {
+    rawY
+  };
+  // Default: aligned at anchor.dx; shift left if overflowing right edge.
+  rawX = anchorPos.dx;
+  x = if (rawX + tipSize.width > windowSize.width) {
+    Math.max(4.0, windowSize.width - tipSize.width - 4.0)
+  } else {
+    Math.max(4.0, rawX)
+  };
+  Geometry.Offset(x, y)
+}
+
+// Wraps an anchor node with a Tooltip overlay rendered on `TooltipLayer()`.
+// Driven by an explicit `visible` prop (typically set after `tooltipHoverDelayMs`
+// timer fires while hovered and `pipeline.activeDrag(ctx).isNone()`).
+fun tooltip{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  text: Value<String>,
+  visible: Value<Bool>,
+  maxWidth: Float = 200.0,
+  anchor: Value<Node>,
+}: Node {
+  Overlay{
+    key,
+    parentData,
+    visible,
+    placement => Const(BelowStart(tooltipVerticalGapPx)),
+    layer => Const(TooltipLayer()),
+    anchor,
+    overlay => Const(
+      Constrained{
+        constraints => Const(BoxConstraints(0.0, maxWidth, 0.0, Float::inf)),
+        child => Const(
+          Decorated{
+            key => Some("tip-box"),
+            decoration => Const(
+              BackgroundDec{
+                color => .Color::rgbaInt(0, 0, 0, 196),
+                padding => Geometry.Insets::fromLTRB(8.0, 5.0, 8.0, 5.0),
+                optRadius => Some(Px(4.0)),
+              },
+            ),
+            child => Const(
+              Text{
+                key => Some("tip-text"),
+                text,
+                color => Const(Some(.Color::rgbaInt(255, 255, 255, 235))),
+                wrapping => Const(TextWordWrap()),
+              },
+            ),
+          },
+        ),
+      },
+    ),
+  }
+}
+
+// ============================================================================
+// 3. Modal Dialog Stack (`Dialogs` / `Dialog`)
+// ============================================================================
+
+// Layout presets for dialog cards (matching framework's Dialog).
+base class DialogLayout uses Hashable, Equality {
+  children =
+  | DialogLeftRight()
+  | DialogRows()
+  | DialogStacked()
+  | DialogFullScreen()
+}
+
+// Question button presets (matching framework's Question).
+base class QuestionPreset uses Hashable, Equality {
+  children =
+  | YesNoQuestion(withNeutral: Bool = false)
+  | AcceptDeclineQuestion(withNeutral: Bool = false)
+  | AgreeDisagreeQuestion(withNeutral: Bool = false)
+  | ConfirmDismissQuestion(withNeutral: Bool = false)
+  | CustomQuestion(
+    confirmLabel: String,
+    dismissLabel: String,
+    optNeutralLabel: ?String = None(),
+  )
+
+  fun labels(): (String, String, ?String) {
+    this match {
+    | YesNoQuestion(n) -> ("Yes", "No", if (n) Some("Cancel") else None())
+    | AcceptDeclineQuestion(n) ->
+      ("Accept", "Decline", if (n) Some("Cancel") else None())
+    | AgreeDisagreeQuestion(n) ->
+      ("Agree", "Disagree", if (n) Some("Cancel") else None())
+    | ConfirmDismissQuestion(n) ->
+      ("Confirm", "Dismiss", if (n) Some("Cancel") else None())
+    | CustomQuestion(c, d, optN) -> (c, d, optN)
+    }
+  }
+}
+
+// Dialog answer passed to callbacks.
+base class DialogAnswer uses Hashable, Equality {
+  children =
+  | DialogConfirmed()
+  | DialogDismissed()
+  | DialogNeutral()
+}
+
+// Specification of one dialog entry pushed onto `DialogStore`.
+base class DialogSpec{
+  id: String,
+  title: String = "",
+  layout: DialogLayout = DialogRows(),
+  autoClose: Bool = true,
+} {
+  children =
+  | AlertDialog{
+    message: String,
+    okLabel: String = "OK",
+    onDismiss: ?(mutable SKStore.Context ~> void) = None(),
+  }
+  | QuestionDialog{
+    message: String,
+    preset: QuestionPreset = YesNoQuestion(),
+    onAnswer: ?((mutable SKStore.Context, DialogAnswer) ~> void) = None(),
+  }
+  | InputDialogSpec{
+    label: String,
+    initialText: String = "",
+    placeholder: String = "",
+    confirmLabel: String = "OK",
+    cancelLabel: String = "Cancel",
+    validator: ?(String ~> Bool) = None(),
+    onSubmit: ?((mutable SKStore.Context, String) ~> void) = None(),
+    onCancel: ?(mutable SKStore.Context ~> void) = None(),
+  }
+  | CustomDialogSpec{builder: (mutable SKStore.Context, String) ~> Node}
+}
+
+// Reactive stack of modal dialogs with focus save/restore.
+class DialogStackFile(
+  dialogs: Array<DialogSpec> = Array[],
+  savedFocus: Array<?ElementId> = Array[],
+  inputProps: Map<String, Prop<String>> = Map[],
+) extends SKStore.File
+
+class DialogStore private (
+  private stackHdl: SKStore.EHandle<SKStore.UnitID, DialogStackFile>,
+  private prefix: String,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String = "main",
+  ): DialogStore {
+    stackHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      DialogStackFile::type,
+      context,
+      stageDir(prefix, "dialogs"),
+      Array[(SKStore.UnitID::singleton, DialogStackFile())],
+    );
+    DialogStore(stackHdl, prefix)
+  }
+
+  fun open(
+    context: mutable SKStore.Context,
+    spec: DialogSpec,
+    optSavedFocus: ?ElementId = None(),
+  ): void {
+    cur = this.stackHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    nextInputs = cur.inputProps.clone();
+    spec match {
+    | inp @ InputDialogSpec _ ->
+      p = Prop::create(
+        context,
+        `${this.prefix}-dlg-in-${spec.id}`,
+        inp.initialText,
+      );
+      nextInputs.set(spec.id, p)
+    | _ -> void
+    };
+    // Replace if same id already exists; otherwise push on top.
+    filtered = cur.dialogs.filter(d -> d.id != spec.id);
+    nextDialogs = filtered.concat(Array[spec]);
+    nextSaved = cur.savedFocus.concat(Array[optSavedFocus]);
+    writeValue(
+      context,
+      this.stackHdl,
+      SKStore.UnitID::singleton,
+      DialogStackFile(nextDialogs, nextSaved, nextInputs.chill()),
+    )
+  }
+
+  // Closes dialog `id` (or topmost if `None()`), returning the saved focus
+  // ElementId so the caller/pipeline can restore focus.
+  fun close(
+    context: mutable SKStore.Context,
+    optId: ?String = None(),
+  ): ?ElementId {
+    cur = this.stackHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    if (cur.dialogs.isEmpty()) return None();
+    targetIdx = optId match {
+    | Some(id) ->
+      found = -1;
+      for (i in Range(0, cur.dialogs.size())) {
+        if (cur.dialogs[i].id == id) !found = i
+      };
+      found
+    | None() -> cur.dialogs.size() - 1
+    };
+    if (targetIdx < 0) return None();
+    closedId = cur.dialogs[targetIdx].id;
+    restored = cur.savedFocus.maybeGet(targetIdx).flatMap(x -> x);
+    nextDialogs = cur.dialogs
+      .slice(0, targetIdx)
+      .concat(cur.dialogs.slice(targetIdx + 1, cur.dialogs.size()));
+    nextSaved = if (targetIdx < cur.savedFocus.size()) {
+      cur.savedFocus
+        .slice(0, targetIdx)
+        .concat(cur.savedFocus.slice(targetIdx + 1, cur.savedFocus.size()))
+    } else {
+      cur.savedFocus
+    };
+    nextInputs = cur.inputProps.clone();
+    _ = nextInputs.maybeRemove(closedId);
+    writeValue(
+      context,
+      this.stackHdl,
+      SKStore.UnitID::singleton,
+      DialogStackFile(nextDialogs, nextSaved, nextInputs.chill()),
+    );
+    restored
+  }
+
+  fun dialogs(context: mutable SKStore.Context): Array<DialogSpec> {
+    this.stackHdl.get(context, SKStore.UnitID::singleton).dialogs
+  }
+
+  fun isOpen(context: readonly SKStore.Context): Bool {
+    !this.stackHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).dialogs.isEmpty()
+  }
+
+  fun count(context: readonly SKStore.Context): Int {
+    this.stackHdl.unsafeGet(context, SKStore.UnitID::singleton).dialogs.size()
+  }
+
+  fun inputProp(context: mutable SKStore.Context, id: String): ?Prop<String> {
+    this.stackHdl.get(context, SKStore.UnitID::singleton).inputProps.maybeGet(
+      id,
+    )
+  }
+}
+
+// Wraps application content in a modal dialog host (`Stack` with opaque veil
+// + 400..600px card on `ModalLayer()` for each open dialog in `store`).
+fun dialogHost{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  store: DialogStore,
+  onRestoreFocus: ?((mutable SKStore.Context, ?ElementId) ~> void) = None(),
+  child: Value<Node>,
+}: Node {
+  Component{
+    key,
+    parentData,
+    render => context ~> {
+      openDialogs = store.dialogs(context);
+      closeAndRestore = (ctx: mutable SKStore.Context, id: String) ~> {
+        saved = store.close(ctx, Some(id));
+        onRestoreFocus.each(cb -> cb(ctx, saved));
+        ctx.update()
+      };
+      items = mutable Vector<Node>[child.get(context)];
+      for (dlg in openDialogs) {
+        cardContent: Node = dlg match {
+        | alert @ AlertDialog _ ->
+          Flex{
+            key => Some("body"),
+            direction => Const(Ui.VerticalAxis()),
+            crossAxisAlignment => Const(CrossStretch()),
+            gap => Const(14.0),
+            items => Const(
+              NodeList::fromArray(
+                Array[
+                  Text{key => Some("title"), text => Const(alert.title)},
+                  Text{
+                    key => Some("msg"),
+                    text => Const(alert.message),
+                    wrapping => Const(TextWordWrap()),
+                  },
+                  Flex{
+                    key => Some("actions"),
+                    direction => Const(Ui.HorizontalAxis()),
+                    mainAxisAlignment => Const(MainEnd()),
+                    items => Const(
+                      NodeList::fromArray(
+                        Array[
+                          Button{
+                            key => Some("ok"),
+                            text => Const(alert.okLabel),
+                            kind => Const(PrimaryButton()),
+                            onPress => Some(ctx ~> {
+                              alert.onDismiss.each(cb -> cb(ctx));
+                              if (alert.autoClose) {
+                                closeAndRestore(ctx, alert.id)
+                              }
+                            }),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ],
+              ),
+            ),
+          }
+        | q @ QuestionDialog _ ->
+          (cLbl, dLbl, optNLbl) = q.preset.labels();
+          btns = mutable Vector<Node>[];
+          optNLbl.each(nLbl ->
+            btns.push(
+              Button{
+                key => Some("neutral"),
+                text => Const(nLbl),
+                kind => Const(SubtleButton()),
+                onPress => Some(ctx ~> {
+                  q.onAnswer.each(cb -> cb(ctx, DialogNeutral()));
+                  if (q.autoClose) closeAndRestore(ctx, q.id)
+                }),
+              },
+            )
+          );
+          btns.push(
+            Button{
+              key => Some("dismiss"),
+              text => Const(dLbl),
+              kind => Const(StandardButton()),
+              onPress => Some(ctx ~> {
+                q.onAnswer.each(cb -> cb(ctx, DialogDismissed()));
+                if (q.autoClose) closeAndRestore(ctx, q.id)
+              }),
+            },
+          );
+          btns.push(
+            Button{
+              key => Some("confirm"),
+              text => Const(cLbl),
+              kind => Const(PrimaryButton()),
+              onPress => Some(ctx ~> {
+                q.onAnswer.each(cb -> cb(ctx, DialogConfirmed()));
+                if (q.autoClose) closeAndRestore(ctx, q.id)
+              }),
+            },
+          );
+          Flex{
+            key => Some("body"),
+            direction => Const(Ui.VerticalAxis()),
+            crossAxisAlignment => Const(CrossStretch()),
+            gap => Const(14.0),
+            items => Const(
+              NodeList::fromArray(
+                Array[
+                  Text{key => Some("title"), text => Const(q.title)},
+                  Text{
+                    key => Some("msg"),
+                    text => Const(q.message),
+                    wrapping => Const(TextWordWrap()),
+                  },
+                  Flex{
+                    key => Some("actions"),
+                    direction => Const(Ui.HorizontalAxis()),
+                    mainAxisAlignment => Const(MainEnd()),
+                    gap => Const(8.0),
+                    items => Const(NodeList::fromArray(btns.toArray())),
+                  },
+                ],
+              ),
+            ),
+          }
+        | inp @ InputDialogSpec _ ->
+          optProp = store.inputProp(context, inp.id);
+          curVal = optProp.map(p -> p.get(context)).default(inp.initialText);
+          isValid = inp.validator.map(v -> v(curVal)).default(true);
+          Flex{
+            key => Some("body"),
+            direction => Const(Ui.VerticalAxis()),
+            crossAxisAlignment => Const(CrossStretch()),
+            gap => Const(12.0),
+            items => Const(
+              NodeList::fromArray(
+                Array[
+                  Text{key => Some("title"), text => Const(inp.title)},
+                  Input{
+                    key => Some("field"),
+                    label => Const(inp.label),
+                    text => optProp match {
+                    | Some(p) -> Bound(p)
+                    | None() -> Const(inp.initialText)
+                    },
+                    textProp => optProp,
+                    placeholder => Const(inp.placeholder),
+                    onSubmit => Some((ctx, txt) ~> {
+                      ok = inp.validator.map(v -> v(txt)).default(true);
+                      if (ok) {
+                        inp.onSubmit.each(cb -> cb(ctx, txt));
+                        if (inp.autoClose) closeAndRestore(ctx, inp.id)
+                      }
+                    }),
+                  },
+                  Flex{
+                    key => Some("actions"),
+                    direction => Const(Ui.HorizontalAxis()),
+                    mainAxisAlignment => Const(MainEnd()),
+                    gap => Const(8.0),
+                    items => Const(
+                      NodeList::fromArray(
+                        Array[
+                          Button{
+                            key => Some("cancel"),
+                            text => Const(inp.cancelLabel),
+                            kind => Const(StandardButton()),
+                            onPress => Some(ctx ~> {
+                              inp.onCancel.each(cb -> cb(ctx));
+                              if (inp.autoClose) closeAndRestore(ctx, inp.id)
+                            }),
+                          },
+                          Button{
+                            key => Some("confirm"),
+                            text => Const(inp.confirmLabel),
+                            kind => Const(PrimaryButton()),
+                            enabled => Const(isValid),
+                            onPress => Some(ctx ~> {
+                              txt = optProp
+                                .map(p -> p.unsafeGet(ctx))
+                                .default(inp.initialText);
+                              inp.onSubmit.each(cb -> cb(ctx, txt));
+                              if (inp.autoClose) closeAndRestore(ctx, inp.id)
+                            }),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ],
+              ),
+            ),
+          }
+        | custom @ CustomDialogSpec _ -> custom.builder(context, custom.id)
+        };
+
+        cardConstraints = dlg.layout match {
+        | DialogFullScreen() -> BoxConstraints::unbounded()
+        | _ -> BoxConstraints(400.0, 600.0, 0.0, Float::inf)
+        };
+        card = Constrained{
+          key => Some("card-bounds"),
+          constraints => Const(cardConstraints),
+          child => Const(
+            Decorated{
+              key => Some("card"),
+              decoration => Const(
+                NestedDec(
+                  Array[
+                    ShadowDec{
+                      blurRadius => 16.0,
+                      color => .Color::rgbaInt(0, 0, 0, 96),
+                      optCornerRadius => Some(Px(8.0)),
+                      offset => Geometry.Offset(0.0, 4.0),
+                    },
+                    BackgroundDec{
+                      color => Colors.white(),
+                      padding => Geometry.Insets::all(20.0),
+                      optRadius => Some(Px(8.0)),
+                    },
+                  ],
+                ),
+              ),
+              child => Const(cardContent),
+            },
+          ),
+        };
+        modalEntry: Node = Layer{
+          key => Some(`dialog-${dlg.id}`),
+          parentData => Some(StackData{opaque => true}),
+          layer => Const(ModalLayer()),
+          child => Const(
+            Semantics{
+              role => Const(Some(RoleDialog())),
+              label => Const(Some(dlg.title)),
+              child => Const(
+                Stack{
+                  fit => Const(StackExpand()),
+                  items => Const(
+                    NodeList::fromArray(
+                      Array[
+                        Shape{
+                          key => Some("veil"),
+                          color => Const(.Color::rgbaInt(0, 0, 0, 82)),
+                        },
+                        Align{
+                          key => Some("center"),
+                          alignment => Const(Alignment::center),
+                          child => Const(card),
+                        },
+                      ],
+                    ),
+                  ),
+                },
+              ),
+            },
+          ),
+        };
+        items.push(modalEntry)
+      };
+      Stack{
+        fit => Const(StackExpand()),
+        items => Const(NodeList::fromArray(items.toArray())),
+      }
+    },
+  }
+}
+
+module end;

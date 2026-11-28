@@ -15,9 +15,18 @@ fun defaultElementState(
 ): ElementState {
   node match {
   | Button _ -> ButtonState(false)
-  | Toggle{checked} -> ToggleState(false, checked.unsafeGet(context))
+  | Toggle{checked, indeterminate} ->
+    ToggleState(
+      false,
+      checked.unsafeGet(context),
+      indeterminate.unsafeGet(context),
+    )
   | Scroll _ -> ScrollState(0.0, 0.0)
-  | Slider{value} -> SliderState(false, value.unsafeGet(context))
+  | Split{separation} -> SplitState(false, separation.unsafeGet(context))
+  | Slider{value, rangeEnd, max} ->
+    v = value.unsafeGet(context);
+    endV = rangeEnd.unsafeGet(context).default(max.unsafeGet(context));
+    SliderState(false, v, endV)
   | Input{text} ->
     s = text.unsafeGet(context);
     len = s.length();
@@ -39,7 +48,8 @@ fun reduceElement(
   | btn @ Button _ -> reduceButton(context, element.id, btn, rect, state, event)
   | tgl @ Toggle _ -> reduceToggle(context, element.id, tgl, rect, state, event)
   | scr @ Scroll _ ->
-    reduceScroll(context, scr, rect, optContentSize, state, event)
+    reduceScroll(context, element.id, scr, rect, optContentSize, state, event)
+  | spl @ Split _ -> reduceSplit(context, element.id, spl, rect, state, event)
   | sld @ Slider _ -> reduceSlider(context, element.id, sld, rect, state, event)
   | inp @ Input _ -> reduceInput(context, element.id, inp, rect, state, event)
   | ed @ TextEditor _ ->
@@ -48,8 +58,43 @@ fun reduceElement(
   }
 }
 
+// Helper: computes scrollbar visibility & thumb geometry (x/y, length, trackLen)
+// for a Scroll container (shared by `reduceScroll` and `DefaultScrollSkin`).
+fun scrollBarMetrics(
+  viewW: Float,
+  viewH: Float,
+  contentW: Float,
+  contentH: Float,
+  hPolicy: ScrollPolicy,
+  vPolicy: ScrollPolicy,
+  thickness: Float,
+): (Bool, Bool, Float, Float) { // (showH, showV, hTrackLen, vTrackLen)
+  needH = contentW > viewW + 0.5;
+  needV = contentH > viewH + 0.5;
+  showH = hPolicy match {
+  | ScrollAlways() -> true
+  | ScrollAsNeeded() -> needH
+  | ScrollNever()
+  | ScrollHidden() ->
+    false
+  };
+  showV = vPolicy match {
+  | ScrollAlways() -> true
+  | ScrollAsNeeded() -> needV
+  | ScrollNever()
+  | ScrollHidden() ->
+    false
+  };
+  // Shorten both tracks at the corner when both scrollbars are visible.
+  corner = if (showH && showV) thickness + 4.0 else 4.0;
+  hTrack = Math.max(1.0, viewW - corner - 2.0);
+  vTrack = Math.max(1.0, viewH - corner - 2.0);
+  (showH, showV, hTrack, vTrack)
+}
+
 private fun reduceScroll(
   context: readonly SKStore.Context,
+  id: ElementId,
   scr: Scroll,
   rect: Geometry.Rect,
   optContentSize: ?Geometry.Size,
@@ -60,33 +105,247 @@ private fun reduceScroll(
   | s @ ScrollState _ -> s
   | _ -> ScrollState(0.0, 0.0)
   };
+  axis = scr.axis.unsafeGet(context);
+  hPol = scr.hPolicy.unsafeGet(context);
+  vPol = scr.vPolicy.unsafeGet(context);
+  unit = Math.max(1.0, scr.scrollUnit.unsafeGet(context));
+  contentSize = optContentSize.default(
+    Geometry.Size(rect.width(), rect.height()),
+  );
+  maxX = Math.max(0.0, contentSize.width - rect.width());
+  maxY = Math.max(0.0, contentSize.height - rect.height());
+  allowH = !(hPol is ScrollNever _) || axis is Ui.HorizontalAxis _;
+  allowV = !(vPol is ScrollNever _) || axis is Ui.VerticalAxis _;
+  barThick = 8.0;
+  hitThick = 14.0;
+  (showH, showV, hTrack, vTrack) = scrollBarMetrics(
+    rect.width(),
+    rect.height(),
+    contentSize.width,
+    contentSize.height,
+    hPol,
+    vPol,
+    barThick,
+  );
+
+  clampXY = (x: Float, y: Float) ->
+    (
+      if (allowH) Math.clamp(x, 0.0, maxX) else 0.0,
+      if (allowV) Math.clamp(y, 0.0, maxY) else 0.0,
+    );
+
   event match {
-  | PointerWheel{deltaX, deltaY} ->
-    axis = scr.axis.unsafeGet(context);
-    contentSize = optContentSize.default(
-      Geometry.Size(rect.width(), rect.height()),
-    );
-    maxX = Math.max(0.0, contentSize.width - rect.width());
-    maxY = Math.max(0.0, contentSize.height - rect.height());
-    (nextX, nextY) = axis match {
-    | Ui.VerticalAxis() -> (0.0, Math.clamp(st.offsetY + deltaY, 0.0, maxY))
-    | Ui.HorizontalAxis() ->
-      delta = if (deltaX != 0.0) deltaX else deltaY;
-      (Math.clamp(st.offsetX + delta, 0.0, maxX), 0.0)
+  | PointerDown{position, button => PointerPrimary()} ->
+    // Check vertical overlay scrollbar hit (track jump + thumb drag).
+    if (showV && maxY > 0.0 && position.dx >= rect.right - hitThick) {
+      thumbLen = Math.max(
+        20.0,
+        vTrack * (rect.height() / Math.max(1.0, contentSize.height)),
+      );
+      travel = Math.max(1.0, vTrack - thumbLen);
+      thumbTop = rect.top + 2.0 + (st.offsetY / maxY) * travel;
+      inThumb = position.dy >= thumbTop && position.dy <= thumbTop + thumbLen;
+      nextY = if (inThumb) {
+        st.offsetY
+      } else {
+        targetT = Math.clamp(
+          (position.dy - (rect.top + 2.0) - thumbLen * 0.5) / travel,
+          0.0,
+          1.0,
+        );
+        targetT * maxY
+      };
+      return Reduced(
+        ScrollState(st.offsetX, nextY, 1, position.dy, nextY),
+        true,
+        true,
+        false,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
     };
+    // Check horizontal overlay scrollbar hit (track jump + thumb drag).
+    if (showH && maxX > 0.0 && position.dy >= rect.bottom - hitThick) {
+      thumbLen = Math.max(
+        20.0,
+        hTrack * (rect.width() / Math.max(1.0, contentSize.width)),
+      );
+      travel = Math.max(1.0, hTrack - thumbLen);
+      thumbLeft = rect.left + 2.0 + (st.offsetX / maxX) * travel;
+      inThumb = position.dx >= thumbLeft && position.dx <= thumbLeft + thumbLen;
+      nextX = if (inThumb) {
+        st.offsetX
+      } else {
+        targetT = Math.clamp(
+          (position.dx - (rect.left + 2.0) - thumbLen * 0.5) / travel,
+          0.0,
+          1.0,
+        );
+        targetT * maxX
+      };
+      return Reduced(
+        ScrollState(nextX, st.offsetY, 2, position.dx, nextX),
+        true,
+        true,
+        false,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    };
+    Reduced::ignored(st)
+  | PointerMove{position} if (st.draggingAxis != 0) ->
+    if (st.draggingAxis == 1 && maxY > 0.0) {
+      thumbLen = Math.max(
+        20.0,
+        vTrack * (rect.height() / Math.max(1.0, contentSize.height)),
+      );
+      travel = Math.max(1.0, vTrack - thumbLen);
+      delta = (position.dy - st.dragStartMouse) * (maxY / travel);
+      nextY = Math.clamp(st.dragStartOffset + delta, 0.0, maxY);
+      Reduced(st with {offsetY => nextY}, true)
+    } else if (st.draggingAxis == 2 && maxX > 0.0) {
+      thumbLen = Math.max(
+        20.0,
+        hTrack * (rect.width() / Math.max(1.0, contentSize.width)),
+      );
+      travel = Math.max(1.0, hTrack - thumbLen);
+      delta = (position.dx - st.dragStartMouse) * (maxX / travel);
+      nextX = Math.clamp(st.dragStartOffset + delta, 0.0, maxX);
+      Reduced(st with {offsetX => nextX}, true)
+    } else {
+      Reduced::ignored(st)
+    }
+  | PointerUp{button => PointerPrimary()} if (st.draggingAxis != 0) ->
+    Reduced(ScrollState(st.offsetX, st.offsetY, 0, 0.0, 0.0), true, false, true)
+  | PointerWheel{deltaX, deltaY, modifiers} ->
+    // Shift+wheel maps vertical wheel delta to horizontal scroll.
+    (dx, dy) = if (modifiers.shift && allowH) {
+      (if (deltaX != 0.0) deltaX else deltaY, 0.0)
+    } else if (axis is Ui.HorizontalAxis _ && !allowV) {
+      (if (deltaX != 0.0) deltaX else deltaY, 0.0)
+    } else {
+      (deltaX, deltaY)
+    };
+    (nextX, nextY) = clampXY(st.offsetX + dx, st.offsetY + dy);
     Reduced(ScrollState(nextX, nextY), true)
+  | KeyDown{key} ->
+    (dx, dy, matched) = key match {
+    | KeyArrowUp() -> (0.0, -unit, true)
+    | KeyArrowDown() -> (0.0, unit, true)
+    | KeyArrowLeft() -> (-unit, 0.0, true)
+    | KeyArrowRight() -> (unit, 0.0, true)
+    | KeyPageUp() -> (0.0, -Math.max(unit, rect.height() * 0.9), true)
+    | KeyPageDown() -> (0.0, Math.max(unit, rect.height() * 0.9), true)
+    | KeyHome() -> (-maxX, -maxY, true)
+    | KeyEnd() -> (maxX, maxY, true)
+    | _ -> (0.0, 0.0, false)
+    };
+    if (matched) {
+      (nextX, nextY) = clampXY(st.offsetX + dx, st.offsetY + dy);
+      Reduced(ScrollState(nextX, nextY), true)
+    } else {
+      Reduced::ignored(st)
+    }
   | SemanticsEvent{action => ActionScrollBy(dx, dy)} ->
-    axis = scr.axis.unsafeGet(context);
-    contentSize = optContentSize.default(
-      Geometry.Size(rect.width(), rect.height()),
-    );
-    maxX = Math.max(0.0, contentSize.width - rect.width());
-    maxY = Math.max(0.0, contentSize.height - rect.height());
-    (nextX, nextY) = axis match {
-    | Ui.VerticalAxis() -> (0.0, Math.clamp(st.offsetY + dy, 0.0, maxY))
-    | Ui.HorizontalAxis() -> (Math.clamp(st.offsetX + dx, 0.0, maxX), 0.0)
-    };
+    (nextX, nextY) = clampXY(st.offsetX + dx, st.offsetY + dy);
     Reduced(ScrollState(nextX, nextY), true)
+  | _ -> Reduced::ignored(st)
+  }
+}
+
+private fun reduceSplit(
+  context: readonly SKStore.Context,
+  _id: ElementId,
+  spl: Split,
+  rect: Geometry.Rect,
+  rawState: ElementState,
+  event: Event,
+): Reduced {
+  curSep = unsafeResolveSplitSeparation(context, spl, rawState);
+  st = rawState match {
+  | s @ SplitState _ -> SplitState(s.dragging, curSep)
+  | _ -> SplitState(false, curSep)
+  };
+  if (!spl.resizable.unsafeGet(context)) {
+    return Reduced(SplitState(false, curSep), false, false, st.dragging)
+  };
+  axis = spl.axis.unsafeGet(context);
+  divThick = Math.max(2.0, spl.dividerThickness.unsafeGet(context));
+  minPane = Math.max(0.0, spl.minPaneSize.unsafeGet(context));
+  totalMain = if (axis is Ui.HorizontalAxis _) rect.width() else rect.height();
+  availMain = Math.max(1.0, totalMain - divThick);
+  firstMain = curSep.toOffset(availMain);
+  divStart =
+    (if (axis is Ui.HorizontalAxis _) rect.left else rect.top) + firstMain;
+  divEnd = divStart + divThick;
+  resizeCursor: Cursor = if (axis is Ui.HorizontalAxis _) {
+    HorizontalResizeCursor()
+  } else {
+    VerticalResizeCursor()
+  };
+
+  inDivider = (pos: Geometry.Offset) ~> {
+    coord = if (axis is Ui.HorizontalAxis _) pos.dx else pos.dy;
+    // Slightly widen hit slop around thin dividers for usability.
+    coord >= divStart - 3.0 && coord <= divEnd + 3.0
+  };
+  sepFromPos = (pos: Geometry.Offset) -> {
+    origin = if (axis is Ui.HorizontalAxis _) rect.left else rect.top;
+    coord = if (axis is Ui.HorizontalAxis _) pos.dx else pos.dy;
+    raw = coord - origin - divThick * 0.5;
+    clamped = if (availMain >= 2.0 * minPane) {
+      Math.clamp(raw, minPane, availMain - minPane)
+    } else {
+      Math.clamp(raw, 0.0, availMain)
+    };
+    curSep.updateFromOffset(clamped, availMain)
+  };
+  commitSep = (nextSep: Separation, dragging: Bool, extra: Array<Effect>) -> {
+    effects = mutable Vector<Effect>[];
+    for (e in extra) effects.push(e);
+    if (nextSep != curSep) {
+      spl.separationProp.each(wp -> {
+        if (wp.isWritable()) {
+          effects.push(WriteProp(ctx ~> wp.set(ctx, nextSep)))
+        }
+      });
+      spl.onSeparationChange.each(cb ->
+        effects.push(Notify(ctx ~> cb(ctx, nextSep)))
+      )
+    };
+    (SplitState(dragging, nextSep), effects.toArray())
+  };
+
+  event match {
+  | PointerMove{position} if (st.dragging) ->
+    nextSep = sepFromPos(position);
+    (ns, effs) = commitSep(nextSep, true, Array[]);
+    Reduced(ns, true, false, false, effs)
+  | PointerMove{position} ->
+    if (inDivider(position)) {
+      Reduced(
+        st,
+        false,
+        false,
+        false,
+        Array[(SetCursor(resizeCursor) : Effect)],
+      )
+    } else {
+      Reduced::ignored(st)
+    }
+  | PointerDown{
+    position,
+    button => PointerPrimary(),
+  } if (inDivider(position)) ->
+    Reduced(
+      SplitState(true, curSep),
+      true,
+      true,
+      false,
+      Array[(StoreCursor() : Effect), (SetCursor(resizeCursor) : Effect)],
+    )
+  | PointerUp{position, button => PointerPrimary()} if (st.dragging) ->
+    nextSep = sepFromPos(position);
+    (ns, effs) = commitSep(nextSep, false, Array[(ResetCursor() : Effect)]);
+    Reduced(ns, true, false, true, effs)
   | _ -> Reduced::ignored(st)
   }
 }
@@ -106,13 +365,15 @@ private fun reduceButton(
   if (!btn.enabled.unsafeGet(context)) {
     return Reduced(ButtonState(false), false, false, st.armed)
   };
-  fireEffects = () -> {
-    btn.onPress match {
-    | Some(cb) -> Array[(Notify(cb) : Effect)]
-    | None() -> Array[]
-    }
+  fireEffects = (clickCount: Int) -> {
+    out = mutable Vector<Effect>[];
+    btn.onPress.each(cb -> out.push(Notify(cb)));
+    btn.onClickCount.each(cb -> out.push(Notify(ctx ~> cb(ctx, clickCount))));
+    out.toArray()
   };
   event match {
+  | PointerMove _ ->
+    Reduced(st, false, false, false, Array[(SetCursor(HandCursor()) : Effect)])
   | PointerDown{button => PointerPrimary()} ->
     Reduced(
       ButtonState(true),
@@ -121,9 +382,11 @@ private fun reduceButton(
       false,
       Array[(SetFocus(Some(id)) : Effect)],
     )
-  | PointerUp{position, button => PointerPrimary()} ->
+  | PointerUp{position, button => PointerPrimary(), clickCount} ->
     if (st.armed) {
-      effects = if (rect.contains(position)) fireEffects() else Array[];
+      effects = if (rect.contains(position)) fireEffects(clickCount) else {
+        Array[]
+      };
       Reduced(ButtonState(false), true, false, true, effects)
     } else {
       Reduced::ignored(st)
@@ -134,13 +397,15 @@ private fun reduceButton(
     key match {
     | KeyEnter()
     | KeySpace() ->
-      Reduced(ButtonState(false), true, false, false, fireEffects())
+      Reduced(ButtonState(false), true, false, false, fireEffects(1))
+    | KeyEscape() if (st.armed) ->
+      Reduced(ButtonState(false), true, false, true)
     | _ -> Reduced::ignored(st)
     }
   | SemanticsEvent{action} ->
     action match {
     | ActionPress() ->
-      Reduced(ButtonState(false), true, false, false, fireEffects())
+      Reduced(ButtonState(false), true, false, false, fireEffects(1))
     | ActionFocus() ->
       Reduced(st, true, false, false, Array[(SetFocus(Some(id)) : Effect)])
     | _ -> Reduced::ignored(st)
@@ -157,31 +422,56 @@ private fun reduceToggle(
   rawState: ElementState,
   event: Event,
 ): Reduced {
+  curChecked = unsafeResolveToggleChecked(context, tgl.checked, rawState);
+  curInd = unsafeResolveToggleIndeterminate(
+    context,
+    tgl.indeterminate,
+    rawState,
+  );
   st = rawState match {
-  | t @ ToggleState _ -> t
-  | _ -> ToggleState(false, tgl.checked.unsafeGet(context))
+  | t @ ToggleState _ -> ToggleState(t.armed, curChecked, curInd)
+  | _ -> ToggleState(false, curChecked, curInd)
   };
   if (!tgl.enabled.unsafeGet(context)) {
-    return Reduced(ToggleState(false, st.checked), false, false, st.armed)
+    return Reduced(
+      ToggleState(false, curChecked, curInd),
+      false,
+      false,
+      st.armed,
+    )
   };
+  isRadio = tgl.kind.unsafeGet(context) is RadioToggle _;
   doToggle = () -> {
-    current = unsafeResolveToggleChecked(context, tgl.checked, st);
-    next = !current;
+    // RadioToggle selects itself when unchecked/indeterminate and never
+    // unchecks itself on click (matching framework's Toggle).
+    next = if (isRadio) {
+      true
+    } else if (curInd) {
+      true
+    } else {
+      !curChecked
+    };
+    changed = next != curChecked || curInd;
     effects = mutable Vector<Effect>[];
-    // Controlled toggle: if a writable Prop<Bool> is provided, update it in
-    // the same transaction before `context.update()`.
-    tgl.checkedProp.each(wp -> {
-      if (wp.isWritable()) {
-        effects.push(WriteProp(ctx ~> wp.set(ctx, next)))
-      }
-    });
-    tgl.onChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, next))));
-    (ToggleState(false, next), effects.toArray())
+    if (changed) {
+      tgl.indeterminateProp.each(ip -> {
+        if (ip.isWritable()) {
+          effects.push(WriteProp(ctx ~> ip.set(ctx, false)))
+        }
+      });
+      tgl.checkedProp.each(wp -> {
+        if (wp.isWritable()) {
+          effects.push(WriteProp(ctx ~> wp.set(ctx, next)))
+        }
+      });
+      tgl.onChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, next))))
+    };
+    (ToggleState(false, next, false), effects.toArray())
   };
   event match {
   | PointerDown{button => PointerPrimary()} ->
     Reduced(
-      ToggleState(true, st.checked),
+      ToggleState(true, curChecked, curInd),
       true,
       true,
       false,
@@ -193,19 +483,21 @@ private fun reduceToggle(
         (nextState, effects) = doToggle();
         Reduced(nextState, true, false, true, effects)
       } else {
-        Reduced(ToggleState(false, st.checked), true, false, true)
+        Reduced(ToggleState(false, curChecked, curInd), true, false, true)
       }
     } else {
       Reduced::ignored(st)
     }
   | PointerLeave{} if (st.armed) ->
-    Reduced(ToggleState(false, st.checked), true, false, true)
+    Reduced(ToggleState(false, curChecked, curInd), true, false, true)
   | KeyDown{key, repeat => false} ->
     key match {
     | KeySpace()
     | KeyEnter() ->
       (nextState, effects) = doToggle();
       Reduced(nextState, true, false, false, effects)
+    | KeyEscape() if (st.armed) ->
+      Reduced(ToggleState(false, curChecked, curInd), true, false, true)
     | _ -> Reduced::ignored(st)
     }
   | SemanticsEvent{action} ->
@@ -227,12 +519,15 @@ private fun snapSliderValue(
   minVal: Float,
   maxVal: Float,
   optStep: ?Float,
+  stepFirst: Float = 0.0,
 ): Float {
-  clamped = Math.clamp(raw, minVal, Math.max(minVal, maxVal));
+  hi = Math.max(minVal, maxVal);
+  clamped = Math.clamp(raw, minVal, hi);
   optStep match {
   | Some(step) if (step > 0.0) ->
-    steps = Math.round((clamped - minVal) / step);
-    Math.clamp(minVal + steps * step, minVal, Math.max(minVal, maxVal))
+    origin = minVal + stepFirst;
+    steps = Math.round((clamped - origin) / step);
+    Math.clamp(origin + steps * step, minVal, hi)
   | _ -> clamped
   }
 }
@@ -248,6 +543,9 @@ private fun reduceSlider(
   minVal = sld.min.unsafeGet(context);
   maxVal = Math.max(minVal, sld.max.unsafeGet(context));
   optStep = sld.step.unsafeGet(context);
+  stepFirst = sld.stepFirst.unsafeGet(context);
+  axis = sld.axis.unsafeGet(context);
+  isVert = axis is Ui.VerticalAxis _;
   curVal = unsafeResolveSliderValue(
     context,
     sld.value,
@@ -255,48 +553,163 @@ private fun reduceSlider(
     minVal,
     maxVal,
   );
+  optEnd = unsafeResolveSliderRangeEnd(
+    context,
+    sld.rangeEnd,
+    rawState,
+    minVal,
+    maxVal,
+  );
+  isRange = optEnd.isSome();
+  curEnd = optEnd.default(maxVal);
   st = rawState match {
-  | s @ SliderState _ -> SliderState(s.dragging, curVal)
-  | _ -> SliderState(false, curVal)
+  | s @ SliderState _ ->
+    SliderState(s.dragging, curVal, curEnd, s.activeThumb, s.repeatCount)
+  | _ -> SliderState(false, curVal, curEnd, 0, 0)
   };
   if (!sld.enabled.unsafeGet(context)) {
-    return Reduced(SliderState(false, curVal), false, false, st.dragging)
+    return Reduced(
+      SliderState(false, curVal, curEnd, st.activeThumb, 0),
+      false,
+      false,
+      st.dragging,
+    )
   };
-  valueFromX = (x: Float) -> {
+
+  valueFromPos = (pos: Geometry.Offset) -> {
     pad = 10.0;
-    trackW = Math.max(1.0, rect.width() - 2.0 * pad);
-    t = Math.clamp((x - (rect.left + pad)) / trackW, 0.0, 1.0);
-    snapSliderValue(minVal + t * (maxVal - minVal), minVal, maxVal, optStep)
+    t = if (isVert) {
+      trackH = Math.max(1.0, rect.height() - 2.0 * pad);
+      // Vertical slider: bottom = min, top = max.
+      1.0 - Math.clamp((pos.dy - (rect.top + pad)) / trackH, 0.0, 1.0)
+    } else {
+      trackW = Math.max(1.0, rect.width() - 2.0 * pad);
+      Math.clamp((pos.dx - (rect.left + pad)) / trackW, 0.0, 1.0)
+    };
+    snapSliderValue(
+      minVal + t * (maxVal - minVal),
+      minVal,
+      maxVal,
+      optStep,
+      stepFirst,
+    )
   };
-  commitValue = (nextVal: Float, dragging: Bool, extra: Array<Effect>) -> {
+
+  commitValues = (
+    nextStart: Float,
+    nextEnd: Float,
+    dragging: Bool,
+    thumb: Int,
+    repCount: Int,
+    extra: Array<Effect>,
+  ) -> {
+    lo = if (isRange) Math.min(nextStart, nextEnd) else nextStart;
+    hi = if (isRange) Math.max(nextStart, nextEnd) else nextEnd;
     effects = mutable Vector<Effect>[];
     for (e in extra) effects.push(e);
-    if (nextVal != curVal) {
+    if (lo != curVal) {
       sld.valueProp.each(wp -> {
         if (wp.isWritable()) {
-          effects.push(WriteProp(ctx ~> wp.set(ctx, nextVal)))
+          effects.push(WriteProp(ctx ~> wp.set(ctx, lo)))
         }
       });
-      sld.onChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, nextVal))))
+      sld.onChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, lo))))
     };
-    (SliderState(dragging, nextVal), effects.toArray())
+    if (isRange && hi != curEnd) {
+      sld.rangeEndProp.each(ep -> {
+        if (ep.isWritable()) {
+          effects.push(WriteProp(ctx ~> ep.set(ctx, hi)))
+        }
+      })
+    };
+    if (isRange && (lo != curVal || hi != curEnd)) {
+      sld.onRangeChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, lo, hi))))
+    };
+    (SliderState(dragging, lo, hi, thumb, repCount), effects.toArray())
   };
-  stepSize = optStep.default((maxVal - minVal) * 0.1);
+
+  baseStep = optStep.default((maxVal - minVal) * 0.1);
 
   event match {
   | PointerDown{position, button => PointerPrimary()} ->
-    v = valueFromX(position.dx);
-    (ns, effs) = commitValue(v, true, Array[(SetFocus(Some(id)) : Effect)]);
+    v = valueFromPos(position);
+    thumb = if (isRange) {
+      if (Math.abs(v - curEnd) < Math.abs(v - curVal)) 1 else 0
+    } else {
+      0
+    };
+    (ns, effs) = if (thumb == 1) {
+      commitValues(
+        curVal,
+        Math.max(curVal, v),
+        true,
+        1,
+        0,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    } else {
+      commitValues(
+        if (isRange) Math.min(v, curEnd) else v,
+        curEnd,
+        true,
+        0,
+        0,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    };
     Reduced(ns, true, true, false, effs)
   | PointerMove{position} if (st.dragging) ->
-    v = valueFromX(position.dx);
-    (ns, effs) = commitValue(v, true, Array[]);
+    v = valueFromPos(position);
+    (ns, effs) = if (isRange && st.activeThumb == 1) {
+      commitValues(curVal, Math.max(curVal, v), true, 1, 0, Array[])
+    } else {
+      commitValues(
+        if (isRange) Math.min(v, curEnd) else v,
+        curEnd,
+        true,
+        0,
+        0,
+        Array[],
+      )
+    };
     Reduced(ns, true, false, false, effs)
   | PointerUp{position, button => PointerPrimary()} if (st.dragging) ->
-    v = valueFromX(position.dx);
-    (ns, effs) = commitValue(v, false, Array[]);
+    v = valueFromPos(position);
+    (ns, effs) = if (isRange && st.activeThumb == 1) {
+      commitValues(curVal, Math.max(curVal, v), false, 1, 0, Array[])
+    } else {
+      commitValues(
+        if (isRange) Math.min(v, curEnd) else v,
+        curEnd,
+        false,
+        0,
+        0,
+        Array[],
+      )
+    };
     Reduced(ns, true, false, true, effs)
-  | KeyDown{key} ->
+  | PointerWheel{deltaY, modifiers} ->
+    // Wheel adjusts active thumb; Shift+wheel steps by 10x (or fine 0.5x?
+    // framework uses Shift+wheel for coarse step).
+    dir = if (deltaY < 0.0) 1.0 else if (deltaY > 0.0) -1.0 else 0.0;
+    if (dir == 0.0) return Reduced::ignored(st);
+    mult = if (modifiers.shift) 5.0 else 1.0;
+    delta = dir * baseStep * mult;
+    (ns, effs) = if (isRange && st.activeThumb == 1) {
+      nv = snapSliderValue(curEnd + delta, curVal, maxVal, optStep, stepFirst);
+      commitValues(curVal, nv, false, 1, 0, Array[])
+    } else {
+      hiLimit = if (isRange) curEnd else maxVal;
+      nv = snapSliderValue(curVal + delta, minVal, hiLimit, optStep, stepFirst);
+      commitValues(nv, curEnd, false, 0, 0, Array[])
+    };
+    Reduced(ns, true, false, false, effs)
+  | KeyDown{key, repeat} ->
+    // Accelerating key repeat (1x -> 2x -> 4x after sustained holds).
+    nextRep = if (repeat) st.repeatCount + 1 else 0;
+    accel = if (nextRep >= 10) 4.0 else if (nextRep >= 4) 2.0 else 1.0;
+    stepSize = baseStep * accel;
+    curThumbVal = if (isRange && st.activeThumb == 1) curEnd else curVal;
     deltaOpt: ?Float = key match {
     | KeyArrowRight()
     | KeyArrowUp() ->
@@ -304,26 +717,44 @@ private fun reduceSlider(
     | KeyArrowLeft()
     | KeyArrowDown() ->
       Some(-stepSize)
-    | KeyHome() -> Some(minVal - curVal)
-    | KeyEnd() -> Some(maxVal - curVal)
+    | KeyHome() -> Some(minVal - curThumbVal)
+    | KeyEnd() -> Some(maxVal - curThumbVal)
     | _ -> None()
     };
     deltaOpt match {
     | Some(d) ->
-      v = snapSliderValue(curVal + d, minVal, maxVal, optStep);
-      (ns, effs) = commitValue(v, false, Array[]);
+      (ns, effs) = if (isRange && st.activeThumb == 1) {
+        nv = snapSliderValue(curEnd + d, curVal, maxVal, optStep, stepFirst);
+        commitValues(curVal, nv, false, 1, nextRep, Array[])
+      } else {
+        hiLimit = if (isRange) curEnd else maxVal;
+        nv = snapSliderValue(curVal + d, minVal, hiLimit, optStep, stepFirst);
+        commitValues(nv, curEnd, false, 0, nextRep, Array[])
+      };
       Reduced(ns, true, false, false, effs)
     | None() -> Reduced::ignored(st)
     }
   | SemanticsEvent{action} ->
     action match {
     | ActionIncrement() ->
-      v = snapSliderValue(curVal + stepSize, minVal, maxVal, optStep);
-      (ns, effs) = commitValue(v, false, Array[]);
+      v = snapSliderValue(
+        curVal + baseStep,
+        minVal,
+        if (isRange) curEnd else maxVal,
+        optStep,
+        stepFirst,
+      );
+      (ns, effs) = commitValues(v, curEnd, false, 0, 0, Array[]);
       Reduced(ns, true, false, false, effs)
     | ActionDecrement() ->
-      v = snapSliderValue(curVal - stepSize, minVal, maxVal, optStep);
-      (ns, effs) = commitValue(v, false, Array[]);
+      v = snapSliderValue(
+        curVal - baseStep,
+        minVal,
+        if (isRange) curEnd else maxVal,
+        optStep,
+        stepFirst,
+      );
+      (ns, effs) = commitValues(v, curEnd, false, 0, 0, Array[]);
       Reduced(ns, true, false, false, effs)
     | ActionFocus() ->
       Reduced(st, true, false, false, Array[(SetFocus(Some(id)) : Effect)])

@@ -145,15 +145,15 @@ Architecture decision:
 
 ## 4. Basic Controls & Overlays
 
-- [~] **`Button`**: 6 modes (`Basic`, `Raised` with shadow, `Stroked`, `Flat`, `Icon`, `Fab` + `mini` variants), 4 semantic kinds (`Regular`, `Primary`, `Accent`, `Warn`), multi-click count callback, tooltip, `HandCursor`, `Enter`/`Space`/`Esc`
-- [~] **`Toggle`**: 3 kinds (`Toggle`/switch, `Checkbox`, `Radio` which cannot uncheck itself), **tri-state `indeterminate`** prop, icon/text/tooltip
-- [~] **`Slider`**: **range mode (2 thumbs)**, vertical orientation, `small` variant, `Step(value, first)`, ticks, value callout bubble on hover/focus, wheel & `Shift+wheel`, accelerating key repeat
-- [ ] **`Split` / `Splitted`**: horizontal & vertical resizable split pane, `Separation` (`FromStart` / `FromEnd` / `Percent`, preserving mode on drag), resize cursor, static `Splitted` with max ratio
-- [~] **`ScrollPane` / `ScrollBar`**: H/V policies (`Always`, `AsNeeded`, `Never`, `Hidden`), dual overlay pill scrollbars shortening at corner, `negative` mode for dark surfaces, track jump + thumb drag, `Shift+wheel`, keyboard navigation (`Arrows`/`PgUp`/`PgDn`/`Home`/`End`)
-- [ ] **`Dialogs` / `Dialog`**: modal dialog stack (ID, visibility, focus save/restore), veil + card (`400..600px`), presets `Alert`, `Question` (`YesNo`, `AcceptDecline`, `AgreeDisagree`, `ConfirmDismiss`, `QCustom` with optional neutral button), `InputDialog` (validation disables confirm), layouts (`LeftRight`/`Rows`/`Stacked`/`FullScreen`), `Enter`/`Esc`
-- [ ] **`Tooltip`**: `500ms` hover delay, suppressed during drag, `24px` vertical offset, smart screen-edge flip, word wrap
-- [ ] **`Indicator`**: determinate progress indicator + `85ms` 8-step animated spinner
-- [ ] **`ImageView`**: reactive image / texture rendering with scaling
+- [x] **`Button`**: 6 modes (`BasicButtonMode`, `RaisedButtonMode` with shadow, `StrokedButtonMode`, `FlatButtonMode`, `IconButtonMode(mini)`, `FabButtonMode(mini)`), 5 semantic kinds (`Standard`, `Primary`, `Accent`, `Warn`, `Subtle`), `onClickCount` multi-click callback, `tooltip`, `HandCursor` on hover, `Enter`/`Space`/`Esc`
+- [x] **`Toggle`**: 3 kinds (`SwitchToggle`, `CheckboxToggle`, `RadioToggle` which cannot uncheck itself), **tri-state `indeterminate`** (`indeterminate` / `indeterminateProp`), `icon`/`label`/`tooltip`
+- [x] **`Slider`**: **range mode (2 thumbs via `rangeEnd`/`rangeEndProp`)**, horizontal & vertical orientation, `small` variant, `step` + `stepFirst`, `ticks`, value callout bubble (`labeled`) on hover/focus/press, wheel & `Shift+wheel`, accelerating key repeat
+- [x] **`Split` / `Splitted`**: horizontal & vertical resizable split pane, `Separation` (`FromStart` / `FromEnd` / `Percent`, preserving mode on drag), resize cursor (`HorizontalResizeCursor`/`VerticalResizeCursor`), static `Splitted` with `maxFirstRatio`
+- [x] **`ScrollPane` / `ScrollBar`**: H/V policies (`ScrollAlways`, `ScrollAsNeeded`, `ScrollNever`, `ScrollHidden`), dual overlay pill scrollbars shortening at corner (`computeScrollThumbRects` / `paintScrollBars`), `negative` mode for dark surfaces, track jump + thumb drag, `Shift+wheel`, keyboard navigation (`Arrows`/`PgUp`/`PgDn`/`Home`/`End`)
+- [x] **`Dialogs` / `Dialog` (`DialogStore` + `dialogHost`)**: modal dialog stack (ID, visibility, focus save/restore), opaque veil + shadowed card (`400..600px`), presets `AlertDialog`, `QuestionDialog` (`YesNoQuestion`, `AcceptDeclineQuestion`, `AgreeDisagreeQuestion`, `ConfirmDismissQuestion`, `CustomQuestion` with optional neutral button), `InputDialogSpec` (live validator disabling confirm), `CustomDialogSpec`, layouts (`DialogLeftRight`/`DialogRows`/`DialogStacked`/`DialogFullScreen`)
+- [x] **`Tooltip` (`tooltip` + `computeTooltipOffset` + smart flip in `computeOverlayOffset`)**: `tooltipHoverDelayMs` (`500ms`), `tooltipVerticalGapPx` (`24px`), smart screen-edge flip, word wrap, `TooltipLayer`
+- [x] **`Indicator`**: determinate progress (`progress` 0..100) + 8-step animated spinner (`loading` step)
+- [x] **`ImageView`**: reactive `Ui.Picture` rendering with `ImageContain` / `ImageCover` / `ImageFill` / `ImageNone` scaling
 
 ---
 

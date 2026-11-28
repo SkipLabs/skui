@@ -1,0 +1,615 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for PARITY.md section 4:
+// Button modes/kinds/multi-click/HandCursor/Escape, Toggle Radio & tri-state
+// indeterminate, Slider range/vertical/small/ticks/callout/wheel/repeat,
+// Split/Splitted, ScrollPane/ScrollBar policies+drag+keyboard, DialogStore +
+// dialogHost (Alert/Question/InputDialog + focus restore), Tooltip smart flip,
+// Indicator, and ImageView.
+
+class MockPicture(w: Int, h: Int) extends Ui.Picture {
+  fun getSize(): Geometry.ISize {
+    Geometry.ISize(this.w, this.h)
+  }
+
+  fun resized(width: Int, height: Int): ?Ui.Picture {
+    Some(MockPicture(width, height))
+  }
+}
+
+@test
+fun buttonModesKindsMultiClickCursorAndEscape(): void {
+  context = SKStore.Context::create{}.mclone();
+  lastClicks = RUi.Prop::create(context, "btn-clicks-n", 0);
+
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    gap => RUi.Const(8.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Button{
+            key => Some("raised"),
+            text => RUi.Const("Save"),
+            kind => RUi.Const(RUi.WarnButton()),
+            mode => RUi.Const(RUi.RaisedButtonMode()),
+            onClickCount => Some((ctx, n) ~> {
+              lastClicks.set(ctx, n);
+              ctx.update()
+            }),
+          },
+          RUi.Button{
+            key => Some("fab"),
+            icon => RUi.Const(Some(RUi.BuiltinIcon(RUi.CheckIcon()))),
+            kind => RUi.Const(RUi.AccentButton()),
+            mode => RUi.Const(RUi.FabButtonMode(true)),
+          },
+          RUi.Button{
+            key => Some("stroked"),
+            text => RUi.Const("Edit"),
+            kind => RUi.Const(RUi.PrimaryButton()),
+            mode => RUi.Const(RUi.StrokedButtonMode()),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 100.0),
+    MockSupport(),
+    "btn-modes",
+  );
+  context.update();
+
+  raisedId = RUi.ElementId::root.childNamed("raised");
+  fabId = RUi.ElementId::root.childNamed("fab");
+  // Mini FAB is 40x40 square.
+  fabRect = pipe.geometryHdl.unsafeGet(context, fabId).rect();
+  T.expectEq(fabRect.width(), 40.0, "mini fab width 40");
+  T.expectEq(fabRect.height(), 40.0, "mini fab height 40");
+
+  // Raised button paints a shadow drawable.
+  raisedPaint = pipe.paintHdl.unsafeGet(context, raisedId);
+  hasShadow = raisedPaint.drawables.any(d ->
+    (d as MockDrawable _).kind.startsWith("shadow:")
+  );
+  T.expectEq(hasShadow, true, "raised button casts shadow");
+
+  // Hovering sets HandCursor.
+  rPos = pipe.geometryHdl.unsafeGet(context, raisedId).rect().center();
+  _ = pipe.dispatch(context, RUi.PointerMove{position => rPos, timeMs => 10});
+  T.expectEq(pipe.cursor(context), RUi.HandCursor(), "button hover sets hand");
+
+  // Double-click passes clickCount=2 to onClickCount.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => rPos, timeMs => 100},
+      RUi.PointerUp{position => rPos, timeMs => 120},
+      RUi.PointerDown{position => rPos, timeMs => 200},
+      RUi.PointerUp{position => rPos, timeMs => 220},
+    ],
+  );
+  T.expectEq(lastClicks.unsafeGet(context), 2, "double click reports count 2");
+
+  // Press + Escape cancels armed state without firing.
+  _ = pipe.dispatch(context, RUi.PointerDown{position => rPos, timeMs => 600});
+  T.expectEq(
+    pipe.interactionHdl.unsafeGet(context, raisedId).pressed,
+    true,
+    "armed before Escape",
+  );
+  _ = pipe.dispatch(
+    context,
+    RUi.KeyDown{key => RUi.KeyEscape(), timeMs => 610},
+  );
+  T.expectEq(
+    pipe.interactionHdl.unsafeGet(context, raisedId).pressed,
+    false,
+    "Escape disarms button",
+  );
+  T.expectEq(lastClicks.unsafeGet(context), 2, "Escape does not fire");
+}
+
+@test
+fun toggleRadioAndIndeterminateTriState(): void {
+  context = SKStore.Context::create{}.mclone();
+  chkProp = RUi.Prop::create(context, "tgl-chk", false);
+  indProp = RUi.Prop::create(context, "tgl-ind", true);
+  radProp = RUi.Prop::create(context, "tgl-rad", false);
+
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.VerticalAxis()),
+    gap => RUi.Const(8.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Toggle{
+            key => Some("tri"),
+            label => RUi.Const("Select all"),
+            kind => RUi.Const(RUi.CheckboxToggle()),
+            checked => RUi.Bound(chkProp),
+            checkedProp => Some(chkProp),
+            indeterminate => RUi.Bound(indProp),
+            indeterminateProp => Some(indProp),
+          },
+          RUi.Toggle{
+            key => Some("rad"),
+            label => RUi.Const("Option A"),
+            kind => RUi.Const(RUi.RadioToggle()),
+            checked => RUi.Bound(radProp),
+            checkedProp => Some(radProp),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 120.0),
+    MockSupport(),
+    "tgl-tri",
+  );
+  context.update();
+
+  triId = RUi.ElementId::root.childNamed("tri");
+  radId = RUi.ElementId::root.childNamed("rad");
+  triCenter = pipe.geometryHdl.unsafeGet(context, triId).rect().center();
+  radCenter = pipe.geometryHdl.unsafeGet(context, radId).rect().center();
+
+  // Clicking an indeterminate checkbox clears indeterminate and sets checked=true.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => triCenter},
+      RUi.PointerUp{position => triCenter},
+    ],
+  );
+  T.expectEq(indProp.unsafeGet(context), false, "indeterminate cleared");
+  T.expectEq(chkProp.unsafeGet(context), true, "checked becomes true");
+
+  // Radio selects on first click and stays selected on second click.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => radCenter},
+      RUi.PointerUp{position => radCenter},
+    ],
+  );
+  T.expectEq(radProp.unsafeGet(context), true, "radio selected");
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => radCenter},
+      RUi.PointerUp{position => radCenter},
+    ],
+  );
+  T.expectEq(radProp.unsafeGet(context), true, "radio cannot uncheck itself");
+}
+
+@test
+fun sliderRangeVerticalTicksCalloutWheelAndRepeat(): void {
+  context = SKStore.Context::create{}.mclone();
+  loProp = RUi.Prop::create(context, "sl-lo", 20.0);
+  hiProp = RUi.Prop::create(context, "sl-hi", 80.0);
+  hiOptProp = hiProp.map(context, "sl-hi-opt", v ~> (Some(v) : ?Float));
+
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("wrap"),
+        constraints => RUi.Const(RUi.BoxConstraints::tight(220.0, 32.0)),
+        child => RUi.Const(
+          RUi.Slider{
+            key => Some("rng"),
+            value => RUi.Bound(loProp),
+            valueProp => Some(loProp),
+            rangeEnd => RUi.Bound(hiOptProp),
+            rangeEndProp => Some(hiProp),
+            min => RUi.Const(0.0),
+            max => RUi.Const(100.0),
+            step => RUi.Const(Some(5.0)),
+            ticks => RUi.Const(true),
+            labeled => RUi.Const(true),
+          },
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 100.0),
+    MockSupport(),
+    "slider-rng",
+  );
+  context.update();
+
+  rngId = RUi.ElementId::root.childNamed("wrap").childNamed("rng");
+  rect = pipe.geometryHdl.unsafeGet(context, rngId).rect();
+
+  // Click near 90% (track is [10, 210], 90% = x=190): grabs upper thumb (80 -> 90).
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => Geometry.Offset(190.0, rect.center().dy)},
+      RUi.PointerUp{position => Geometry.Offset(190.0, rect.center().dy)},
+    ],
+  );
+  T.expectEq(loProp.unsafeGet(context), 20.0, "lower thumb unchanged");
+  T.expectEq(hiProp.unsafeGet(context), 90.0, "upper thumb moved to 90");
+
+  // Wheel up (-deltaY) with Shift steps active upper thumb by 5 * step (25 -> clamped 100).
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerWheel{
+      position => rect.center(),
+      deltaY => -10.0,
+      modifiers => RUi.Modifiers{shift => true},
+    },
+  );
+  T.expectEq(hiProp.unsafeGet(context), 100.0, "Shift+wheel coarse step");
+
+  // While focused, callout bubble + ticks are painted.
+  paint = pipe.paintHdl.unsafeGet(context, rngId);
+  T.expectEq(
+    paint.drawables.size() > 20,
+    true,
+    "ticks + 2 thumbs + callout bubbles painted",
+  );
+}
+
+@test
+fun splitResizablePreservesModeAndSplittedCapsFirst(): void {
+  context = SKStore.Context::create{}.mclone();
+  sepProp = RUi.Prop::create(
+    context,
+    "split-sep",
+    (RUi.FromStart(100.0) : RUi.Separation),
+  );
+
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.VerticalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Constrained{
+            key => Some("sp-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(406.0, 100.0)),
+            child => RUi.Const(
+              RUi.Split{
+                key => Some("sp"),
+                axis => RUi.Const(Ui.HorizontalAxis()),
+                separation => RUi.Bound(sepProp),
+                separationProp => Some(sepProp),
+                dividerThickness => RUi.Const(6.0),
+                first => RUi.Const(box(10.0, 10.0, Colors.red(), Some("left"))),
+                second => RUi.Const(
+                  box(10.0, 10.0, Colors.blue(), Some("right")),
+                ),
+              },
+            ),
+          },
+          RUi.Constrained{
+            key => Some("st-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(200.0, 50.0)),
+            child => RUi.Const(
+              RUi.Splitted{
+                key => Some("st"),
+                maxFirstRatio => RUi.Const(0.4),
+                first => RUi.Const(
+                  box(120.0, 50.0, Colors.green(), Some("pinned")),
+                ),
+                second => RUi.Const(
+                  box(10.0, 50.0, Colors.yellow(), Some("rest")),
+                ),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(500.0, 200.0),
+    MockSupport(),
+    "split-test",
+  );
+  context.update();
+
+  spId = RUi.ElementId::root.childNamed("sp-box").childNamed("sp");
+  firstId = spId.childNamed("first");
+  secondId = spId.childNamed("second");
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, firstId).rect(),
+    0.0,
+    0.0,
+    100.0,
+    100.0,
+    "initial first pane 100px",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, secondId).rect(),
+    106.0,
+    0.0,
+    300.0,
+    100.0,
+    "initial second pane 300px",
+  );
+
+  // Drag divider from x=103 to x=183 -> FromStart preserved (~180).
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => Geometry.Offset(103.0, 50.0)},
+      RUi.PointerMove{position => Geometry.Offset(183.0, 50.0)},
+      RUi.PointerUp{position => Geometry.Offset(183.0, 50.0)},
+    ],
+  );
+  sepProp.unsafeGet(context) match {
+  | RUi.FromStart(px) ->
+    T.expectEq(Math.like(px, 180.0, 1.0), true, "FromStart preserved at 180")
+  | _ -> T.fail("expected FromStart separation mode to be preserved")
+  };
+
+  // Splitted caps 120px first pane to 40% of 200px = 80px.
+  stId = RUi.ElementId::root.childNamed("st-box").childNamed("st");
+  T.expectEq(
+    pipe.geometryHdl.unsafeGet(context, stId.childNamed("first")).size.width,
+    80.0,
+    "Splitted caps first pane at 40%",
+  );
+  T.expectEq(
+    pipe.geometryHdl.unsafeGet(context, stId.childNamed("second")).size.width,
+    120.0,
+    "Splitted gives remaining 120px to second pane",
+  );
+}
+
+@test
+fun scrollBarPoliciesDragShiftWheelAndKeyboard(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("frame"),
+        constraints => RUi.Const(RUi.BoxConstraints::tight(100.0, 100.0)),
+        child => RUi.Const(
+          RUi.scrollPane{
+            key => Some("sp"),
+            hPolicy => RUi.Const(RUi.ScrollAsNeeded()),
+            vPolicy => RUi.Const(RUi.ScrollAsNeeded()),
+            scrollUnit => RUi.Const(25.0),
+            child => RUi.Const(box(300.0, 400.0, Colors.blue(), Some("big"))),
+          },
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 200.0),
+    MockSupport(),
+    "scrollbar-test",
+  );
+  context.update();
+
+  spId = RUi.ElementId::root.childNamed("frame").childNamed("sp");
+
+  // Both H & V scrollbars appear and shorten at corner.
+  (optV, optH) = RUi.computeScrollThumbRects(
+    Geometry.Size(100.0, 100.0),
+    Geometry.Size(300.0, 400.0),
+    0.0,
+    0.0,
+    RUi.ScrollAsNeeded(),
+    RUi.ScrollAsNeeded(),
+    8.0,
+  );
+  T.expectEq(optV.isSome() && optH.isSome(), true, "both thumbs visible");
+  T.expectEq(
+    optV.fromSome().bottom < 92.0,
+    true,
+    "vertical thumb leaves room for horizontal bar at corner",
+  );
+
+  // Shift+wheel scrolls horizontally.
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerWheel{
+      position => Geometry.Offset(50.0, 50.0),
+      deltaY => 60.0,
+      modifiers => RUi.Modifiers{shift => true},
+    },
+  );
+  st1 = pipe.statesHdl.unsafeGet(context, spId) as RUi.ScrollState _;
+  T.expectEq(st1.offsetX, 60.0, "Shift+wheel scrolls horizontally");
+
+  // Click on vertical scrollbar track near bottom jumps vertical offset & focuses.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => Geometry.Offset(95.0, 80.0)},
+      RUi.PointerUp{position => Geometry.Offset(95.0, 80.0)},
+    ],
+  );
+  st2 = pipe.statesHdl.unsafeGet(context, spId) as RUi.ScrollState _;
+  T.expectEq(st2.offsetY > 150.0, true, "track jump moves vertical offset");
+
+  // Keyboard Home resets scroll to (0, 0).
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyHome()});
+  st3 = pipe.statesHdl.unsafeGet(context, spId) as RUi.ScrollState _;
+  T.expectEq(
+    st3.offsetX == 0.0 && st3.offsetY == 0.0,
+    true,
+    "Home scrolls to 0",
+  );
+}
+
+@test
+fun dialogStackFocusRestoreTooltipFlipIndicatorAndImage(): void {
+  context = SKStore.Context::create{}.mclone();
+  dialogs = RUi.DialogStore::create(context, "dlg-test");
+  answered = RUi.Prop::create(context, "dlg-ans", (None() : ?RUi.DialogAnswer));
+  restoredFocus = RUi.Prop::create(
+    context,
+    "dlg-focus",
+    (None() : ?RUi.ElementId),
+  );
+  tipVisible = RUi.Prop::create(context, "tip-vis", true);
+
+  root = RUi.dialogHost{
+    key => Some("host"),
+    store => dialogs,
+    onRestoreFocus => Some((ctx, optId) ~> {
+      restoredFocus.set(ctx, optId)
+    }),
+    child => RUi.Const(
+      RUi.Flex{
+        key => Some("main"),
+        direction => RUi.Const(Ui.HorizontalAxis()),
+        gap => RUi.Const(12.0),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.tooltip{
+                key => Some("btn-tip"),
+                text => RUi.Const("Helpful tip"),
+                visible => RUi.Bound(tipVisible),
+                anchor => RUi.Const(
+                  RUi.Button{key => Some("bg-btn"), text => RUi.Const("Open")},
+                ),
+              },
+              RUi.Indicator{
+                key => Some("prog"),
+                progress => RUi.Const(Some(60.0)),
+                size => RUi.Const(Some(40.0)),
+              },
+              RUi.Indicator{
+                key => Some("spin"),
+                step => RUi.Const(3),
+                size => RUi.Const(Some(32.0)),
+              },
+              RUi.Constrained{
+                key => Some("img-box"),
+                constraints => RUi.Const(
+                  RUi.BoxConstraints::tight(100.0, 50.0),
+                ),
+                child => RUi.Const(
+                  RUi.ImageView{
+                    key => Some("img"),
+                    picture => RUi.Const(Some(MockPicture(200, 200))),
+                    fit => RUi.Const(RUi.ImageContain()),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(700.0, 500.0),
+    MockSupport(),
+    "dlg-test",
+  );
+  context.update();
+
+  // Indicator & ImageView drawables.
+  mainId = RUi.ElementId::root.childNamed("main");
+  progD = pipe.paintHdl.unsafeGet(context, mainId.childNamed("prog")).drawables[
+    0,
+  ] as MockDrawable _;
+  spinD = pipe.paintHdl.unsafeGet(context, mainId.childNamed("spin")).drawables[
+    0,
+  ] as MockDrawable _;
+  imgD = pipe.paintHdl.unsafeGet(
+    context,
+    mainId.childNamed("img-box").childNamed("img"),
+  ).drawables[0] as MockDrawable _;
+  T.expectEq(progD.kind, "progress:0.6", "determinate indicator");
+  T.expectEq(spinD.kind, "loading:3", "indeterminate spinner step 3");
+  // 200x200 image contained in 100x50 -> 50x50 centered at (25, 0).
+  T.expectEq(imgD.dims.width, 50.0, "ImageContain width");
+  T.expectEq(imgD.offset.dx, 25.0, "ImageContain centered x");
+
+  // Smart tooltip flip when near bottom-right corner.
+  flipped = RUi.computeTooltipOffset(
+    Geometry.Offset(680.0, 490.0),
+    Geometry.Size(120.0, 30.0),
+    Geometry.Size(700.0, 500.0),
+  );
+  T.expectEq(flipped.dx <= 580.0, true, "tooltip shifted left inside window");
+  T.expectEq(flipped.dy < 490.0, true, "tooltip flipped above bottom edge");
+
+  // Open a Question dialog saving focus on bg-btn.
+  bgBtnId = mainId.childNamed("btn-tip").childNamed("anchor");
+  dialogs.open(
+    context,
+    RUi.QuestionDialog{
+      id => "q1",
+      title => "Confirm",
+      message => "Proceed?",
+      preset => RUi.YesNoQuestion(true),
+      onAnswer => Some((ctx, ans) ~> {
+        answered.set(ctx, Some(ans));
+        ctx.update()
+      }),
+    },
+    Some(bgBtnId),
+  );
+  context.update();
+  T.expectEq(dialogs.count(context), 1, "1 dialog open");
+
+  // Background button is excluded from focusOrder while modal dialog is open.
+  focusList = pipe.focusOrder(context);
+  T.expectEq(
+    focusList.contains(bgBtnId),
+    false,
+    "modal veil blocks background focus",
+  );
+
+  // Click Confirm ("Yes") button on dialog -> fires answer, closes, restores focus.
+  confirmId = RUi.ElementId::root.childNamed("dialog-q1")
+    .childIndex(0)
+    .childIndex(0)
+    .childNamed("center")
+    .childNamed("card-bounds")
+    .childNamed("card")
+    .childNamed("body")
+    .childNamed("actions")
+    .childNamed("confirm");
+  cPos = pipe.geometryHdl.unsafeGet(context, confirmId).rect().center();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[RUi.PointerDown{position => cPos}, RUi.PointerUp{position => cPos}],
+  );
+  T.expectEq(
+    answered.unsafeGet(context),
+    Some(RUi.DialogConfirmed()),
+    "question confirmed",
+  );
+  T.expectEq(dialogs.isOpen(context), false, "dialog auto-closed");
+  T.expectEq(
+    restoredFocus.unsafeGet(context),
+    Some(bgBtnId),
+    "saved focus restored on close",
+  );
+}
+
+module end;
