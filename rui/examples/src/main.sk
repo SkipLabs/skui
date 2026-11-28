@@ -16,6 +16,7 @@ class App(
 const demoShowcase: Int = 0;
 const demoList: Int = 1;
 const demoSurfaces: Int = 2;
+const demoControls: Int = 3;
 
 fun main(): void {
   command = Cli.Command("ruidemo")
@@ -49,6 +50,11 @@ fun main(): void {
         "Custom lit shader surfaces driven by reactive Theme.lights",
       ),
     )
+    .subcommand(
+      Cli.Command("controls").about(
+        "Slider, Input, TextEditor, Tabs, Dropdown, Tree, and Table",
+      ),
+    )
     .help();
   args = command.parseArgs();
   w = args.getInt("width");
@@ -57,6 +63,7 @@ fun main(): void {
   | Some("showcase") -> run(demoShowcase, w, h, "RUi — Showcase")
   | Some("list") -> run(demoList, w, h, "RUi — Virtualized LazyList")
   | Some("surfaces") -> run(demoSurfaces, w, h, "RUi — Lit Surfaces")
+  | Some("controls") -> run(demoControls, w, h, "RUi — Controls")
   | _ -> print_string(Cli.usage(args.cmd, true))
   }
 }
@@ -841,6 +848,226 @@ fun buildSurfacesDemo(
   )
 }
 
+fun buildControlsDemo(
+  context: mutable SKStore.Context,
+  width: Int,
+  height: Int,
+): RUi.Pipeline {
+  activeTab = RUi.Prop::create(context, "ctrl-tab", "inputs");
+  sliderProp = RUi.Prop::create(context, "ctrl-slider", 42.0);
+  sliderText = sliderProp.map(context, "ctrl-slider-txt", v ~>
+    `Value: ${Math.round(v).toInt()}%`
+  );
+  inputProp = RUi.Prop::create(context, "ctrl-input", "Hello RUi");
+  ddSel = RUi.Prop::create(context, "ctrl-dd", "fr");
+  ddOpen = RUi.Prop::create(context, "ctrl-dd-open", false);
+  buf = RUi.TextBuffer::create(
+    context,
+    "ctrl-doc",
+    "Line 1: per-line SKStore TextBuffer\nLine 2: edit here without touching other lines\nLine 3: Enter splits, Backspace joins",
+  );
+  treeState = RUi.TreeState::create(context, "ctrl-tree", Array["rui", "src"]);
+  treeRoots = Array[
+    RUi.TreeItem{
+      id => "rui",
+      label => "rui",
+      nodes => Array[
+        RUi.TreeItem{
+          id => "src",
+          label => "src",
+          nodes => Array[
+            RUi.TreeItem{id => "f1", label => "Pipeline.sk"},
+            RUi.TreeItem{id => "f2", label => "Layout.sk"},
+            RUi.TreeItem{id => "f3", label => "Theme.sk"},
+            RUi.TreeItem{id => "f4", label => "TextBuffer.sk"},
+          ],
+        },
+        RUi.TreeItem{
+          id => "tests",
+          label => "tests",
+          nodes => Array[
+            RUi.TreeItem{id => "t1", label => "ControlsTest.sk"},
+            RUi.TreeItem{id => "t2", label => "StructureTest.sk"},
+          ],
+        },
+      ],
+    },
+  ];
+  tblSel = RUi.Prop::create(context, "ctrl-tbl-sel", (None() : ?String));
+  tblRows = Array::fillBy(80, i ->
+    RUi.TableRow(
+      `r-${i}`,
+      Array[`Widget #${i + 1}`, if (i % 2 == 0) "Control" else "Layout", "OK"],
+    )
+  );
+
+  inputsPanel = RUi.Flex{
+    key => Some("inputs-panel"),
+    direction => RUi.Const(Ui.VerticalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+    gap => RUi.Const(16.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Flex{
+            key => Some("slider-row"),
+            direction => RUi.Const(Ui.HorizontalAxis()),
+            crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+            gap => RUi.Const(16.0),
+            items => RUi.Const(
+              RUi.NodeList::fromArray(
+                Array[
+                  RUi.Constrained{
+                    constraints => RUi.Const(
+                      RUi.BoxConstraints::tight(260.0, 28.0),
+                    ),
+                    child => RUi.Const(
+                      RUi.Slider{
+                        key => Some("sld"),
+                        label => RUi.Const("Progress"),
+                        value => RUi.Bound(sliderProp),
+                        valueProp => Some(sliderProp),
+                        min => RUi.Const(0.0),
+                        max => RUi.Const(100.0),
+                        step => RUi.Const(Some(1.0)),
+                      },
+                    ),
+                  },
+                  RUi.Text{key => Some("sld-v"), text => RUi.Bound(sliderText)},
+                ],
+              ),
+            ),
+          },
+          RUi.Flex{
+            key => Some("input-dd-row"),
+            direction => RUi.Const(Ui.HorizontalAxis()),
+            crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+            gap => RUi.Const(16.0),
+            items => RUi.Const(
+              RUi.NodeList::fromArray(
+                Array[
+                  RUi.Constrained{
+                    constraints => RUi.Const(
+                      RUi.BoxConstraints::tight(260.0, 36.0),
+                    ),
+                    child => RUi.Const(
+                      RUi.Input{
+                        key => Some("inp"),
+                        label => RUi.Const("Greeting"),
+                        text => RUi.Bound(inputProp),
+                        textProp => Some(inputProp),
+                        placeholder => RUi.Const("Type here..."),
+                      },
+                    ),
+                  },
+                  RUi.dropdown{
+                    key => Some("dd"),
+                    options => Array[
+                      RUi.DropdownOption("fr", "French"),
+                      RUi.DropdownOption("en", "English"),
+                      RUi.DropdownOption("es", "Spanish"),
+                      RUi.DropdownOption("de", "German"),
+                    ],
+                    selectedProp => ddSel,
+                    openProp => ddOpen,
+                  },
+                ],
+              ),
+            ),
+          },
+          RUi.Constrained{
+            key => Some("ed-wrap"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(560.0, 160.0)),
+            child => RUi.Const(
+              RUi.TextEditor{
+                key => Some("ed"),
+                buffer => buf,
+                label => RUi.Const("Notes"),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+
+  dataPanel = RUi.Flex{
+    key => Some("data-panel"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+    gap => RUi.Const(16.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.treeView{
+            key => Some("tree"),
+            parentData => Some(RUi.FlexData{flex => 1}),
+            roots => RUi.Const(treeRoots),
+            state => treeState,
+          },
+          RUi.tableView{
+            key => Some("table"),
+            parentData => Some(RUi.FlexData{flex => 2}),
+            columns => Array[
+              RUi.TableColumn("Name", 180.0),
+              RUi.TableColumn("Kind", 110.0),
+              RUi.TableColumn("Status", 80.0),
+            ],
+            rows => RUi.Const(tblRows),
+            selectedRowProp => tblSel,
+          },
+        ],
+      ),
+    ),
+  };
+
+  root = RUi.Stack{
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Shape{
+            key => Some("bg"),
+            color => RUi.Const(.Color::rgbaInt(241, 245, 249)),
+          },
+          RUi.Padding{
+            key => Some("pad"),
+            insets => RUi.Const(Geometry.Insets::all(24.0)),
+            child => RUi.Const(
+              RUi.tabs{
+                key => Some("tabs"),
+                activeProp => activeTab,
+                tabs => Array[
+                  RUi.TabSpec{
+                    id => "inputs",
+                    label => "Inputs & Editor",
+                    content => RUi.Const(inputsPanel),
+                  },
+                  RUi.TabSpec{
+                    id => "data",
+                    label => "Tree & Table",
+                    content => RUi.Const(dataPanel),
+                  },
+                ],
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+  fonts = makeFonts(context, "controls");
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+    makeSupport(),
+    "controls",
+    Some(lightTheme()),
+    Some(fonts),
+  )
+}
+
 @cpp_export("SKIP_RUiDemo_init")
 fun initApp(demoId: Int, width: Int, height: Int): App {
   pos = SKStore.newSkuiObstack();
@@ -849,6 +1076,8 @@ fun initApp(demoId: Int, width: Int, height: Int): App {
     buildListDemo(context, width, height)
   } else if (demoId == demoSurfaces) {
     buildSurfacesDemo(context, width, height)
+  } else if (demoId == demoControls) {
+    buildControlsDemo(context, width, height)
   } else {
     buildShowcase(context, width, height)
   };
@@ -1008,12 +1237,20 @@ fun onKeyDown(
   | "ArrowDown" -> RUi.KeyArrowDown()
   | "ArrowLeft" -> RUi.KeyArrowLeft()
   | "ArrowRight" -> RUi.KeyArrowRight()
+  | "Home" -> RUi.KeyHome()
+  | "End" -> RUi.KeyEnd()
+  | "KeyA" -> RUi.KeyChar('a')
   | other -> RUi.KeyNamed(other)
   };
   dispatchOne(
     app,
     RUi.KeyDown{key, modifiers => RUi.Modifiers{shift, ctrl, alt, meta}},
   )
+}
+
+@cpp_export("SKIP_RUiDemo_textInput")
+fun onTextInput(app: App, text: String): App {
+  dispatchOne(app, RUi.TextInput{text})
 }
 
 module end;

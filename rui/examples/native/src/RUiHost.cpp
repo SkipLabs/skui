@@ -21,6 +21,7 @@ void *SKIP_RUiDemo_pointerButton(void *app, double x, double y, uint32_t button,
 void *SKIP_RUiDemo_pointerWheel(void *app, double x, double y, double deltaY);
 void *SKIP_RUiDemo_keyDown(void *app, char *code, bool shift, bool ctrl,
                            bool alt, bool meta);
+void *SKIP_RUiDemo_textInput(void *app, char *text);
 }
 
 namespace {
@@ -67,17 +68,30 @@ public:
   }
 
   void keyPressed(uint32_t /*wId*/, const std::string &code,
-                  const std::string & /*symbol*/, const std::string & /*text*/,
+                  const std::string & /*symbol*/, const std::string &text,
                   SDL_Keymod mod) override {
     if (app == nullptr) {
       return;
     }
-    char *skCode = sk_string_create(code.c_str(), (uint32_t)code.size());
     bool shift = (mod & SDL_KMOD_SHIFT) != 0;
     bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
     bool alt = (mod & SDL_KMOD_ALT) != 0;
     bool meta = (mod & SDL_KMOD_GUI) != 0;
+    if (!text.empty() && !ctrl && !alt && !meta) {
+      char *skText = sk_string_create(text.c_str(), (uint32_t)text.size());
+      app = SKIP_RUiDemo_textInput(app, skText);
+      return;
+    }
+    char *skCode = sk_string_create(code.c_str(), (uint32_t)code.size());
     app = SKIP_RUiDemo_keyDown(app, skCode, shift, ctrl, alt, meta);
+  }
+
+  void textInput(uint32_t /*wId*/, const std::string &text) override {
+    if (app == nullptr || text.empty()) {
+      return;
+    }
+    char *skText = sk_string_create(text.c_str(), (uint32_t)text.size());
+    app = SKIP_RUiDemo_textInput(app, skText);
   }
 
 private:
