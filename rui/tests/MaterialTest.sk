@@ -1,0 +1,61 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+@test
+fun surfaceInjectsThemeLightsAndReactsToLightChanges(): void {
+  context = SKStore.Context::create{}.mclone();
+  mat = RUi.litSurfaceMaterial();
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::center),
+    child => RUi.Const(
+      RUi.Surface{
+        key => Some("lit"),
+        material => RUi.Const(mat),
+        uniforms => RUi.Const(
+          Map[
+            "u_baseColor" => Ui.UColor(Colors.blue()),
+            "u_radius" => Ui.UFloat(12.0),
+            "u_bevel" => Ui.UFloat(8.0),
+            "u_shininess" => Ui.UFloat(24.0),
+          ],
+        ),
+        preferredSize => RUi.Const(Geometry.Size(120.0, 60.0)),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 100.0),
+    MockSupport(),
+    "mat-lights",
+  );
+  context.update();
+
+  // Default theme has 1 ambient + 1 directional light -> u_lightCount = 1.
+  list1 = pipe.drawList(context);
+  T.expectEq(list1.size(), 1, "one custom surface drawable");
+  d1 = list1[0].drawable as MockDrawable _;
+  T.expectEq(d1.kind, "mat:rui-lit-surface", "material name");
+  T.expectEq(d1.color, Colors.blue(), "base color preserved");
+  T.expectEq(d1.radius, 1.0, "default theme has 1 directional light");
+
+  // Update theme with 3 lights (ambient + 2 point + 1 directional -> 3 active).
+  newTheme = RUi.Theme::default().withLights(
+    Array[
+      Ui.AmbientLight(Colors.white(), 0.2),
+      Ui.DirectionalLight(Colors.white(), 0.0, -1.0, 1.0, 0.8),
+      Ui.PointLight(Colors.green(), 0.2, 0.2, 1.0, 0.7),
+      Ui.PointLight(Colors.red(), 0.8, 0.8, 1.0, 0.7),
+    ],
+  );
+  pipe.setTheme(context, newTheme);
+  context.update();
+
+  list2 = pipe.drawList(context);
+  d2 = list2[0].drawable as MockDrawable _;
+  T.expectEq(d2.radius, 3.0, "updated theme injects 3 active lights");
+}
+
+module end;

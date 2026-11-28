@@ -159,6 +159,23 @@ class MockSupport() extends Ui.DrawableSupport {
   fun shape(_path: Shape.Path, _paint: Ui.Paint): Ui.Drawable {
     invariant_violation("unexpected shape in MockSupport")
   }
+
+  fun custom(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    material: Ui.Material,
+    uniforms: Map<String, Ui.UniformValue> = Map[],
+  ): Ui.Drawable {
+    c = uniforms.maybeGet("u_baseColor") match {
+    | Some(Ui.UColor(col)) -> col
+    | _ -> Colors.black()
+    };
+    lightCount = uniforms.maybeGet("u_lightCount") match {
+    | Some(Ui.UInt(n)) -> n.toFloat()
+    | _ -> 0.0
+    };
+    MockDrawable(`mat:${material.name}`, offset, size, c, lightCount)
+  }
 }
 
 fun expectRect(

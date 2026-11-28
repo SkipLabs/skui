@@ -1,0 +1,54 @@
+module Ui;
+
+// Backend-neutral material and lighting types (DESIGN.md section 10.2).
+// Skins and applications build Materials with typed UniformValues; the
+// rendering backend (OpenGL/WebGL) compiles, caches by material hash, and
+// runs them with the shared clip and depth prelude.
+
+base class UniformValue {
+  children =
+  | UFloat(value: Float)
+  | UInt(value: Int)
+  | UVec2(x: Float, y: Float)
+  | UVec3(x: Float, y: Float, z: Float)
+  | UVec4(x: Float, y: Float, z: Float, w: Float)
+  | UColor(color: .Color)
+  | UFloatArray(values: Array<Float>)
+  | UImage(image: Image)
+}
+
+// Scene light source stored in a Theme (ambient, directional, or point).
+base class Light uses Hashable, Equality {
+  children =
+  | AmbientLight(color: .Color, intensity: Float = 1.0)
+  | DirectionalLight(
+    color: .Color,
+    dx: Float,
+    dy: Float,
+    dz: Float,
+    intensity: Float = 1.0,
+  )
+  | PointLight(
+    color: .Color,
+    x: Float,
+    y: Float,
+    z: Float,
+    intensity: Float = 1.0,
+  )
+}
+
+// Immutable, hashable custom shader material.
+// - `vertexSource` (optional): custom vertex shader; defaults to the unit-quad
+//   rectangle vertex shader providing `v_position` in [0, 1]^2 and `u_matrix`.
+// - `fragmentSource`: fragment shader writing `gl_FragColor` (GLSL 1.00) or an
+//   `out vec4` (GLSL 300 es). The backend automatically injects the shared
+//   rounded-clip prelude and vertex depth uniform.
+// - `es3`: whether the shader uses `#version 300 es` layout attributes.
+class Material{
+  name: String,
+  fragmentSource: String,
+  vertexSource: ?String = None(),
+  es3: Bool = false,
+} uses Hashable, Equality
+
+module end;
