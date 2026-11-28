@@ -1,0 +1,536 @@
+module RUi;
+
+// Composite controls built cleanly on top of RUi's core primitives
+// (Component, Flex, Stack, Overlay, Scroll, LazyList, Button, Semantics)
+// with per-key SKStore state and no special pipeline hooks (step 9b).
+
+// ============================================================================
+// Tabs
+// ============================================================================
+
+class TabSpec{id: String, label: String, content: Value<Node>}
+
+// Builds a tabbed view: a header bar of tab buttons (with RoleTab semantics
+// via Semantics wrapper) above the active tab's content.
+fun tabs{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  tabs: Array<TabSpec>,
+  activeProp: Prop<String>,
+  gap: Float = 8.0,
+}: Node {
+  Component{
+    key,
+    parentData,
+    render => context ~> {
+      activeId = activeProp.get(context);
+      headerButtons = tabs.map(tab -> {
+        isActive = tab.id == activeId;
+        kind: ButtonKind = if (isActive) PrimaryButton() else SubtleButton();
+        (Semantics{
+          key => Some(`tab-${tab.id}`),
+          role => Const(Some(RoleButton())),
+          label => Const(Some(tab.label)),
+          selected => Const(Some(isActive)),
+          child => Const(
+            Button{
+              key => Some("btn"),
+              text => Const(tab.label),
+              kind => Const(kind),
+              onPress => Some(ctx ~> {
+                activeProp.set(ctx, tab.id);
+                ctx.update()
+              }),
+            },
+          ),
+        } : Node)
+      });
+      activeContent: Node = tabs.find(t -> t.id == activeId) match {
+      | Some(tab) -> tab.content.get(context)
+      | None() ->
+        if (!tabs.isEmpty()) tabs[0].content.get(context) else {
+          Shape{color => Const(Colors.transparent())}
+        }
+      };
+      Flex{
+        direction => Const(Ui.VerticalAxis()),
+        crossAxisAlignment => Const(CrossStretch()),
+        gap => Const(gap),
+        items => Const(
+          NodeList::fromArray(
+            Array[
+              Flex{
+                key => Some("tab-bar"),
+                direction => Const(Ui.HorizontalAxis()),
+                gap => Const(6.0),
+                items => Const(NodeList::fromArray(headerButtons)),
+              },
+              Constrained{
+                key => Some("tab-panel"),
+                parentData => Some(FlexData{flex => 1}),
+                constraints => Const(BoxConstraints::unbounded()),
+                child => Const(activeContent),
+              },
+            ],
+          ),
+        ),
+      }
+    },
+  }
+}
+
+// ============================================================================
+// Dropdown (built on Overlay so the menu escapes ancestor clips)
+// ============================================================================
+
+class DropdownOption(id: String, label: String) uses Hashable, Equality
+
+fun dropdown{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  options: Array<DropdownOption>,
+  selectedProp: Prop<String>,
+  openProp: Prop<Bool>,
+  placeholder: String = "Select...",
+  menuWidth: Float = 200.0,
+  itemHeight: Float = 36.0,
+  onSelect: ?((mutable SKStore.Context, String) ~> void) = None(),
+}: Node {
+  Component{
+    key,
+    parentData,
+    render => context ~> {
+      selId = selectedProp.get(context);
+      isOpen = openProp.get(context);
+      currentLabel = options
+        .find(o -> o.id == selId)
+        .map(o -> o.label)
+        .default(placeholder);
+      menuH = Math.min(260.0, options.size().toFloat() * itemHeight + 12.0);
+      optionNodes = options.map(opt -> {
+        isSel = opt.id == selId;
+        kind: ButtonKind = if (isSel) PrimaryButton() else SubtleButton();
+        (Button{
+          key => Some(`opt-${opt.id}`),
+          text => Const(opt.label),
+          kind => Const(kind),
+          onPress => Some(ctx ~> {
+            selectedProp.set(ctx, opt.id);
+            openProp.set(ctx, false);
+            onSelect.each(cb -> cb(ctx, opt.id));
+            ctx.update()
+          }),
+        } : Node)
+      });
+      Overlay{
+        key => Some("overlay"),
+        visible => Bound(openProp),
+        placement => Const(BelowStart(4.0)),
+        layer => Const(OverlayLayer()),
+        anchor => Const(
+          Semantics{
+            key => Some("trigger-sem"),
+            role => Const(Some(RoleButton())),
+            label => Const(Some(currentLabel)),
+            expanded => Const(Some(isOpen)),
+            child => Const(
+              Button{
+                key => Some("trigger"),
+                text => Const(`${currentLabel}  v`),
+                kind => Const(StandardButton()),
+                onPress => Some(ctx ~> {
+                  openProp.set(ctx, !openProp.unsafeGet(ctx));
+                  ctx.update()
+                }),
+              },
+            ),
+          },
+        ),
+        overlay => Const(
+          Constrained{
+            constraints => Const(BoxConstraints::tight(menuWidth, menuH)),
+            child => Const(
+              Stack{
+                fit => Const(StackExpand()),
+                items => Const(
+                  NodeList::fromArray(
+                    Array[
+                      Shape{
+                        key => Some("menu-bg"),
+                        kind => Const(RoundedRectShape(8.0)),
+                        color => Const(Colors.white()),
+                        border => Const(
+                          Some(Ui.Border(.Color::rgbaInt(148, 163, 184), 1.5)),
+                        ),
+                      },
+                      Padding{
+                        key => Some("menu-pad"),
+                        insets => Const(Geometry.Insets::all(6.0)),
+                        child => Const(
+                          Scroll{
+                            key => Some("menu-scroll"),
+                            axis => Const(Ui.VerticalAxis()),
+                            radius => Const(6.0),
+                            child => Const(
+                              Flex{
+                                direction => Const(Ui.VerticalAxis()),
+                                crossAxisAlignment => Const(CrossStretch()),
+                                mainAxisSize => Const(MainMin()),
+                                gap => Const(2.0),
+                                items => Const(
+                                  NodeList::fromArray(optionNodes),
+                                ),
+                              },
+                            ),
+                          },
+                        ),
+                      },
+                    ],
+                  ),
+                ),
+              },
+            ),
+          },
+        ),
+      }
+    },
+  }
+}
+
+// ============================================================================
+// Tree (per-node expansion state in SKStore + virtualized LazyList)
+// ============================================================================
+
+class TreeItem{id: String, label: String, nodes: Array<TreeItem> = Array[]}
+
+class FlatTreeRow(
+  id: String,
+  label: String,
+  depth: Int,
+  hasChildren: Bool,
+  expanded: Bool,
+)
+
+// Incremental tree state: expansion flags live per node id in `expandedHdl`
+// (not as one whole-tree array), and `selectedProp` holds the selected id.
+class TreeState private (
+  expandedHdl: SKStore.EHandle<SKStore.SID, SKStore.BoolFile>,
+  selectedProp: Prop<?String>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    name: String,
+    initiallyExpanded: Array<String> = Array[],
+  ): TreeState {
+    entries = initiallyExpanded.map(id ->
+      (SKStore.SID(id), SKStore.BoolFile(true))
+    );
+    expandedHdl = makeInputDir(
+      SKStore.SID::keyType,
+      SKStore.BoolFile::type,
+      context,
+      stageDir("trees", name).sub("expanded"),
+      entries,
+    );
+    selectedProp = Prop::create(
+      context,
+      `tree-${name}-sel`,
+      (None() : ?String),
+    );
+    TreeState(expandedHdl, selectedProp)
+  }
+
+  fun isExpanded(context: mutable SKStore.Context, id: String): Bool {
+    this.expandedHdl.maybeGet(context, SKStore.SID(id))
+      .map(f -> f.value)
+      .default(false)
+  }
+
+  fun unsafeIsExpanded(context: readonly SKStore.Context, id: String): Bool {
+    this.expandedHdl.unsafeMaybeGet(context, SKStore.SID(id))
+      .map(f -> f.value)
+      .default(false)
+  }
+
+  fun setExpanded(
+    context: mutable SKStore.Context,
+    id: String,
+    expanded: Bool,
+  ): void {
+    writeValue(
+      context,
+      this.expandedHdl,
+      SKStore.SID(id),
+      SKStore.BoolFile(expanded),
+    )
+  }
+
+  fun toggleExpanded(context: mutable SKStore.Context, id: String): void {
+    next = !this.unsafeIsExpanded(context, id);
+    this.setExpanded(context, id, next)
+  }
+
+  fun select(context: mutable SKStore.Context, id: ?String): void {
+    this.selectedProp.set(context, id)
+  }
+
+  fun unsafeSelected(context: readonly SKStore.Context): ?String {
+    this.selectedProp.unsafeGet(context)
+  }
+}
+
+fun flattenTree(
+  context: mutable SKStore.Context,
+  roots: Array<TreeItem>,
+  state: TreeState,
+  depth: Int,
+  out: mutable Vector<FlatTreeRow>,
+): void {
+  for (item in roots) {
+    hasKids = !item.nodes.isEmpty();
+    exp = if (hasKids) state.isExpanded(context, item.id) else false;
+    out.push(FlatTreeRow(item.id, item.label, depth, hasKids, exp));
+    if (exp) {
+      flattenTree(context, item.nodes, state, depth + 1, out)
+    }
+  }
+}
+
+fun treeView{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  roots: Value<Array<TreeItem>>,
+  state: TreeState,
+  rowHeight: Float = 32.0,
+  indentPx: Float = 18.0,
+}: Node {
+  Component{
+    key,
+    parentData,
+    render => context ~> {
+      flat = mutable Vector<FlatTreeRow>[];
+      flattenTree(context, roots.get(context), state, 0, flat);
+      rows = flat.toArray();
+      selected = state.selectedProp.get(context);
+      Scroll{
+        key => Some("tree-scroll"),
+        axis => Const(Ui.VerticalAxis()),
+        child => Const(
+          LazyList{
+            key => Some("tree-list"),
+            itemCount => Const(rows.size()),
+            itemExtent => Const(rowHeight),
+            gap => Const(2.0),
+            itemBuilder => (_ctx, i) ~> {
+              row = rows[i];
+              isSel = selected == Some(row.id);
+              prefix = if (!row.hasChildren) "  " else if (row.expanded) {
+                "- "
+              } else {
+                "+ "
+              };
+              bg = if (isSel) {
+                .Color::rgbaInt(37, 99, 235, 45)
+              } else {
+                Colors.transparent()
+              };
+              Semantics{
+                key => Some(`item-${row.id}`),
+                role => Const(Some(RoleListItem())),
+                label => Const(Some(row.label)),
+                selected => Const(Some(isSel)),
+                expanded => Const(
+                  if (row.hasChildren) Some(row.expanded) else None(),
+                ),
+                child => Const(
+                  Stack{
+                    fit => Const(StackExpand()),
+                    items => Const(
+                      NodeList::fromArray(
+                        Array[
+                          Shape{
+                            key => Some("bg"),
+                            kind => Const(RoundedRectShape(6.0)),
+                            color => Const(bg),
+                          },
+                          Padding{
+                            key => Some("indent"),
+                            insets => Const(
+                              Geometry.Insets::only{
+                                left => row.depth.toFloat() * indentPx + 6.0,
+                                right => 6.0,
+                              },
+                            ),
+                            child => Const(
+                              Flex{
+                                direction => Const(Ui.HorizontalAxis()),
+                                crossAxisAlignment => Const(CrossCenter()),
+                                gap => Const(4.0),
+                                items => Const(
+                                  NodeList::fromArray(
+                                    Array[
+                                      Button{
+                                        key => Some("row-btn"),
+                                        text => Const(`${prefix}${row.label}`),
+                                        kind => Const(SubtleButton()),
+                                        onPress => Some(ctx ~> {
+                                          state.select(ctx, Some(row.id));
+                                          if (row.hasChildren) {
+                                            state.toggleExpanded(ctx, row.id)
+                                          };
+                                          ctx.update()
+                                        }),
+                                      },
+                                    ],
+                                  ),
+                                ),
+                              },
+                            ),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+              }
+            },
+          },
+        ),
+      }
+    },
+  }
+}
+
+// ============================================================================
+// Table (fixed header + virtualized LazyList body)
+// ============================================================================
+
+class TableColumn(title: String, width: Float)
+class TableRow(id: String, cells: Array<String>)
+
+fun tableView{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  columns: Array<TableColumn>,
+  rows: Value<Array<TableRow>>,
+  selectedRowProp: Prop<?String>,
+  rowHeight: Float = 34.0,
+}: Node {
+  Component{
+    key,
+    parentData,
+    render => context ~> {
+      allRows = rows.get(context);
+      selected = selectedRowProp.get(context);
+      headerCells = columns.mapWithIndex((ci, col) ->
+        (Constrained{
+          key => Some(`h-${ci}`),
+          constraints => Const(BoxConstraints::tight(col.width, rowHeight)),
+          child => Const(
+            Padding{
+              insets => Const(Geometry.Insets::fromLTRB(10.0, 6.0, 10.0, 6.0)),
+              child => Const(Text{text => Const(col.title)}),
+            },
+          ),
+        } : Node)
+      );
+      Flex{
+        direction => Const(Ui.VerticalAxis()),
+        crossAxisAlignment => Const(CrossStretch()),
+        items => Const(
+          NodeList::fromArray(
+            Array[
+              Stack{
+                key => Some("header"),
+                items => Const(
+                  NodeList::fromArray(
+                    Array[
+                      Shape{
+                        key => Some("hbg"),
+                        color => Const(.Color::rgbaInt(226, 232, 240)),
+                      },
+                      Flex{
+                        key => Some("hrow"),
+                        direction => Const(Ui.HorizontalAxis()),
+                        items => Const(NodeList::fromArray(headerCells)),
+                      },
+                    ],
+                  ),
+                ),
+              },
+              Scroll{
+                key => Some("body-scroll"),
+                parentData => Some(FlexData{flex => 1}),
+                axis => Const(Ui.VerticalAxis()),
+                child => Const(
+                  LazyList{
+                    key => Some("body-list"),
+                    itemCount => Const(allRows.size()),
+                    itemExtent => Const(rowHeight),
+                    gap => Const(1.0),
+                    itemBuilder => (_ctx, ri) ~> {
+                      row = allRows[ri];
+                      isSel = selected == Some(row.id);
+                      rowBg = if (isSel) {
+                        .Color::rgbaInt(37, 99, 235, 45)
+                      } else if (ri % 2 == 0) {
+                        Colors.white()
+                      } else {
+                        .Color::rgbaInt(248, 250, 252)
+                      };
+                      cells = columns.mapWithIndex((ci, col) -> {
+                        cellText = row.cells.maybeGet(ci).default("");
+                        (Constrained{
+                          key => Some(`c-${ci}`),
+                          constraints => Const(
+                            BoxConstraints::tight(col.width, rowHeight),
+                          ),
+                          child => Const(
+                            Padding{
+                              insets => Const(
+                                Geometry.Insets::fromLTRB(10.0, 6.0, 10.0, 6.0),
+                              ),
+                              child => Const(Text{text => Const(cellText)}),
+                            },
+                          ),
+                        } : Node)
+                      });
+                      Semantics{
+                        key => Some(`row-${row.id}`),
+                        role => Const(Some(RoleListItem())),
+                        label => Const(Some(row.cells.join(" | "))),
+                        selected => Const(Some(isSel)),
+                        child => Const(
+                          Stack{
+                            fit => Const(StackExpand()),
+                            items => Const(
+                              NodeList::fromArray(
+                                Array[
+                                  Shape{
+                                    key => Some("rbg"),
+                                    color => Const(rowBg),
+                                  },
+                                  Flex{
+                                    key => Some("cells"),
+                                    direction => Const(Ui.HorizontalAxis()),
+                                    items => Const(NodeList::fromArray(cells)),
+                                  },
+                                ],
+                              ),
+                            ),
+                          },
+                        ),
+                      }
+                    },
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      }
+    },
+  }
+}
+
+module end;

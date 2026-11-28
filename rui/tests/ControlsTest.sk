@@ -236,4 +236,233 @@ fun textBufferAndEditorUpdateOnlyEditedLineKey(): void {
   T.expectEq(buf.unsafeLineAt(context, 1), "line1!mid", "lines joined");
 }
 
+@test
+fun tabsSwitchActivePanel(): void {
+  context = SKStore.Context::create{}.mclone();
+  activeProp = RUi.Prop::create(context, "active-tab", "one");
+  root = RUi.tabs{
+    activeProp,
+    tabs => Array[
+      RUi.TabSpec{
+        id => "one",
+        label => "First",
+        content => RUi.Const(
+          RUi.Text{key => Some("p1"), text => RUi.Const("Panel 1")},
+        ),
+      },
+      RUi.TabSpec{
+        id => "two",
+        label => "Second",
+        content => RUi.Const(
+          RUi.Text{key => Some("p2"), text => RUi.Const("Panel 2")},
+        ),
+      },
+    ],
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 200.0),
+    MockSupport(),
+    "tabs-test",
+  );
+  context.update();
+
+  panelId = RUi.ElementId::root.childNamed("tab-panel");
+  T.expectEq(
+    pipe.elementsHdl.unsafeMaybeGet(context, panelId.childNamed("p1")).isSome(),
+    true,
+    "panel 1 active initially",
+  );
+  T.expectEq(
+    pipe.elementsHdl.unsafeMaybeGet(context, panelId.childNamed("p2")).isNone(),
+    true,
+    "panel 2 absent initially",
+  );
+
+  // Click the Second tab button.
+  tab2Btn = RUi.ElementId::root.childNamed("tab-bar")
+    .childNamed("tab-two")
+    .childNamed("btn");
+  r = pipe.geometryHdl.unsafeGet(context, tab2Btn).rect();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => r.center()},
+      RUi.PointerUp{position => r.center()},
+    ],
+  );
+  T.expectEq(activeProp.unsafeGet(context), "two", "active tab switched");
+  T.expectEq(
+    pipe.elementsHdl.unsafeMaybeGet(context, panelId.childNamed("p2")).isSome(),
+    true,
+    "panel 2 now mounted",
+  );
+}
+
+@test
+fun dropdownOpensOverlaySelectsOptionAndCloses(): void {
+  context = SKStore.Context::create{}.mclone();
+  selProp = RUi.Prop::create(context, "dd-sel", "fr");
+  openProp = RUi.Prop::create(context, "dd-open", false);
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.dropdown{
+        key => Some("lang"),
+        options => Array[
+          RUi.DropdownOption("fr", "French"),
+          RUi.DropdownOption("en", "English"),
+          RUi.DropdownOption("de", "German"),
+        ],
+        selectedProp => selProp,
+        openProp,
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 300.0),
+    MockSupport(),
+    "dd-test",
+  );
+  context.update();
+
+  ddId = RUi.ElementId::root.childNamed("lang");
+  triggerId = ddId.childNamed("anchor").childNamed("trigger");
+  rTrig = pipe.geometryHdl.unsafeGet(context, triggerId).rect();
+
+  // Click trigger -> opens overlay.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => rTrig.center()},
+      RUi.PointerUp{position => rTrig.center()},
+    ],
+  );
+  T.expectEq(openProp.unsafeGet(context), true, "dropdown opened");
+
+  // Click "English" option inside the overlay -> updates selProp and closes.
+  enBtn = ddId
+    .childNamed("overlay")
+    .childIndex(0)
+    .childNamed("menu-pad")
+    .childNamed("menu-scroll")
+    .childIndex(0)
+    .childNamed("opt-en");
+  rEn = pipe.geometryHdl.unsafeGet(context, enBtn).rect();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => rEn.center()},
+      RUi.PointerUp{position => rEn.center()},
+    ],
+  );
+  T.expectEq(selProp.unsafeGet(context), "en", "option selected");
+  T.expectEq(
+    openProp.unsafeGet(context),
+    false,
+    "dropdown closed after select",
+  );
+}
+
+@test
+fun treeExpandsAndSelectsPerNodeAndTableVirtualizesRows(): void {
+  context = SKStore.Context::create{}.mclone();
+  treeState = RUi.TreeState::create(context, "fs", Array["root"]);
+  treeRoots = Array[
+    RUi.TreeItem{
+      id => "root",
+      label => "src",
+      nodes => Array[
+        RUi.TreeItem{
+          id => "sub",
+          label => "widgets",
+          nodes => Array[RUi.TreeItem{id => "leaf", label => "Button.sk"}],
+        },
+      ],
+    },
+  ];
+  rowSel = RUi.Prop::create(context, "tbl-sel", (None() : ?String));
+  rows = Array::fillBy(100, i ->
+    RUi.TableRow(`r${i}`, Array[`Item ${i}`, `${i * 10}`])
+  );
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.treeView{
+            key => Some("tree"),
+            parentData => Some(RUi.FlexData{flex => 1}),
+            roots => RUi.Const(treeRoots),
+            state => treeState,
+          },
+          RUi.tableView{
+            key => Some("tbl"),
+            parentData => Some(RUi.FlexData{flex => 2}),
+            columns => Array[
+              RUi.TableColumn("Name", 120.0),
+              RUi.TableColumn("Score", 80.0),
+            ],
+            rows => RUi.Const(rows),
+            selectedRowProp => rowSel,
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(500.0, 140.0),
+    MockSupport(),
+    "tree-tbl",
+  );
+  context.update();
+
+  treeListId = RUi.ElementId::root.childNamed("tree").childNamed("tree-list");
+  // Initially root is expanded -> 2 rows ("root", "sub"), leaf hidden.
+  T.expectEq(
+    pipe.elementsHdl.unsafeGet(context, treeListId).childIds.size(),
+    2,
+    "2 visible tree rows initially",
+  );
+
+  // Click "sub" row button -> expands "sub" and selects it (3 rows now).
+  subBtn = treeListId
+    .childNamed("item-sub")
+    .childIndex(0)
+    .childNamed("indent")
+    .childIndex(0)
+    .childNamed("row-btn");
+  rSub = pipe.geometryHdl.unsafeGet(context, subBtn).rect();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => rSub.center()},
+      RUi.PointerUp{position => rSub.center()},
+    ],
+  );
+  T.expectEq(treeState.unsafeSelected(context), Some("sub"), "sub selected");
+  T.expectEq(treeState.unsafeIsExpanded(context, "sub"), true, "sub expanded");
+  T.expectEq(
+    pipe.elementsHdl.unsafeGet(context, treeListId).childIds.size(),
+    3,
+    "3 visible tree rows after expand",
+  );
+
+  // Table with 100 rows in a 140px tall window materializes only visible pages.
+  tblListId = RUi.ElementId::root.childNamed("tbl")
+    .childNamed("body-scroll")
+    .childNamed("body-list");
+  T.expectEq(
+    pipe.elementsHdl.unsafeGet(context, tblListId).childIds.size() < 25,
+    true,
+    "table body virtualized",
+  );
+}
+
 module end;
