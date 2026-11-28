@@ -57,16 +57,28 @@ In `framework/`, viewports intentionally acted as **SKStore dependency boundarie
   - [ ] `editable` (read-only) vs `disabled`, `tooltip`
   - [ ] `onAction` (`Enter` / `fireIcon`, blocked on error status) & `onFocusLost` callbacks
 
-### 1.2 `TextEditor` / `Monospace` (multi-line / code)
-- [ ] **Gutter & visual guides**:
+### 1.2 `TextDocument`, `CodeEditor` (monospace) & `MarkdownView`
+Architecture decision:
+- Shared **`TextDocument`** SKStore core (per-line `IID` storage, patch-based undo/redo, selection/caret/editing ops, folding projection, line-ID annotations, incremental syntax engine).
+- **`CodeEditor`**: monospace O(1) grid view for large code/text files.
+- **`MarkdownView`**: proportional/block Markdown reader with fold & embedded highlighted code blocks (can share the same `TextDocument` in a live split view). *(WYSIWYG / hybrid editor deferred as a separate project built on `RUi`.)*
+
+- [ ] **Gutter, folding & scrollbar markers**:
   - [ ] Line numbers gutter (auto width ≥ 3 digits, active line highlighted, toggleable)
+  - [ ] Dedicated annotation gutter (error/warning/info icons, breakpoints, git diff markers — keyed by stable line `IID`)
+  - [ ] Overview scrollbar markers (colored ticks along scrollbar track mapped from `AnnotationLayer`: errors, warnings, search hits, git changes)
+  - [ ] Block fold / unfold (`FoldingModel` with logical-line ↔ visible-row projection, fold chevrons in gutter, collapsed placeholder pill)
   - [ ] Column limit vertical ruler (`columnsLimit`)
   - [ ] Active line highlight & hovered line highlight
   - [ ] Visible whitespace (`·` for spaces, `―→` for tab expansion, toggleable)
-- [ ] **Syntax highlighting & Skip language**:
-  - [ ] Tokenizer/lexer (`KToken`, `KNumber` hex/bin/float, `KBracket`, `KWhiteSpace`, `KSymbol`)
-  - [ ] Multi-line block/bracket range scanner (`bracketsBuilder` / `bracketsChecker`)
+- [ ] **Syntax highlighting & Skip / Markdown languages**:
+  - [ ] Incremental per-line tokenizer/lexer (`KToken`, `KNumber` hex/bin/float, `KBracket`, `KWhiteSpace`, `KSymbol`)
+  - [ ] Incremental multi-line block/bracket state propagation (`bracketsBuilder` / `bracketsChecker`, stopping when exit state is unchanged)
   - [ ] Built-in Skip highlighter (`code/Skip.sk`: keywords, built-in types, `//` and `/* */` comments, `'...'`/`"..."` strings, `` `...${...}` `` nested template strings)
+  - [ ] Built-in Markdown syntax highlighting & section/fenced-block folding
+- [ ] **`MarkdownView` (read / preview + fold)**:
+  - [ ] Headings (H1–H6) with collapsible sections, paragraphs with word wrap, inline bold/italic/code/links, lists, blockquotes, horizontal rules, fenced code blocks with syntax highlighting
+  - [ ] Shared `TextDocument` binding (live preview side-by-side with `CodeEditor`)
 - [ ] **Indentation & line endings**:
   - [ ] `Indentation` (`Space(n)` / `Tabulation(n)`) with display-column ↔ char-index tab-stop mapping
   - [ ] `EndLine` (`CR`, `LF`, `CRLF`) preserved on Enter & serialization
