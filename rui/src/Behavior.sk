@@ -65,6 +65,18 @@ private fun reduceScroll(
       (Math.clamp(st.offsetX + delta, 0.0, maxX), 0.0)
     };
     Reduced(ScrollState(nextX, nextY), true)
+  | SemanticsEvent{action => ActionScrollBy(dx, dy)} ->
+    axis = scr.axis.unsafeGet(context);
+    contentSize = optContentSize.default(
+      Geometry.Size(rect.width(), rect.height()),
+    );
+    maxX = Math.max(0.0, contentSize.width - rect.width());
+    maxY = Math.max(0.0, contentSize.height - rect.height());
+    (nextX, nextY) = axis match {
+    | Ui.VerticalAxis() -> (0.0, Math.clamp(st.offsetY + dy, 0.0, maxY))
+    | Ui.HorizontalAxis() -> (Math.clamp(st.offsetX + dx, 0.0, maxX), 0.0)
+    };
+    Reduced(ScrollState(nextX, nextY), true)
   | _ -> Reduced::ignored(st)
   }
 }
@@ -194,6 +206,7 @@ private fun reduceToggle(
       Reduced(nextState, true, false, false, effects)
     | ActionFocus() ->
       Reduced(st, true, false, false, Array[(SetFocus(Some(id)) : Effect)])
+    | _ -> Reduced::ignored(st)
     }
   | _ -> Reduced::ignored(st)
   }

@@ -1,9 +1,17 @@
 module RUi;
 
-// Accessibility semantics (DESIGN.md section 9).
-// Controls get semantics from their role; `Semantics` wrapper nodes add or
-// override them for application elements. The semantics directory is derived
-// in the reactive graph and also drives keyboard focus order.
+// Accessibility semantics, merged semantics tree, and web ARIA/JSON bridge
+// (DESIGN.md section 9).
+//
+// - Controls expose semantics automatically (role, label, state, actions).
+// - `Semantics` nodes add/override metadata, relations (`labelledBy`,
+//   `controls`), or request merging descendants into one accessible node.
+// - `SemanticsNode` is the pruned, merged tree built from `semanticsHdl`:
+//   pure layout/structural elements without semantics are elided and their
+//   semantic children promoted, matching Flutter's semantics tree model.
+// - `SemanticsNode.toAriaJson()` exports a DOM/ARIA mirror payload, and
+//   `parseAriaAction()` turns incoming ARIA actions back into `SemanticsEvent`
+//   values for `Pipeline.dispatch`.
 
 base class SemanticRole uses Hashable, Equality, Show {
   children =
@@ -14,6 +22,11 @@ base class SemanticRole uses Hashable, Equality, Show {
   | RoleText()
   | RoleImage()
   | RoleGroup()
+  | RoleList()
+  | RoleListItem()
+  | RoleDialog()
+  | RoleRegion()
+  | RoleScrollArea()
 
   fun toString(): String
   | RoleNone() -> "none"
@@ -21,8 +34,18 @@ base class SemanticRole uses Hashable, Equality, Show {
   | RoleCheckbox() -> "checkbox"
   | RoleSwitch() -> "switch"
   | RoleText() -> "text"
-  | RoleImage() -> "image"
+  | RoleImage() -> "img"
   | RoleGroup() -> "group"
+  | RoleList() -> "list"
+  | RoleListItem() -> "listitem"
+  | RoleDialog() -> "dialog"
+  | RoleRegion() -> "region"
+  | RoleScrollArea() -> "region"
+
+  fun ariaRole(): ?String
+  | RoleNone() -> None()
+  | RoleText() -> None()
+  | r -> Some(r.toString())
 }
 
 base class SemanticAction uses Hashable, Equality, Show {
@@ -30,26 +53,192 @@ base class SemanticAction uses Hashable, Equality, Show {
   | ActionPress()
   | ActionToggle()
   | ActionFocus()
+  | ActionScrollBy(dx: Float, dy: Float)
 
   fun toString(): String
   | ActionPress() -> "press"
   | ActionToggle() -> "toggle"
   | ActionFocus() -> "focus"
+  | ActionScrollBy(dx, dy) -> `scroll(${dx},${dy})`
+
+  static fun fromName(name: String): ?SemanticAction {
+    name match {
+    | "press" -> Some(ActionPress())
+    | "toggle" -> Some(ActionToggle())
+    | "focus" -> Some(ActionFocus())
+    | _ -> None()
+    }
+  }
 }
 
-// Derived accessibility entry for an element.
+// Derived accessibility entry for a single element (before tree merging).
 class SemanticsInfo{
   id: ElementId,
   role: SemanticRole = RoleNone(),
   label: String = "",
   value: ?String = None(),
   checked: ?Bool = None(),
+  expanded: ?Bool = None(),
+  selected: ?Bool = None(),
   disabled: Bool = false,
   focused: Bool = false,
   focusable: Bool = false,
+  mergeDescendants: Bool = false,
+  labelledBy: ?ElementId = None(),
+  controls: ?ElementId = None(),
   actions: Array<SemanticAction> = Array[],
   rect: Geometry.Rect = Geometry.Rect::zero(),
-} extends SKStore.File
+} extends SKStore.File {
+  fun isSignificant(): Bool {
+    !(this.role is RoleNone _) ||
+      !this.label.isEmpty() ||
+      this.value.isSome() ||
+      this.checked.isSome() ||
+      this.expanded.isSome() ||
+      this.selected.isSome() ||
+      this.focusable ||
+      !this.actions.isEmpty() ||
+      this.mergeDescendants ||
+      this.labelledBy.isSome() ||
+      this.controls.isSome()
+  }
+}
+
+// One node of the merged accessibility tree (pruned of pure layout wrappers).
+class SemanticsNode{
+  id: ElementId,
+  role: SemanticRole,
+  label: String,
+  value: ?String = None(),
+  checked: ?Bool = None(),
+  expanded: ?Bool = None(),
+  selected: ?Bool = None(),
+  disabled: Bool = false,
+  focused: Bool = false,
+  focusable: Bool = false,
+  labelledBy: ?ElementId = None(),
+  controls: ?ElementId = None(),
+  actions: Array<SemanticAction> = Array[],
+  rect: Geometry.Rect = Geometry.Rect::zero(),
+  nodes: Array<SemanticsNode> = Array[],
+} extends SKStore.File {
+  // Exports this merged accessibility subtree as JSON suitable for a web
+  // hidden-DOM ARIA mirror (id, role, aria attributes, bounding rect, actions,
+  // children).
+  fun toAriaJson(): JSON.Object {
+    fields = mutable Map<String, JSON.Value>[
+      "id" => JSON.String(this.id.toString()),
+      "role" => JSON.String(this.role.toString()),
+      "rect" => JSON.Object(
+        Map[
+          "x" => JSON.FloatNumber(this.rect.left),
+          "y" => JSON.FloatNumber(this.rect.top),
+          "width" => JSON.FloatNumber(this.rect.width()),
+          "height" => JSON.FloatNumber(this.rect.height()),
+        ],
+      ),
+    ];
+    this.role.ariaRole().each(ar -> fields.set("ariaRole", JSON.String(ar)));
+    if (!this.label.isEmpty()) {
+      fields.set("ariaLabel", JSON.String(this.label))
+    };
+    this.value.each(v -> fields.set("ariaValueText", JSON.String(v)));
+    this.checked.each(c -> fields.set("ariaChecked", JSON.Bool(c)));
+    this.expanded.each(e -> fields.set("ariaExpanded", JSON.Bool(e)));
+    this.selected.each(s -> fields.set("ariaSelected", JSON.Bool(s)));
+    if (this.disabled) {
+      fields.set("ariaDisabled", JSON.Bool(true))
+    };
+    if (this.focused) {
+      fields.set("focused", JSON.Bool(true))
+    };
+    if (this.focusable && !this.disabled) {
+      fields.set("tabIndex", JSON.IntNumber(0))
+    };
+    this.labelledBy.each(tid ->
+      fields.set("ariaLabelledBy", JSON.String(tid.toString()))
+    );
+    this.controls.each(tid ->
+      fields.set("ariaControls", JSON.String(tid.toString()))
+    );
+    if (!this.actions.isEmpty()) {
+      fields.set(
+        "actions",
+        JSON.Array(
+          Vector::createFromItems(
+            this.actions.map(a -> (JSON.String(a.toString()) : JSON.Value)),
+          ),
+        ),
+      )
+    };
+    if (!this.nodes.isEmpty()) {
+      fields.set(
+        "children",
+        JSON.Array(
+          Vector::createFromItems(
+            this.nodes.map(ch -> (ch.toAriaJson() : JSON.Value)),
+          ),
+        ),
+      )
+    };
+    JSON.Object(fields.chill())
+  }
+}
+
+// Parses an ElementId from its serialized path string (e.g. "/root/btn" or "/").
+fun parseElementId(path: String): ?ElementId {
+  if (path == "/" || path.isEmpty()) return Some(ElementId::root);
+  trimmed = if (path.startsWith("/")) path.stripPrefix("/") else path;
+  if (trimmed.isEmpty()) return Some(ElementId::root);
+  id = ElementId::root;
+  for (seg in trimmed.split("/")) {
+    if (seg.isEmpty()) continue;
+    seg.toIntOption() match {
+    | Some(i) if (i.toString() == seg) -> !id = id.childIndex(i)
+    | _ -> !id = id.childNamed(seg)
+    }
+  };
+  Some(id)
+}
+
+// Parses a JSON accessibility action coming from a web ARIA bridge
+// (`{"target": "/btn", "action": "press"}` or `{"target": "/s", "action":
+// "scroll", "dx": 0, "dy": 40}`) into a `SemanticsEvent`.
+fun parseAriaAction(payload: String): ?Event {
+  jsonOpt: ?JSON.Value = try {
+    Some(JSON.decode(payload))
+  } catch {
+  | _ -> None()
+  };
+  jsonOpt match {
+  | Some(JSON.Object(fields)) ->
+    targetOpt = fields.maybeGet("target") match {
+    | Some(JSON.String(s)) -> parseElementId(s)
+    | _ -> None()
+    };
+    actionOpt: ?SemanticAction = fields.maybeGet("action") match {
+    | Some(JSON.String("scroll")) ->
+      dx = fields.maybeGet("dx") match {
+      | Some(JSON.FloatNumber(f)) -> f
+      | Some(JSON.IntNumber(i)) -> i.toFloat()
+      | _ -> 0.0
+      };
+      dy = fields.maybeGet("dy") match {
+      | Some(JSON.FloatNumber(f)) -> f
+      | Some(JSON.IntNumber(i)) -> i.toFloat()
+      | _ -> 0.0
+      };
+      Some(ActionScrollBy(dx, dy))
+    | Some(JSON.String(name)) -> SemanticAction::fromName(name)
+    | _ -> None()
+    };
+    (targetOpt, actionOpt) match {
+    | (Some(target), Some(action)) -> Some(SemanticsEvent{target, action})
+    | _ -> None()
+    }
+  | _ -> None()
+  }
+}
 
 // Computes SemanticsInfo for a single element from its node, state, focus, and
 // geometry. Pure reactive computation.
@@ -113,18 +302,153 @@ fun computeSemantics(
       label => text.get(context),
       rect,
     }
-  | Semantics{role, label, focusable} ->
+  | LazyList _ -> SemanticsInfo{id => element.id, role => RoleList(), rect}
+  | Scroll _ ->
+    SemanticsInfo{
+      id => element.id,
+      role => RoleScrollArea(),
+      actions => Array[ActionScrollBy(0.0, 0.0)],
+      rect,
+    }
+  | Overlay{layer, visible} ->
+    role: SemanticRole = if (visible.get(context)) {
+      layer.get(context) match {
+      | ModalLayer() -> RoleDialog()
+      | _ -> RoleNone()
+      }
+    } else {
+      RoleNone()
+    };
+    SemanticsInfo{id => element.id, role, rect}
+  | Semantics{
+    role,
+    label,
+    value,
+    focusable,
+    expanded,
+    selected,
+    mergeDescendants,
+    labelledBy,
+    controls,
+  } ->
     isFocusable = focusable.get(context).default(false);
     SemanticsInfo{
       id => element.id,
       role => role.get(context).default(RoleGroup()),
       label => label.get(context).default(""),
+      value => value.get(context),
+      expanded => expanded.get(context),
+      selected => selected.get(context),
       focused,
       focusable => isFocusable,
+      mergeDescendants => mergeDescendants.get(context),
+      labelledBy => labelledBy.get(context),
+      controls => controls.get(context),
       actions => if (isFocusable) Array[ActionFocus()] else Array[],
       rect,
     }
   | _ -> SemanticsInfo{id => element.id, focused, rect}
+  }
+}
+
+// Collects all text labels under `nodes` into `parts` for `mergeDescendants`.
+private fun collectMergedLabels(
+  nodes: Array<SemanticsNode>,
+  parts: mutable Vector<String>,
+): void {
+  for (n in nodes) {
+    if (!n.label.isEmpty()) {
+      parts.push(n.label)
+    };
+    collectMergedLabels(n.nodes, parts)
+  }
+}
+
+// Builds the pruned, merged accessibility tree rooted at `id` from the
+// element tree and per-element `semanticsHdl`.
+// - Pure layout/structural elements without semantics are elided; their
+//   significant semantic descendants are promoted directly to their parent.
+// - When `mergeDescendants` is true, non-interactive descendants are folded
+//   into this node's label (joined with " ") instead of appearing as children.
+fun buildMergedSemanticsNodes(
+  context: readonly SKStore.Context,
+  elementsHdl: SKStore.EHandle<ElementId, Element>,
+  semanticsHdl: SKStore.EHandle<ElementId, SemanticsInfo>,
+  id: ElementId,
+): Array<SemanticsNode> {
+  elOpt = elementsHdl.unsafeMaybeGet(context, id);
+  elOpt match {
+  | None() -> Array[]
+  | Some(el) ->
+    childNodes = mutable Vector<SemanticsNode>[];
+    for (cid in el.childIds) {
+      for (cn in buildMergedSemanticsNodes(
+        context,
+        elementsHdl,
+        semanticsHdl,
+        cid,
+      )) {
+        childNodes.push(cn)
+      }
+    };
+    childrenArr = childNodes.toArray();
+    info = semanticsHdl.unsafeMaybeGet(context, id).default(SemanticsInfo{id});
+    if (!info.isSignificant()) {
+      // Elide non-semantic wrapper (Flex, Padding, Align, Clip, ...).
+      childrenArr
+    } else if (info.mergeDescendants) {
+      labelParts = mutable Vector<String>[];
+      if (!info.label.isEmpty()) labelParts.push(info.label);
+      keptChildren = mutable Vector<SemanticsNode>[];
+      for (ch in childrenArr) {
+        if (ch.focusable || !ch.actions.isEmpty()) {
+          keptChildren.push(ch)
+        } else {
+          if (!ch.label.isEmpty()) labelParts.push(ch.label);
+          collectMergedLabels(ch.nodes, labelParts)
+        }
+      };
+      mergedLabel = labelParts.toArray().join(" ");
+      Array[
+        SemanticsNode{
+          id => info.id,
+          role => info.role,
+          label => mergedLabel,
+          value => info.value,
+          checked => info.checked,
+          expanded => info.expanded,
+          selected => info.selected,
+          disabled => info.disabled,
+          focused => info.focused,
+          focusable => info.focusable,
+          labelledBy => info.labelledBy,
+          controls => info.controls,
+          actions => info.actions,
+          rect => info.rect,
+          nodes => keptChildren.toArray(),
+        },
+      ]
+    } else {
+      Array[
+        SemanticsNode{
+          id => info.id,
+          role => info.role,
+          label => info.label,
+          value => info.value,
+          checked => info.checked,
+          expanded => info.expanded,
+          selected => info.selected,
+          disabled => info.disabled,
+          focused => info.focused,
+          focusable => info.focusable,
+          labelledBy => info.labelledBy,
+          controls => info.controls,
+          actions => info.actions,
+          rect => info.rect,
+          nodes => childrenArr,
+        },
+      ]
+    }
   }
 }
 

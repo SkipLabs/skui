@@ -778,6 +778,49 @@ class Pipeline private (
     bestId
   }
 
+  // Builds the pruned, merged accessibility tree rooted at ElementId::root.
+  // Pure layout wrappers without semantics are elided; `Semantics{mergeDescendants}`
+  // folds non-interactive descendant text into its own label.
+  fun semanticsTree(context: readonly SKStore.Context): SemanticsNode {
+    rootRect = this.geometryHdl.unsafeMaybeGet(context, ElementId::root)
+      .map(g -> g.rect())
+      .default(Geometry.Rect::zero());
+    nodes = buildMergedSemanticsNodes(
+      context,
+      this.elementsHdl,
+      this.semanticsHdl,
+      ElementId::root,
+    );
+    if (nodes.size() == 1 && nodes[0].id == ElementId::root) {
+      nodes[0]
+    } else {
+      SemanticsNode{
+        id => ElementId::root,
+        role => RoleRegion(),
+        label => "",
+        rect => rootRect,
+        nodes,
+      }
+    }
+  }
+
+  // Serializes the merged accessibility tree as ARIA JSON for a web bridge.
+  fun semanticsAriaJson(context: readonly SKStore.Context): String {
+    this.semanticsTree(context).toAriaJson().encode()
+  }
+
+  // Dispatches an incoming ARIA JSON action (`{"target": "...", "action": "..."}`)
+  // through the same reducer queue as pointer/keyboard events.
+  fun dispatchAriaAction(
+    context: mutable SKStore.Context,
+    payload: String,
+  ): Array<Effect> {
+    parseAriaAction(payload) match {
+    | Some(ev) -> this.dispatch(context, ev)
+    | None() -> Array[]
+    }
+  }
+
   // Returns the ordered list of currently focusable ElementIds in tree
   // pre-order, derived from the semantics stage.
   fun focusOrder(context: readonly SKStore.Context): Array<ElementId> {
