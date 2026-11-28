@@ -35,12 +35,21 @@ base class KeyCode uses Hashable, Equality, Show {
   | KeyEscape()
   | KeyBackspace()
   | KeyDelete()
+  | KeyInsert()
+  | KeyPageUp()
+  | KeyPageDown()
   | KeyArrowUp()
   | KeyArrowDown()
   | KeyArrowLeft()
   | KeyArrowRight()
   | KeyHome()
   | KeyEnd()
+  | KeyF2()
+  | KeyF4()
+  | KeyContextMenu()
+  | KeyCapsLock()
+  | KeyNumLock()
+  | KeyScrollLock()
   | KeyChar(char: Char)
   | KeyNamed(name: String)
 
@@ -51,12 +60,21 @@ base class KeyCode uses Hashable, Equality, Show {
   | KeyEscape() -> "Escape"
   | KeyBackspace() -> "Backspace"
   | KeyDelete() -> "Delete"
+  | KeyInsert() -> "Insert"
+  | KeyPageUp() -> "PageUp"
+  | KeyPageDown() -> "PageDown"
   | KeyArrowUp() -> "ArrowUp"
   | KeyArrowDown() -> "ArrowDown"
   | KeyArrowLeft() -> "ArrowLeft"
   | KeyArrowRight() -> "ArrowRight"
   | KeyHome() -> "Home"
   | KeyEnd() -> "End"
+  | KeyF2() -> "F2"
+  | KeyF4() -> "F4"
+  | KeyContextMenu() -> "ContextMenu"
+  | KeyCapsLock() -> "CapsLock"
+  | KeyNumLock() -> "NumLock"
+  | KeyScrollLock() -> "ScrollLock"
   | KeyChar(c) -> c.toString()
   | KeyNamed(n) -> n
 }
@@ -65,17 +83,19 @@ base class KeyCode uses Hashable, Equality, Show {
 // Time is carried on the event so reducers never read the wall clock.
 base class Event{timeMs: Int = 0} {
   children =
-  | PointerMove{position: Geometry.Offset}
+  | PointerMove{position: Geometry.Offset, modifiers: Modifiers = Modifiers{}}
   | PointerLeave{}
   | PointerDown{
     position: Geometry.Offset,
     button: PointerButton = PointerPrimary(),
     modifiers: Modifiers = Modifiers{},
+    clickCount: Int = 1,
   }
   | PointerUp{
     position: Geometry.Offset,
     button: PointerButton = PointerPrimary(),
     modifiers: Modifiers = Modifiers{},
+    clickCount: Int = 1,
   }
   | PointerWheel{
     position: Geometry.Offset,
@@ -90,6 +110,25 @@ base class Event{timeMs: Int = 0} {
   }
   | KeyUp{key: KeyCode, modifiers: Modifiers = Modifiers{}}
   | TextInput{text: String}
+  | DeadKey{diacritic: Char}
+  | DragStartEvent{
+    position: Geometry.Offset,
+    modifiers: Modifiers = Modifiers{},
+  }
+  | DragOverEvent{
+    position: Geometry.Offset,
+    payload: ClipboardContent,
+    proposed: TransferModes,
+    modifiers: Modifiers = Modifiers{},
+  }
+  | DropEvent{
+    position: Geometry.Offset,
+    payload: ClipboardContent,
+    mode: TransferModes,
+  }
+  | DragEndEvent{mode: TransferModes}
+  | ContextMenuEvent{position: Geometry.Offset}
+  | PasteEvent{content: ClipboardContent}
   | SemanticsEvent{target: ElementId, action: SemanticAction}
   | TimerEvent{id: String}
 }
@@ -98,6 +137,13 @@ base class Event{timeMs: Int = 0} {
 class PointerFact(
   optPosition: ?Geometry.Offset = None(),
   optCaptured: ?ElementId = None(),
+  optPressPos: ?Geometry.Offset = None(),
+  optPressButton: ?PointerButton = None(),
+  lastClickTimeMs: Int = -100000,
+  lastClickButton: ?PointerButton = None(),
+  clickCount: Int = 0,
+  optDrag: ?DragSession = None(),
+  keyLocks: KeyLocks = KeyLocks{},
 ) extends SKStore.File
 
 class FocusFact(optFocused: ?ElementId = None()) extends SKStore.File
@@ -134,16 +180,35 @@ class InteractionState{
 }
 
 // Effects returned by pure reducers.
-// - Transaction effects (SetFocus, WriteProp) are applied before the commit's
-//   `context.update()`, so one event takes a single update.
+// - Transaction effects (SetFocus, WriteProp, SetCursor, StoreCursor,
+//   ResetCursor, CopyToClipboard, BeginDrag, UpdateDrag) are applied before
+//   the commit's `context.update()`, so one event takes a single update.
 // - Post-commit effects (Notify) run after `context.update()`.
-// - Host effects (ScheduleTimer) are returned to the platform caller.
+// - Host effects (ScheduleTimer, RequestPaste, RequestQuit, ApplyCursor) are
+//   returned to the platform caller.
 base class Effect {
   children =
   | SetFocus(target: ?ElementId)
   | WriteProp(apply: mutable SKStore.Context ~> void)
   | Notify(run: mutable SKStore.Context ~> void)
   | ScheduleTimer(id: String, delayMs: Int)
+  | SetCursor(cursor: Cursor)
+  | StoreCursor()
+  | ResetCursor()
+  | ApplyCursor(cursor: Cursor)
+  | CopyToClipboard(content: ClipboardContent)
+  | RequestPaste(kind: ClipboardType, target: ElementId)
+  | BeginDrag(
+    sourceId: ElementId,
+    payload: ClipboardContent,
+    allowed: TransferModes = TransferModes::copyOrMove,
+  )
+  | UpdateDrag(
+    optTargetId: ?ElementId,
+    optTargetPosition: ?DropTargetPosition,
+    effectiveMode: TransferModes,
+  )
+  | RequestQuit()
 }
 
 // Output of a pure element reducer.
