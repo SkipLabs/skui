@@ -1,0 +1,192 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+@test
+fun semanticsTreePrunesLayoutWrappersAndMergesDescendants(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = RUi.Padding{
+    insets => RUi.Const(Geometry.Insets::all(10.0)),
+    child => RUi.Const(
+      RUi.Flex{
+        key => Some("col"),
+        direction => RUi.Const(Ui.VerticalAxis()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Align{
+                key => Some("wrap"),
+                child => RUi.Const(
+                  RUi.Button{key => Some("save"), text => RUi.Const("Save")},
+                ),
+              },
+              RUi.Semantics{
+                key => Some("card"),
+                role => RUi.Const(Some(RUi.RoleGroup())),
+                mergeDescendants => RUi.Const(true),
+                labelledBy => RUi.Const(
+                  Some(
+                    RUi.ElementId::root.childNamed("col")
+                      .childNamed("wrap")
+                      .childNamed("save"),
+                  ),
+                ),
+                child => RUi.Const(
+                  RUi.Flex{
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[
+                          RUi.Text{
+                            key => Some("t1"),
+                            text => RUi.Const("Total:"),
+                          },
+                          RUi.Text{
+                            key => Some("t2"),
+                            text => RUi.Const("42 EUR"),
+                          },
+                          RUi.Toggle{
+                            key => Some("agree"),
+                            label => RUi.Const("Accept"),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 200.0),
+    MockSupport(),
+    "sem-merge",
+  );
+  context.update();
+
+  tree = pipe.semanticsTree(context);
+  // Padding, Flex, and Align are pure layout wrappers -> elided.
+  // Root region directly holds [Button("Save"), Group("Total: 42 EUR")].
+  T.expectEq(tree.role, RUi.RoleRegion(), "root wrapper region");
+  T.expectEq(tree.nodes.size(), 2, "two promoted semantic children");
+
+  btnNode = tree.nodes[0];
+  T.expectEq(btnNode.role, RUi.RoleButton(), "button role");
+  T.expectEq(btnNode.label, "Save", "button label");
+  T.expectEq(btnNode.focusable, true, "button focusable");
+
+  cardNode = tree.nodes[1];
+  T.expectEq(cardNode.role, RUi.RoleGroup(), "card group role");
+  T.expectEq(cardNode.label, "Total: 42 EUR", "merged non-interactive text");
+  T.expectEq(
+    cardNode.labelledBy,
+    Some(btnNode.id),
+    "labelledBy relation preserved",
+  );
+  // Interactive child Toggle is kept as its own semantic child under card.
+  T.expectEq(cardNode.nodes.size(), 1, "interactive toggle kept under card");
+  T.expectEq(
+    cardNode.nodes[0].role,
+    RUi.RoleCheckbox(),
+    "toggle checkbox role",
+  );
+}
+
+@test
+fun semanticsAriaJsonAndIncomingActionsRoundTrip(): void {
+  context = SKStore.Context::create{}.mclone();
+  pressed = RUi.Prop::create(context, "a11y-pressed", 0);
+  root = RUi.Scroll{
+    key => Some("scroll"),
+    axis => RUi.Const(Ui.VerticalAxis()),
+    child => RUi.Const(
+      RUi.Flex{
+        key => Some("list"),
+        direction => RUi.Const(Ui.VerticalAxis()),
+        mainAxisSize => RUi.Const(RUi.MainMin()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Button{
+                key => Some("go"),
+                text => RUi.Const("Launch"),
+                onPress => Some(ctx ~> {
+                  pressed.set(ctx, pressed.unsafeGet(ctx) + 1);
+                  ctx.update()
+                }),
+              },
+              box(100.0, 260.0, Colors.gray(), Some("tall")),
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 100.0),
+    MockSupport(),
+    "aria-rt",
+  );
+  context.update();
+
+  // Export ARIA JSON and verify structure & fields.
+  jsonStr = pipe.semanticsAriaJson(context);
+  decoded = JSON.decode(jsonStr).expectMap();
+  T.expectEq(
+    decoded.get("ariaRole"),
+    JSON.String("region"),
+    "scroll area ariaRole",
+  );
+  chArr = decoded.get("children").expectVector();
+  T.expectEq(chArr.size(), 1, "button promoted past Flex");
+  btnObj = chArr[0].expectMap();
+  T.expectEq(btnObj.get("ariaRole"), JSON.String("button"), "button ariaRole");
+  T.expectEq(
+    btnObj.get("ariaLabel"),
+    JSON.String("Launch"),
+    "button ariaLabel",
+  );
+  T.expectEq(btnObj.get("tabIndex"), JSON.IntNumber(0), "button tabIndex");
+
+  btnPath = btnObj.get("id").expectString();
+  // Dispatch incoming ARIA press action -> runs Button reducer & fires onPress.
+  _ = pipe.dispatchAriaAction(
+    context,
+    `{"target":"${btnPath}","action":"press"}`,
+  );
+  T.expectEq(pressed.unsafeGet(context), 1, "ARIA press triggered button");
+
+  // Dispatch incoming ARIA focus action -> updates focus & ARIA JSON reflects it.
+  _ = pipe.dispatchAriaAction(
+    context,
+    `{"target":"${btnPath}","action":"focus"}`,
+  );
+  btnId = RUi.parseElementId(btnPath).fromSome();
+  T.expectEq(pipe.focused(context), Some(btnId), "ARIA focus moved focus");
+  focusedJson = JSON.decode(pipe.semanticsAriaJson(context))
+    .expectMap()
+    .get("children")
+    .expectVector()[0]
+    .expectMap();
+  T.expectEq(focusedJson.get("focused"), JSON.Bool(true), "focused in ARIA");
+
+  // Dispatch incoming ARIA scroll action on root scroll area.
+  _ = pipe.dispatchAriaAction(
+    context,
+    `{"target":"/","action":"scroll","dx":0,"dy":50}`,
+  );
+  T.expectEq(
+    pipe.statesHdl.unsafeGet(context, RUi.ElementId::root),
+    RUi.ScrollState(0.0, 50.0),
+    "ARIA scroll updated scroll state",
+  );
+}
+
+module end;
