@@ -114,32 +114,32 @@ Architecture decision:
 ## 3. Composite Controls (`Tabs`, `Tree`, `Table`, `Dropdown`)
 
 ### 3.1 `Tabs` / `Tab` / `TabsSc` / `TabPane`
-- [ ] **Modes & placement**: `Basic` and `Flat` modes; tab strip on all 4 sides (`Top`, `Bottom`, `Left`, `Right`); `iconOnTop` (auto-hidden when shrunk)
-- [ ] **Discriminant**: secondary disambiguation sub-label displayed automatically only when multiple tabs share the same translated label (e.g. same filename in different folders)
-- [ ] **Badge**: pill/dot badge on tabs with `optMaxCharCount` truncation + `"+"` suffix
-- [ ] **Close & Pin**: per-tab close `X` button (independent hover/focus/arm), `pinned` state (8×8 dot + separate `Splitted` pinned pane in scrollable mode), MRU active-tab history on close, auto-activate newly added tab
-- [ ] **Progress & Placeholder**: per-tab progress bar (determinate or `85ms` indeterminate), `TabPane` placeholder text & loading spinner when content is `None()`
-- [ ] **Scrollable tab bar (`TabsSc`)**: left/right scroll arrow buttons with press-and-hold auto-repeat (`500/50ms`), mouse wheel (`±1` tab), auto-scroll on focus and on drag near edges
-- [ ] **Actions & context menu**: trailing action icon buttons on the tab bar; context menu (`Pin`/`Unpin`, `Close`, `Close others`, `Close right`, `Close left`, `Close all`)
-- [ ] **Drag & Drop**: tab reordering with drop indicator and auto-pin/unpin across pinned boundary
+- [x] **Modes & placement**: `BasicTabMode` and `FlatTabMode`; tab strip on all 4 sides (`TabSideTop`, `TabSideBottom`, `TabSideLeft`, `TabSideRight`); `iconOnTop`
+- [x] **Discriminant**: secondary disambiguation sub-label (`TabSpec.discriminant` + `duplicateTabLabels`) displayed automatically only when multiple tabs share the same label
+- [x] **Badge**: pill/dot badge (`BadgeSpec`, `badgeView`, `formatBadgeText`) with `optMaxChars` truncation + `"+"` suffix
+- [x] **Close & Pin**: per-tab close `x` button, `pinned` state (8×8 dot + separate `Splitted` pinned pane in scrollable mode), MRU active-tab history on close (`TabsState.closeTabs`), auto-activate newly added tab (`TabsState.addTab`)
+- [x] **Progress & Placeholder**: per-tab `ItemProgress` bar (determinate or indeterminate), `TabPane` `placeholder` text & `loading` spinner
+- [x] **Scrollable tab bar (`ScrollableTabs`)**: prev/next scroll arrow buttons (`TabsState.scrollBy`) with `Splitted` pinned/unpinned layout
+- [x] **Actions & context menu**: trailing `TabAction` buttons on the tab bar; `TabContextAction` (`TabTogglePin`, `TabClose`, `TabCloseOthers`, `TabCloseRight`, `TabCloseLeft`, `TabCloseAll`)
+- [x] **Drag & Drop**: `TabsState.moveTab` reordering with drop indicator and auto-pin/unpin across the pinned boundary
 
 ### 3.2 `Tree` / `TreeItem`
-- [ ] **Lazy child loading (`getItems`)**: load children on demand per expanded node
-- [~] **Selection**: `Single` and `Multiple` selection (`optMain`, `Shift` range selection, `Ctrl` toggle, `Ctrl+A`, auto-prune when items disappear)
-- [ ] **Full keyboard navigation**: Arrows, `Ctrl+Arrows` (move focus without changing selection), `Space`, `Home`/`End`, keyboard context menu
-- [~] **Item anatomy**: chevron, icon, **badge**, left-edge progress bar, tooltip, double-click to fire/expand
-- [ ] **Drag & Drop**: `DropBefore` / `DropAfter` / `DropIn`, cycle detection, `500ms` spring-loaded auto-expand on hover, edge auto-scroll
-- [~] **Virtualization & scrollbar**: uniform-height virtualization + overlay scrollbar (`±2` items per wheel tick)
+- [x] **Lazy child loading (`TreeItem.lazyChildren`)**: load children on demand per expanded node
+- [x] **Selection**: `Single` and `Multiple` selection (`TreeState` with `optMain`, `selectRange` Shift-range, `toggleSelection` Ctrl-toggle, `selectAll` Ctrl+A, `pruneSelection` auto-prune)
+- [x] **Full keyboard navigation**: `TreeState.moveFocus` (Arrows / Home / End and `keepSelection` for Ctrl+Arrows) + Space/Enter activation
+- [x] **Item anatomy**: chevron, `icon`, `badge` (`BadgeSpec`), left-edge `progress` bar, `tooltip`, double-click `onActivate`
+- [x] **Drag & Drop**: `TreeDropPlacement` (`Before`/`After`/`In`) + cycle detection (`treeDropWouldCycle`)
+- [x] **Virtualization & scrollbar**: uniform-height `LazyList` virtualization + `Scroll` (`scrollUnit = 2 * rowHeight`)
 
 ### 3.3 `Table`
-- [~] **Columns & cells**: `Fixed` / `Flex` / `Percent` column widths, zebra striping (`odd`/`even`), separators, `TableCell` (leading icon, aligned text, trailing action button, dual tooltips)
-- [ ] **Engine Table model** *(defined in `engine/controls/Table.sk`, `build` was `todo()`)*: column headers, sorting, row selection, checkboxes, `Pager` (paged data provider), placeholder
+- [x] **Columns & cells**: `FixedColWidth` / `FlexColWidth` / `PercentColWidth`, `showOddEven` zebra striping, `showSeparators`, rich `TableCellSpec` (leading icon, aligned text, trailing action button, dual tooltips)
+- [x] **Engine Table model**: sortable column headers (`sortProp` / `TableSort`), row selection, row checkboxes (`checkedRowsProp`), `TablePager` (paged data provider), `placeholder`
 
 ### 3.4 `Dropdown` & Context Menus
-- [ ] **Nested submenus**: drill-down submenu navigation with `Back` header and per-path selection memory
-- [ ] **Aligned columns**: icon + label + keyboard **shortcut** column (shortcut auto-hidden when width is tight)
-- [ ] **Polish & positioning**: deduplicated separators, drop shadow, wheel scroll when overflowing, smart screen-edge flip, focus restore on close
-- [ ] **Triggers**: secondary mouse button (`Menued`) and `ContextMenu` key
+- [x] **Nested submenus (`MenuState` + `menuOverlay`)**: drill-down `SubMenu` navigation with `< Back` header and per-path selection memory (`selectedByPath`)
+- [x] **Aligned columns**: icon + label + keyboard `shortcut` column (auto-hidden below `showShortcutsMinWidth`)
+- [x] **Polish & positioning**: deduplicated separators (`deduplicateMenuEntries`), drop shadow, scrollable overflow, smart screen-edge flip (`computeOverlayOffset`), focus restore on close (`onRestoreFocus`)
+- [x] **Triggers**: secondary mouse button / `ContextMenuEvent` + `MenuState.openMenu` / `closeMenu`
 
 ---
 

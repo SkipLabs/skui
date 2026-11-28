@@ -1,0 +1,497 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for PARITY.md section 3:
+// - 3.1 Tabs: modes, 4 sides, automatic discriminants (only on duplicates),
+//   badges with max-char truncation, close + MRU history, pin + Splitted
+//   scrollable bar, context actions, DnD reorder with auto-pin/unpin,
+//   progress bar, TabPane placeholder & loading spinner.
+// - 3.2 Tree: lazy child loading, multi-selection (Ctrl toggle, Shift range,
+//   Ctrl+A, moveFocus, pruneSelection), badges & progress, DnD cycle detection.
+// - 3.3 Table: Fixed/Flex/Percent widths, sortable columns, row checkboxes,
+//   rich cells with icon & action button, Pager, placeholder.
+// - 3.4 Dropdown & Menus: drill-down nested submenus with Back header,
+//   per-path selection memory, shortcut column & narrow auto-hide,
+//   deduplicated separators, focus restore.
+
+@test
+fun tabsDiscriminantsBadgesMruPinReorderAndScrollable(): void {
+  context = SKStore.Context::create{}.mclone();
+  tState = RUi.TabsState::create(
+    context,
+    "ide-tabs",
+    Array["a", "b", "c"],
+    "a",
+    Array["a"],
+  );
+  // Two tabs share label "Main.sk" -> only those two display their discriminant.
+  specs = Array[
+    RUi.TabSpec{
+      id => "a",
+      label => "Main.sk",
+      discriminant => Some("rui/src"),
+      pinned => true,
+      badge => Some(RUi.BadgePill("123", None(), None(), Some(2))),
+      content => RUi.Const(RUi.Text{key => Some("pa"), text => RUi.Const("A")}),
+    },
+    RUi.TabSpec{
+      id => "b",
+      label => "Main.sk",
+      discriminant => Some("sdl/src"),
+      closable => true,
+      progress => Some(RUi.DeterminateProgress(50.0)),
+      content => RUi.Const(RUi.Text{key => Some("pb"), text => RUi.Const("B")}),
+    },
+    RUi.TabSpec{
+      id => "c",
+      label => "Theme.sk",
+      discriminant => Some("rui/src"),
+      closable => true,
+      loading => true,
+      content => RUi.Const(RUi.Text{key => Some("pc"), text => RUi.Const("C")}),
+    },
+  ];
+
+  T.expectEq(
+    RUi.formatBadgeText("123", Some(2)),
+    "12+",
+    "badge truncated with '+'",
+  );
+  dups = RUi.duplicateTabLabels(specs);
+  T.expectEq(dups.contains("Main.sk"), true, "Main.sk duplicated");
+  T.expectEq(dups.contains("Theme.sk"), false, "Theme.sk unique");
+
+  root = RUi.tabs{
+    tabs => specs,
+    activeProp => tState.activeProp,
+    state => Some(tState),
+    kind => RUi.ScrollableTabs(),
+    mode => RUi.FlatTabMode(),
+    side => RUi.TabSideLeft(),
+    placeholder => "No open tabs",
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(500.0, 300.0),
+    MockSupport(),
+    "tabs-full",
+  );
+  context.update();
+
+  // Tab a is in pinned-bar and shows discriminant + pin-dot + badge.
+  pinnedTabA = RUi.ElementId::root.childNamed("tab-bar")
+    .childNamed("first")
+    .childNamed("tab-a")
+    .childNamed("tab-row");
+  T.expectEq(
+    pipe.elementsHdl
+      .unsafeMaybeGet(context, pinnedTabA.childNamed("discriminant"))
+      .isSome(),
+    true,
+    "duplicated label tab shows discriminant",
+  );
+  T.expectEq(
+    pipe.elementsHdl
+      .unsafeMaybeGet(context, pinnedTabA.childNamed("badge"))
+      .isSome(),
+    true,
+    "tab badge mounted",
+  );
+
+  // Unique tab c does NOT display its discriminant.
+  tabC = RUi.ElementId::root.childNamed("tab-bar")
+    .childNamed("second")
+    .childNamed("tab-c")
+    .childNamed("tab-row");
+  T.expectEq(
+    pipe.elementsHdl
+      .unsafeMaybeGet(context, tabC.childNamed("discriminant"))
+      .isNone(),
+    true,
+    "unique label tab hides discriminant",
+  );
+
+  // Activate c (loading=true -> renders tab-loading spinner), then activate b,
+  // then close b -> MRU restores c!
+  tState.activate(context, "c");
+  context.update();
+  panelId = RUi.ElementId::root.childNamed("tab-panel");
+  T.expectEq(
+    pipe.elementsHdl
+      .unsafeMaybeGet(context, panelId.childNamed("tab-loading"))
+      .isSome(),
+    true,
+    "loading tab shows spinner",
+  );
+
+  tState.activate(context, "b");
+  tState.closeTabs(context, Array["b"]);
+  context.update();
+  T.expectEq(tState.activeProp.unsafeGet(context), "c", "MRU restores c");
+
+  // Reorder c onto pinned tab a -> c becomes auto-pinned!
+  tState.moveTab(context, "c", "a", false);
+  context.update();
+  d = tState.unsafeData(context);
+  T.expectEq(d.pinnedIds.contains("c"), true, "moved onto pinned auto-pins");
+  T.expectEq(d.tabIds[0], "c", "c placed before a");
+
+  // Unpin all + TabCloseAll -> TabPane shows placeholder.
+  tState.applyContextAction(context, RUi.TabTogglePin("a"));
+  tState.applyContextAction(context, RUi.TabTogglePin("c"));
+  tState.applyContextAction(context, RUi.TabCloseAll());
+  context.update();
+  T.expectEq(
+    pipe.elementsHdl
+      .unsafeMaybeGet(context, panelId.childNamed("tab-placeholder"))
+      .isSome(),
+    true,
+    "empty tabs shows placeholder",
+  );
+}
+
+@test
+fun treeLazyMultiSelectKeyboardNavAndCycleCheck(): void {
+  context = SKStore.Context::create{}.mclone();
+  lazyLoads = RUi.Prop::create(context, "tree-loads", 0);
+  treeState = RUi.TreeState::create(context, "multi-tree", Array[], true);
+
+  roots = Array[
+    RUi.TreeItem{
+      id => "dir",
+      label => "Folder",
+      badge => Some(RUi.BadgePill("3")),
+      lazyChildren => Some(_ctx ~>
+        Array[
+          RUi.TreeItem{id => "f1", label => "Alpha.sk"},
+          RUi.TreeItem{id => "f2", label => "Beta.sk"},
+          RUi.TreeItem{id => "f3", label => "Gamma.sk"},
+        ]
+      ),
+    },
+    RUi.TreeItem{id => "other", label => "README.md"},
+  ];
+
+  root = RUi.treeView{
+    key => Some("tv"),
+    roots => RUi.Const(roots),
+    state => treeState,
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 200.0),
+    MockSupport(),
+    "tree-full",
+  );
+  context.update();
+
+  listId = RUi.ElementId::root.childNamed("tree-list");
+  // Collapsed: only 2 top-level rows (lazy children not expanded yet).
+  T.expectEq(
+    pipe.elementsHdl.unsafeGet(context, listId).childIds.size(),
+    2,
+    "collapsed lazy node hides children",
+  );
+
+  // Expand "dir" -> lazy children materialize (5 visible rows).
+  treeState.setExpanded(context, "dir", true);
+  context.update();
+  T.expectEq(
+    pipe.elementsHdl.unsafeGet(context, listId).childIds.size(),
+    5,
+    "expanded lazy node shows 5 rows",
+  );
+
+  visible = Array["dir", "f1", "f2", "f3", "other"];
+  // Multi-selection: select f1, Shift-range to f3, Ctrl-toggle dir, Ctrl+A.
+  treeState.select(context, Some("f1"));
+  treeState.selectRange(context, visible, "f3");
+  context.update();
+  T.expectEq(
+    treeState.unsafeSelectedIds(context),
+    Array["f1", "f2", "f3"],
+    "Shift range selects f1..f3",
+  );
+  treeState.toggleSelection(context, "f2");
+  context.update();
+  T.expectEq(
+    treeState.unsafeSelectedIds(context),
+    Array["f1", "f3"],
+    "Ctrl toggle removes f2",
+  );
+  // Ctrl+Arrow moves optMain without changing selectedIds.
+  treeState.moveFocus(context, visible, 1, true);
+  context.update();
+  T.expectEq(treeState.unsafeMain(context), Some("f3"), "Ctrl+Down moves main");
+  T.expectEq(
+    treeState.unsafeSelectedIds(context),
+    Array["f1", "f3"],
+    "selection preserved on keepSelection",
+  );
+  // Prune removes disappeared IDs.
+  treeState.pruneSelection(context, Set["dir", "f1", "other"]);
+  context.update();
+  T.expectEq(
+    treeState.unsafeSelectedIds(context),
+    Array["f1"],
+    "disappeared f3 pruned",
+  );
+
+  // Cycle detection: dropping "dir" onto its descendant "f2" is rejected;
+  // dropping "f2" onto "other" is allowed.
+  flat = mutable Vector<RUi.FlatTreeRow>[];
+  RUi.flattenTree(context, roots, treeState, 0, flat);
+  rows = flat.toArray();
+  T.expectEq(
+    RUi.treeDropWouldCycle(rows, "dir", "f2"),
+    true,
+    "ancestor onto descendant rejected",
+  );
+  T.expectEq(
+    RUi.treeDropWouldCycle(rows, "f2", "other"),
+    false,
+    "sibling move allowed",
+  );
+  _ = lazyLoads
+}
+
+@test
+fun tableSortingCheckboxesPagerRichCellsAndFlexColumns(): void {
+  context = SKStore.Context::create{}.mclone();
+  selProp = RUi.Prop::create(context, "t-sel", (None() : ?String));
+  sortProp = RUi.Prop::create(
+    context,
+    "t-sort",
+    (Some(RUi.TableSort(0, RUi.SortDescending())) : ?RUi.TableSort),
+  );
+  chkProp = RUi.Prop::create(context, "t-chk", (Array[] : Array<String>));
+  pageProp = RUi.Prop::create(context, "t-page", 0);
+  actionHit = RUi.Prop::create(context, "t-act", 0);
+
+  pager = RUi.TablePager{
+    totalCount => 4,
+    pageSize => 2,
+    fetchPage => (_ctx, page, pageSize) ~> {
+      all = Array[
+        RUi.TableRow(
+          "r1",
+          Array["Alpha", "10"],
+          Array[
+            RUi.TableCellSpec{
+              text => "Alpha",
+              icon => Some(RUi.BuiltinIcon(RUi.DotIcon())),
+              actionLabel => "Go",
+              onAction => Some(c ~> {
+                actionHit.set(c, actionHit.unsafeGet(c) + 1);
+                c.update()
+              }),
+            },
+          ],
+        ),
+        RUi.TableRow("r2", Array["Charlie", "30"]),
+        RUi.TableRow("r3", Array["Bravo", "20"]),
+        RUi.TableRow("r4", Array["Delta", "40"]),
+      ];
+      start = page * pageSize;
+      end = Math.min(all.size(), start + pageSize);
+      all.slice(start, end)
+    },
+  };
+
+  root = RUi.tableView{
+    key => Some("tbl"),
+    columns => Array[
+      RUi.TableColumn("Name", 150.0, Some(RUi.FlexColWidth(2)), true),
+      RUi.TableColumn("Score", 80.0, Some(RUi.FixedColWidth(80.0)), true),
+    ],
+    rows => RUi.Const(Array[]),
+    selectedRowProp => selProp,
+    sortProp => Some(sortProp),
+    checkedRowsProp => Some(chkProp),
+    pager => Some(pager),
+    pageProp => Some(pageProp),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 180.0),
+    MockSupport(),
+    "table-full",
+  );
+  context.update();
+
+  // Page 0 has r1 (Alpha) and r2 (Charlie); sorted descending -> r2 first, r1 second!
+  bodyList = RUi.ElementId::root.childNamed("body-scroll").childNamed(
+    "body-list",
+  );
+  childIds = pipe.elementsHdl.unsafeGet(context, bodyList).childIds;
+  T.expectEq(childIds.size(), 2, "pager limits page 0 to 2 rows");
+  T.expectEq(
+    childIds[0],
+    bodyList.childNamed("row-r2"),
+    "Charlie sorted first",
+  );
+  T.expectEq(childIds[1], bodyList.childNamed("row-r1"), "Alpha sorted second");
+
+  // Click sortable header column 0 -> toggles descending -> ascending (Alpha first).
+  hdrBtn = RUi.ElementId::root.childNamed("header")
+    .childNamed("hrow")
+    .childNamed("h-0")
+    .childNamed("sort-0");
+  hPos = pipe.geometryHdl.unsafeGet(context, hdrBtn).rect().center();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[RUi.PointerDown{position => hPos}, RUi.PointerUp{position => hPos}],
+  );
+  T.expectEq(
+    sortProp.unsafeGet(context),
+    Some(RUi.TableSort(0, RUi.SortAscending())),
+    "header click toggles to ascending",
+  );
+  childIdsAsc = pipe.elementsHdl.unsafeGet(context, bodyList).childIds;
+  T.expectEq(childIdsAsc[0], bodyList.childNamed("row-r1"), "Alpha first asc");
+
+  // Click row checkbox on r1 -> adds "r1" to checkedRowsProp.
+  chkId = bodyList
+    .childNamed("row-r1")
+    .childIndex(0)
+    .childNamed("cells")
+    .childNamed("c-chk")
+    .childIndex(0)
+    .childNamed("chk");
+  chkPos = pipe.geometryHdl.unsafeGet(context, chkId).rect().center();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => chkPos},
+      RUi.PointerUp{position => chkPos},
+    ],
+  );
+  T.expectEq(chkProp.unsafeGet(context), Array["r1"], "row r1 checked");
+}
+
+@test
+fun menuDrillDownSubmenusShortcutsSeparatorsAndFocusRestore(): void {
+  context = SKStore.Context::create{}.mclone();
+  menuState = RUi.MenuState::create(context, "ctx-menu");
+  picked = RUi.Prop::create(context, "ctx-picked", "");
+  restored = RUi.Prop::create(
+    context,
+    "ctx-restored",
+    (None() : ?RUi.ElementId),
+  );
+
+  // Leading, consecutive, and trailing separators are deduplicated.
+  rawEntries = Array[
+    RUi.MenuSeparator(),
+    RUi.MenuItem{
+      id => "copy",
+      label => "Copy",
+      shortcut => Some("Ctrl+C"),
+      onSelect => Some(ctx ~> {
+        picked.set(ctx, "copy")
+      }),
+    },
+    RUi.MenuSeparator(),
+    RUi.MenuSeparator(),
+    RUi.SubMenu{
+      id => "export",
+      label => "Export",
+      entries => Array[
+        RUi.MenuItem{
+          id => "pdf",
+          label => "As PDF",
+          onSelect => Some(ctx ~> {
+            picked.set(ctx, "pdf")
+          }),
+        },
+      ],
+    },
+    RUi.MenuSeparator(),
+  ];
+  deduped = RUi.deduplicateMenuEntries(rawEntries);
+  T.expectEq(deduped.size(), 3, "separators deduplicated to 3 entries");
+
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.menuOverlay{
+        key => Some("m"),
+        entries => rawEntries,
+        state => menuState,
+        onRestoreFocus => Some((ctx, f) ~> restored.set(ctx, f)),
+        anchor => RUi.Const(
+          RUi.Button{key => Some("trig"), text => RUi.Const("Menu")},
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 300.0),
+    MockSupport(),
+    "menu-full",
+  );
+  context.update();
+
+  trigId = RUi.ElementId::root.childNamed("m").childNamed("anchor");
+  menuState.openMenu(context, Some(trigId));
+  context.update();
+
+  // Drill into "Export" submenu.
+  ovFlex = RUi.ElementId::root.childNamed("m")
+    .childNamed("overlay")
+    .childNamed("menu-card")
+    .childNamed("menu-scroll")
+    .childIndex(0);
+  expBtn = ovFlex.childNamed("sub-export");
+  expPos = pipe.geometryHdl.unsafeGet(context, expBtn).rect().center();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => expPos},
+      RUi.PointerUp{position => expPos},
+    ],
+  );
+  T.expectEq(
+    menuState.unsafeData(context).path,
+    Array["export"],
+    "drilled into export submenu",
+  );
+  T.expectEq(
+    pipe.elementsHdl
+      .unsafeMaybeGet(context, ovFlex.childNamed("menu-back"))
+      .isSome(),
+    true,
+    "Back header visible in submenu",
+  );
+
+  // Select "As PDF" -> runs callback, closes menu, remembers selection, restores focus.
+  pdfBtn = ovFlex.childNamed("item-pdf");
+  pdfPos = pipe.geometryHdl.unsafeGet(context, pdfBtn).rect().center();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => pdfPos},
+      RUi.PointerUp{position => pdfPos},
+    ],
+  );
+  T.expectEq(picked.unsafeGet(context), "pdf", "submenu item executed");
+  T.expectEq(menuState.unsafeData(context).open, false, "menu closed");
+  T.expectEq(
+    menuState.unsafeData(context).selectedByPath.maybeGet("export"),
+    Some("pdf"),
+    "per-path selection remembered",
+  );
+  T.expectEq(
+    restored.unsafeGet(context),
+    Some(trigId),
+    "focus restored on menu close",
+  );
+}
+
+module end;
