@@ -167,6 +167,9 @@ class Theme(
       SkinKey("label") => DefaultLabelSkin(),
       SkinKey("button") => DefaultButtonSkin(),
       SkinKey("toggle") => DefaultToggleSkin(),
+      SkinKey("slider") => DefaultSliderSkin(),
+      SkinKey("input") => DefaultInputSkin(),
+      SkinKey("text-editor") => DefaultTextEditorSkin(),
       SkinKey("surface") => DefaultSurfaceSkin(),
     ];
     Theme(tokens, skins)
@@ -261,6 +264,9 @@ fun nodeSkinKey(context: mutable SKStore.Context, node: Node): ?SkinKey {
   | Label{variant} -> Some(SkinKey("label", variant.get(context)))
   | Button{variant} -> Some(SkinKey("button", variant.get(context)))
   | Toggle{variant} -> Some(SkinKey("toggle", variant.get(context)))
+  | Slider{variant} -> Some(SkinKey("slider", variant.get(context)))
+  | Input{variant} -> Some(SkinKey("input", variant.get(context)))
+  | TextEditor{variant} -> Some(SkinKey("text-editor", variant.get(context)))
   | Surface _ -> Some(SkinKey("surface"))
   | Flex _
   | Stack _
@@ -843,6 +849,350 @@ class DefaultToggleSkin() extends Skin {
       )) {
         out.push(d)
       }
+    };
+    out.toArray()
+  }
+}
+
+class DefaultSliderSkin() extends Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: Node,
+    theme: Theme,
+  ): ResolvedStyle {
+    ResolvedStyle{
+      color => theme.color(ThemeTokens::accentColor),
+      background => Some(theme.color(ThemeTokens::borderColor)),
+      minSize => Geometry.Size(160.0, 26.0),
+      cornerRadius => 3.0,
+    }
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    style: ResolvedStyle,
+    state: ElementState,
+    interaction: InteractionState,
+    theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    sld = node as Slider _;
+    minVal = sld.min.get(pctx.context);
+    maxVal = Math.max(minVal, sld.max.get(pctx.context));
+    curVal = resolveSliderValue(pctx.context, sld.value, state, minVal, maxVal);
+    t = if (maxVal > minVal) {
+      Math.clamp((curVal - minVal) / (maxVal - minVal), 0.0, 1.0)
+    } else {
+      0.0
+    };
+    pad = 10.0;
+    trackH = 6.0;
+    trackW = Math.max(1.0, size.width - 2.0 * pad);
+    trackY = (size.height - trackH) * 0.5;
+    fillW = trackW * t;
+    accent = if (interaction.disabled) {
+      theme.color(ThemeTokens::disabledColor)
+    } else {
+      style.color
+    };
+    trackBg = style.background.default(theme.color(ThemeTokens::borderColor));
+    thumbR = if (interaction.pressed || interaction.hovered) 9.0 else 8.0;
+    thumbX = pad + fillW - thumbR;
+    thumbY = size.height * 0.5 - thumbR;
+
+    out = mutable Vector<Ui.Drawable>[
+      pctx.support.roundedRectangle(
+        Geometry.Offset(pad, trackY),
+        Geometry.Size(trackW, trackH),
+        trackBg,
+        trackH * 0.5,
+        1.5,
+      ),
+    ];
+    if (fillW > 0.5) {
+      out.push(
+        pctx.support.roundedRectangle(
+          Geometry.Offset(pad, trackY),
+          Geometry.Size(fillW, trackH),
+          accent,
+          trackH * 0.5,
+          1.5,
+        ),
+      )
+    };
+    if (interaction.focused && !interaction.disabled) {
+      out.push(
+        pctx.support.ellipse(
+          Geometry.Offset(thumbX - 3.0, thumbY - 3.0),
+          Geometry.Size((thumbR + 3.0) * 2.0, (thumbR + 3.0) * 2.0),
+          theme.color(ThemeTokens::focusRingColor),
+        ),
+      )
+    };
+    out.push(
+      pctx.support.ellipse(
+        Geometry.Offset(thumbX, thumbY),
+        Geometry.Size(thumbR * 2.0, thumbR * 2.0),
+        accent,
+      ),
+    );
+    out.toArray()
+  }
+}
+
+class DefaultInputSkin() extends Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: Node,
+    theme: Theme,
+  ): ResolvedStyle {
+    ResolvedStyle{
+      color => theme.color(ThemeTokens::textColor),
+      background => Some(theme.color(ThemeTokens::surfaceColor)),
+      border => Some(Ui.Border(theme.color(ThemeTokens::borderColor), 1.0)),
+      cornerRadius => 6.0,
+      padding => Geometry.Insets::fromLTRB(10.0, 7.0, 10.0, 7.0),
+      minSize => Geometry.Size(180.0, 34.0),
+      font => Some(theme.font(ThemeTokens::bodyFont)),
+      lineHeightFactor => theme.float(ThemeTokens::lineHeightFactor, 1.2),
+    }
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    style: ResolvedStyle,
+    state: ElementState,
+    interaction: InteractionState,
+    theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    inp = node as Input _;
+    textStr = resolveInputText(pctx.context, inp.text, state);
+    placeholder = inp.placeholder.get(pctx.context);
+    spec = style.font.default(FontSpec{family => "sans", size => 14.0});
+    border = if (interaction.focused && !interaction.disabled) {
+      Some(Ui.Border(theme.color(ThemeTokens::focusRingColor), 2.0))
+    } else {
+      style.border
+    };
+    out = mutable Vector<Ui.Drawable>[
+      pctx.support.roundedRectangle(
+        Geometry.Offset::zero,
+        size,
+        style.background.default(Colors.white()),
+        style.cornerRadius,
+        2.0,
+        border,
+      ),
+    ];
+
+    (caret, anchor) = state match {
+    | InputState(_, c, a) ->
+      len = textStr.length();
+      (Math.clamp(c, 0, len), Math.clamp(a, 0, len))
+    | _ ->
+      len = textStr.length();
+      (len, len)
+    };
+
+    chars = textStr.chars().collect(Array);
+    innerH = Math.max(0.0, size.height - style.padding.vertical());
+    lineSz = pctx.fonts.measureText(
+      pctx.context,
+      if (textStr.isEmpty()) "A" else textStr,
+      spec,
+      style.lineHeightFactor,
+    );
+    ty = style.padding.top + (innerH - lineSz.height) * 0.5;
+
+    // Selection highlight when focused.
+    if (interaction.focused && caret != anchor) {
+      s0 = Math.min(caret, anchor);
+      s1 = Math.max(caret, anchor);
+      x0 =
+        style.padding.left +
+        pctx.fonts.measureText(
+          pctx.context,
+          String::fromChars(chars.slice(0, s0)),
+          spec,
+          style.lineHeightFactor,
+        ).width;
+      x1 =
+        style.padding.left +
+        pctx.fonts.measureText(
+          pctx.context,
+          String::fromChars(chars.slice(0, s1)),
+          spec,
+          style.lineHeightFactor,
+        ).width;
+      accent = theme.color(ThemeTokens::accentColor);
+      out.push(
+        pctx.support.rectangle(
+          Geometry.Offset(x0, ty),
+          Geometry.Size(Math.max(2.0, x1 - x0), lineSz.height),
+          accent.withAlpha(0.28),
+        ),
+      )
+    };
+
+    if (!textStr.isEmpty()) {
+      fg = if (interaction.disabled) {
+        theme.color(ThemeTokens::disabledColor)
+      } else {
+        style.color
+      };
+      for (d in pctx.fonts.paintText(
+        pctx.context,
+        pctx.support,
+        textStr,
+        spec,
+        fg,
+        Geometry.Offset(style.padding.left, ty),
+        style.lineHeightFactor,
+      )) {
+        out.push(d)
+      }
+    } else if (!placeholder.isEmpty()) {
+      for (d in pctx.fonts.paintText(
+        pctx.context,
+        pctx.support,
+        placeholder,
+        spec,
+        theme.color(ThemeTokens::mutedTextColor),
+        Geometry.Offset(style.padding.left, ty),
+        style.lineHeightFactor,
+      )) {
+        out.push(d)
+      }
+    };
+
+    // Caret bar when focused.
+    if (interaction.focused && !interaction.disabled) {
+      caretX =
+        style.padding.left +
+        pctx.fonts.measureText(
+          pctx.context,
+          String::fromChars(chars.slice(0, caret)),
+          spec,
+          style.lineHeightFactor,
+        ).width;
+      out.push(
+        pctx.support.rectangle(
+          Geometry.Offset(caretX, ty),
+          Geometry.Size(1.5, lineSz.height),
+          theme.color(ThemeTokens::accentColor),
+        ),
+      )
+    };
+
+    out.toArray()
+  }
+}
+
+class DefaultTextEditorSkin() extends Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: Node,
+    theme: Theme,
+  ): ResolvedStyle {
+    ResolvedStyle{
+      color => theme.color(ThemeTokens::textColor),
+      background => Some(theme.color(ThemeTokens::surfaceColor)),
+      border => Some(Ui.Border(theme.color(ThemeTokens::borderColor), 1.0)),
+      cornerRadius => 8.0,
+      padding => Geometry.Insets::fromLTRB(12.0, 10.0, 12.0, 10.0),
+      minSize => Geometry.Size(260.0, 110.0),
+      font => Some(theme.font(ThemeTokens::bodyFont)),
+      lineHeightFactor => theme.float(ThemeTokens::lineHeightFactor, 1.2),
+    }
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    style: ResolvedStyle,
+    state: ElementState,
+    interaction: InteractionState,
+    theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    ed = node as TextEditor _;
+    lineH = ed.lineHeight.get(pctx.context);
+    spec = style.font.default(FontSpec{family => "sans", size => 14.0});
+    border = if (interaction.focused && !interaction.disabled) {
+      Some(Ui.Border(theme.color(ThemeTokens::focusRingColor), 2.0))
+    } else {
+      style.border
+    };
+    out = mutable Vector<Ui.Drawable>[
+      pctx.support.roundedRectangle(
+        Geometry.Offset::zero,
+        size,
+        style.background.default(Colors.white()),
+        style.cornerRadius,
+        2.0,
+        border,
+      ),
+    ];
+
+    (caretLine, caretCol) = state match {
+    | EditorState(l, c) -> (l, c)
+    | _ -> (0, 0)
+    };
+    fg = if (interaction.disabled) {
+      theme.color(ThemeTokens::disabledColor)
+    } else {
+      style.color
+    };
+    ids = ed.buffer.lineIds(pctx.context);
+    y = style.padding.top;
+    for (i in Range(0, ids.size())) {
+      if (y > size.height) break void;
+      lineStr = ed.buffer.lineById(pctx.context, ids[i]);
+      if (interaction.focused && i == caretLine) {
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(4.0, y),
+            Geometry.Size(Math.max(0.0, size.width - 8.0), lineH),
+            theme.color(ThemeTokens::accentColor).withAlpha(0.08),
+          ),
+        )
+      };
+      if (!lineStr.isEmpty()) {
+        for (d in pctx.fonts.paintText(
+          pctx.context,
+          pctx.support,
+          lineStr,
+          spec,
+          fg,
+          Geometry.Offset(style.padding.left, y + 2.0),
+          style.lineHeightFactor,
+        )) {
+          out.push(d)
+        }
+      };
+      if (interaction.focused && !interaction.disabled && i == caretLine) {
+        chars = lineStr.chars().collect(Array);
+        c = Math.clamp(caretCol, 0, chars.size());
+        caretX =
+          style.padding.left +
+          pctx.fonts.measureText(
+            pctx.context,
+            String::fromChars(chars.slice(0, c)),
+            spec,
+            style.lineHeightFactor,
+          ).width;
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(caretX, y + 2.0),
+            Geometry.Size(1.5, Math.max(12.0, lineH - 4.0)),
+            theme.color(ThemeTokens::accentColor),
+          ),
+        )
+      };
+      !y = y + lineH
     };
     out.toArray()
   }

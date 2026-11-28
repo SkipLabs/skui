@@ -127,6 +127,10 @@ fun computeLayout(
     layoutButton(context, node, element, constraints, layouter)
   | node @ Toggle _ ->
     layoutToggle(context, node, element, constraints, layouter)
+  | Slider _ -> layoutMinStyled(context, element, constraints, layouter)
+  | Input _ -> layoutMinStyled(context, element, constraints, layouter)
+  | node @ TextEditor _ ->
+    layoutTextEditor(context, node, element, constraints, layouter)
   | Component _ ->
     invariant_violation("RUi: Component must be expanded before layout")
   }
@@ -263,6 +267,32 @@ fun layoutToggle(
   );
   padded = style.padding.inflateSize(inner).max(style.minSize);
   LayoutResult(constraints.constrain(padded))
+}
+
+fun layoutMinStyled(
+  context: mutable SKStore.Context,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  style = layouter.style(context, element.id);
+  LayoutResult(constraints.constrain(style.minSize))
+}
+
+fun layoutTextEditor(
+  context: mutable SKStore.Context,
+  node: TextEditor,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  style = layouter.style(context, element.id);
+  lineH = node.lineHeight.get(context);
+  linesH = Math.max(1, node.buffer.lineCount(context)).toFloat() * lineH;
+  preferred = style.padding
+    .inflateSize(Geometry.Size(style.minSize.width, linesH))
+    .max(style.minSize);
+  LayoutResult(constraints.constrain(preferred))
 }
 
 fun layoutPassthrough(

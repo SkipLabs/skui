@@ -383,7 +383,10 @@ fun paintElement(
 fun isInteractiveNode(node: Node): Bool {
   node match {
   | Button _
-  | Toggle _ ->
+  | Toggle _
+  | Slider _
+  | Input _
+  | TextEditor _ ->
     true
   | _ -> false
   }
@@ -394,6 +397,9 @@ fun isNodeDisabled(context: mutable SKStore.Context, node: Node): Bool {
   node match {
   | Button{enabled} -> !enabled.get(context)
   | Toggle{enabled} -> !enabled.get(context)
+  | Slider{enabled} -> !enabled.get(context)
+  | Input{enabled} -> !enabled.get(context)
+  | TextEditor{enabled} -> !enabled.get(context)
   | _ -> false
   }
 }
@@ -403,7 +409,10 @@ fun isStatePressed(state: ElementState): Bool {
   state match {
   | ButtonState(armed) -> armed
   | ToggleState(armed, _) -> armed
+  | SliderState(dragging, _) -> dragging
   | ScrollState _
+  | InputState _
+  | EditorState _
   | EmptyState() ->
     false
   }
@@ -895,7 +904,6 @@ class Pipeline private (
     pointerChanged = false;
     focusChanged = false;
     pendingStates = mutable Map<ElementId, ElementState>[];
-    propWrites = mutable Vector<mutable SKStore.Context ~> void>[];
     postNotify = mutable Vector<mutable SKStore.Context ~> void>[];
     hostEffects = mutable Vector<Effect>[];
 
@@ -917,7 +925,11 @@ class Pipeline private (
             !curFocus = target;
             !focusChanged = true
           }
-        | WriteProp(fn) -> propWrites.push(fn)
+        | WriteProp(fn) ->
+          // Apply immediately to the input dir (no context.update yet) so
+          // subsequent events in the same batch see the updated Prop/Buffer
+          // values via unsafeGet; a single context.update() commits the batch.
+          fn(context)
         | Notify(fn) -> postNotify.push(fn)
         | ScheduleTimer _ -> hostEffects.push(eff)
         }
@@ -1002,7 +1014,8 @@ class Pipeline private (
         | None() -> Array[]
         }
       | KeyDown _
-      | KeyUp _ ->
+      | KeyUp _
+      | TextInput _ ->
         curFocus match {
         | Some(fid) -> this.routeToRoot(fid)
         | None() -> Array[]
@@ -1060,9 +1073,6 @@ class Pipeline private (
     for (kv in pendingStates.items()) {
       (id, st) = kv;
       writeValue(context, this.statesHdl, id, st)
-    };
-    for (fn in propWrites) {
-      fn(context)
     };
     context.update();
 

@@ -1,0 +1,239 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+@test
+fun sliderDragKeyboardStepAndA11y(): void {
+  context = SKStore.Context::create{}.mclone();
+  volProp = RUi.Prop::create(context, "volume", 20.0);
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("wrap"),
+        constraints => RUi.Const(RUi.BoxConstraints::tight(220.0, 26.0)),
+        child => RUi.Const(
+          RUi.Slider{
+            key => Some("vol"),
+            label => RUi.Const("Volume"),
+            value => RUi.Bound(volProp),
+            valueProp => Some(volProp),
+            min => RUi.Const(0.0),
+            max => RUi.Const(100.0),
+            step => RUi.Const(Some(5.0)),
+          },
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 100.0),
+    MockSupport(),
+    "slider-test",
+  );
+  context.update();
+
+  sldId = RUi.ElementId::root.childNamed("wrap").childNamed("vol");
+  // Track spans x in [10, 210] (width 200). Clicking at x=110 -> t=0.5 -> 50.0.
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerDown{position => Geometry.Offset(110.0, 13.0)},
+  );
+  T.expectEq(volProp.unsafeGet(context), 50.0, "click midpoint -> 50");
+  T.expectEq(pipe.focused(context), Some(sldId), "slider focused on press");
+
+  // Drag past 75% (x=162 -> t=0.76 -> snapped to step 5 -> 75.0), then release.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerMove{position => Geometry.Offset(162.0, 13.0)},
+      RUi.PointerUp{position => Geometry.Offset(162.0, 13.0)},
+    ],
+  );
+  T.expectEq(volProp.unsafeGet(context), 75.0, "drag snapped to 75");
+
+  // Keyboard arrows step by 5, Home/End jump to bounds.
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyArrowRight()});
+  T.expectEq(volProp.unsafeGet(context), 80.0, "ArrowRight +5");
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyArrowLeft()});
+  T.expectEq(volProp.unsafeGet(context), 75.0, "ArrowLeft -5");
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyEnd()});
+  T.expectEq(volProp.unsafeGet(context), 100.0, "End -> max");
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyHome()});
+  T.expectEq(volProp.unsafeGet(context), 0.0, "Home -> min");
+
+  // Accessibility ActionIncrement increases by step.
+  _ = pipe.dispatch(
+    context,
+    RUi.SemanticsEvent{target => sldId, action => RUi.ActionIncrement()},
+  );
+  T.expectEq(volProp.unsafeGet(context), 5.0, "a11y increment");
+  T.expectEq(
+    pipe.semanticsHdl.unsafeGet(context, sldId).role,
+    RUi.RoleSlider(),
+    "slider role",
+  );
+}
+
+@test
+fun inputTypingSelectionSubmitAndAriaSetValue(): void {
+  context = SKStore.Context::create{}.mclone();
+  nameProp = RUi.Prop::create(context, "input-name", "Hi");
+  submitted = RUi.Prop::create(context, "input-submitted", "");
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Input{
+        key => Some("name"),
+        label => RUi.Const("Name"),
+        text => RUi.Bound(nameProp),
+        textProp => Some(nameProp),
+        onSubmit => Some((ctx, v) ~> {
+          submitted.set(ctx, v);
+          ctx.update()
+        }),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 100.0),
+    MockSupport(),
+    "input-test",
+  );
+  context.update();
+
+  inpId = RUi.ElementId::root.childNamed("name");
+  r = pipe.geometryHdl.unsafeGet(context, inpId).rect();
+
+  // Focus via click, type " there", then Backspace, then Enter.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => r.center()},
+      RUi.TextInput{text => " there!"},
+      RUi.KeyDown{key => RUi.KeyBackspace()},
+      RUi.KeyDown{key => RUi.KeyEnter()},
+    ],
+  );
+  T.expectEq(nameProp.unsafeGet(context), "Hi there", "typed & backspaced");
+  T.expectEq(submitted.unsafeGet(context), "Hi there", "onSubmit fired");
+
+  // Select all (Ctrl+A) and replace with "Ok".
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.KeyDown{
+        key => RUi.KeyChar('a'),
+        modifiers => RUi.Modifiers{ctrl => true},
+      },
+      RUi.TextInput{text => "Ok"},
+    ],
+  );
+  T.expectEq(nameProp.unsafeGet(context), "Ok", "select-all replace");
+
+  // Shift+Left selects 'k', Delete removes it.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.KeyDown{
+        key => RUi.KeyArrowLeft(),
+        modifiers => RUi.Modifiers{shift => true},
+      },
+      RUi.KeyDown{key => RUi.KeyDelete()},
+    ],
+  );
+  T.expectEq(nameProp.unsafeGet(context), "O", "selection delete");
+
+  // ARIA set-value replaces input text.
+  _ = pipe.dispatchAriaAction(
+    context,
+    `{"target":"${inpId}","action":"set-value","value":"Daniel"}`,
+  );
+  T.expectEq(nameProp.unsafeGet(context), "Daniel", "ARIA set-value");
+}
+
+@test
+fun textBufferAndEditorUpdateOnlyEditedLineKey(): void {
+  context = SKStore.Context::create{}.mclone();
+  buf = RUi.TextBuffer::create(context, "doc", "line0\nline1\nline2");
+
+  // Stamp each line key with the tick it was last recomputed.
+  lineTickHdl = buf.linesHdl.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("ed-test", "line-tick"),
+    (context, writer, key, _values) ~> {
+      writer.set(key, SKStore.IntFile(context.getTick().value))
+    },
+  );
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.TextEditor{
+        key => Some("ed"),
+        buffer => buf,
+        label => RUi.Const("Code"),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 200.0),
+    MockSupport(),
+    "ed-test",
+  );
+  context.update();
+
+  edId = RUi.ElementId::root.childNamed("ed");
+  t0Before = lineTickHdl.unsafeGet(context, SKStore.IID(0)).value;
+  t2Before = lineTickHdl.unsafeGet(context, SKStore.IID(2)).value;
+
+  // Focus editor, move down to line 1, End, and insert "!" on line 1.
+  r = pipe.geometryHdl.unsafeGet(context, edId).rect();
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => r.center()},
+      RUi.KeyDown{key => RUi.KeyArrowDown()},
+      RUi.KeyDown{key => RUi.KeyEnd()},
+      RUi.TextInput{text => "!"},
+    ],
+  );
+  T.expectEq(buf.unsafeText(context), "line0\nline1!\nline2", "line1 edited");
+  // Lines 0 and 2 were NOT rewritten in SKStore!
+  T.expectEq(
+    lineTickHdl.unsafeGet(context, SKStore.IID(0)).value,
+    t0Before,
+    "line 0 untouched",
+  );
+  T.expectEq(
+    lineTickHdl.unsafeGet(context, SKStore.IID(2)).value,
+    t2Before,
+    "line 2 untouched",
+  );
+
+  // Press Enter to split line 1, type "mid", then Backspace across newline.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[RUi.KeyDown{key => RUi.KeyEnter()}, RUi.TextInput{text => "mid"}],
+  );
+  T.expectEq(buf.unsafeLineCount(context), 4, "4 lines after Enter");
+  T.expectEq(buf.unsafeLineAt(context, 2), "mid", "new line content");
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.KeyDown{key => RUi.KeyHome()},
+      RUi.KeyDown{key => RUi.KeyBackspace()},
+    ],
+  );
+  T.expectEq(buf.unsafeLineCount(context), 3, "3 lines after join");
+  T.expectEq(buf.unsafeLineAt(context, 1), "line1!mid", "lines joined");
+}
+
+module end;

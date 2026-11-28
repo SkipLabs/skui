@@ -17,6 +17,12 @@ fun defaultElementState(
   | Button _ -> ButtonState(false)
   | Toggle{checked} -> ToggleState(false, checked.unsafeGet(context))
   | Scroll _ -> ScrollState(0.0, 0.0)
+  | Slider{value} -> SliderState(false, value.unsafeGet(context))
+  | Input{text} ->
+    s = text.unsafeGet(context);
+    len = s.length();
+    InputState(s, len, len)
+  | TextEditor _ -> EditorState(0, 0)
   | _ -> EmptyState()
   }
 }
@@ -34,6 +40,10 @@ fun reduceElement(
   | tgl @ Toggle _ -> reduceToggle(context, element.id, tgl, rect, state, event)
   | scr @ Scroll _ ->
     reduceScroll(context, scr, rect, optContentSize, state, event)
+  | sld @ Slider _ -> reduceSlider(context, element.id, sld, rect, state, event)
+  | inp @ Input _ -> reduceInput(context, element.id, inp, rect, state, event)
+  | ed @ TextEditor _ ->
+    reduceTextEditor(context, element.id, ed, rect, state, event)
   | _ -> Reduced::ignored(state)
   }
 }
@@ -208,6 +218,395 @@ private fun reduceToggle(
       Reduced(st, true, false, false, Array[(SetFocus(Some(id)) : Effect)])
     | _ -> Reduced::ignored(st)
     }
+  | _ -> Reduced::ignored(st)
+  }
+}
+
+private fun snapSliderValue(
+  raw: Float,
+  minVal: Float,
+  maxVal: Float,
+  optStep: ?Float,
+): Float {
+  clamped = Math.clamp(raw, minVal, Math.max(minVal, maxVal));
+  optStep match {
+  | Some(step) if (step > 0.0) ->
+    steps = Math.round((clamped - minVal) / step);
+    Math.clamp(minVal + steps * step, minVal, Math.max(minVal, maxVal))
+  | _ -> clamped
+  }
+}
+
+private fun reduceSlider(
+  context: readonly SKStore.Context,
+  id: ElementId,
+  sld: Slider,
+  rect: Geometry.Rect,
+  rawState: ElementState,
+  event: Event,
+): Reduced {
+  minVal = sld.min.unsafeGet(context);
+  maxVal = Math.max(minVal, sld.max.unsafeGet(context));
+  optStep = sld.step.unsafeGet(context);
+  curVal = unsafeResolveSliderValue(
+    context,
+    sld.value,
+    rawState,
+    minVal,
+    maxVal,
+  );
+  st = rawState match {
+  | s @ SliderState _ -> SliderState(s.dragging, curVal)
+  | _ -> SliderState(false, curVal)
+  };
+  if (!sld.enabled.unsafeGet(context)) {
+    return Reduced(SliderState(false, curVal), false, false, st.dragging)
+  };
+  valueFromX = (x: Float) -> {
+    pad = 10.0;
+    trackW = Math.max(1.0, rect.width() - 2.0 * pad);
+    t = Math.clamp((x - (rect.left + pad)) / trackW, 0.0, 1.0);
+    snapSliderValue(minVal + t * (maxVal - minVal), minVal, maxVal, optStep)
+  };
+  commitValue = (nextVal: Float, dragging: Bool, extra: Array<Effect>) -> {
+    effects = mutable Vector<Effect>[];
+    for (e in extra) effects.push(e);
+    if (nextVal != curVal) {
+      sld.valueProp.each(wp -> {
+        if (wp.isWritable()) {
+          effects.push(WriteProp(ctx ~> wp.set(ctx, nextVal)))
+        }
+      });
+      sld.onChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, nextVal))))
+    };
+    (SliderState(dragging, nextVal), effects.toArray())
+  };
+  stepSize = optStep.default((maxVal - minVal) * 0.1);
+
+  event match {
+  | PointerDown{position, button => PointerPrimary()} ->
+    v = valueFromX(position.dx);
+    (ns, effs) = commitValue(v, true, Array[(SetFocus(Some(id)) : Effect)]);
+    Reduced(ns, true, true, false, effs)
+  | PointerMove{position} if (st.dragging) ->
+    v = valueFromX(position.dx);
+    (ns, effs) = commitValue(v, true, Array[]);
+    Reduced(ns, true, false, false, effs)
+  | PointerUp{position, button => PointerPrimary()} if (st.dragging) ->
+    v = valueFromX(position.dx);
+    (ns, effs) = commitValue(v, false, Array[]);
+    Reduced(ns, true, false, true, effs)
+  | KeyDown{key} ->
+    deltaOpt: ?Float = key match {
+    | KeyArrowRight()
+    | KeyArrowUp() ->
+      Some(stepSize)
+    | KeyArrowLeft()
+    | KeyArrowDown() ->
+      Some(-stepSize)
+    | KeyHome() -> Some(minVal - curVal)
+    | KeyEnd() -> Some(maxVal - curVal)
+    | _ -> None()
+    };
+    deltaOpt match {
+    | Some(d) ->
+      v = snapSliderValue(curVal + d, minVal, maxVal, optStep);
+      (ns, effs) = commitValue(v, false, Array[]);
+      Reduced(ns, true, false, false, effs)
+    | None() -> Reduced::ignored(st)
+    }
+  | SemanticsEvent{action} ->
+    action match {
+    | ActionIncrement() ->
+      v = snapSliderValue(curVal + stepSize, minVal, maxVal, optStep);
+      (ns, effs) = commitValue(v, false, Array[]);
+      Reduced(ns, true, false, false, effs)
+    | ActionDecrement() ->
+      v = snapSliderValue(curVal - stepSize, minVal, maxVal, optStep);
+      (ns, effs) = commitValue(v, false, Array[]);
+      Reduced(ns, true, false, false, effs)
+    | ActionFocus() ->
+      Reduced(st, true, false, false, Array[(SetFocus(Some(id)) : Effect)])
+    | _ -> Reduced::ignored(st)
+    }
+  | _ -> Reduced::ignored(st)
+  }
+}
+
+private fun reduceInput(
+  context: readonly SKStore.Context,
+  id: ElementId,
+  inp: Input,
+  _rect: Geometry.Rect,
+  rawState: ElementState,
+  event: Event,
+): Reduced {
+  curText = unsafeResolveInputText(context, inp.text, rawState);
+  chars = curText.chars().collect(Array);
+  len = chars.size();
+  st = rawState match {
+  | InputState(_, c, a) ->
+    InputState(curText, Math.clamp(c, 0, len), Math.clamp(a, 0, len))
+  | _ -> InputState(curText, len, len)
+  };
+  if (!inp.enabled.unsafeGet(context)) {
+    return Reduced::ignored(st)
+  };
+  readOnly = inp.readOnly.unsafeGet(context);
+  selStart = Math.min(st.caret, st.anchor);
+  selEnd = Math.max(st.caret, st.anchor);
+  hasSel = selStart != selEnd;
+
+  commitText = (nextText: String, nextCaret: Int, nextAnchor: Int) -> {
+    effects = mutable Vector<Effect>[];
+    if (nextText != curText) {
+      inp.textProp.each(wp -> {
+        if (wp.isWritable()) {
+          effects.push(WriteProp(ctx ~> wp.set(ctx, nextText)))
+        }
+      });
+      inp.onChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, nextText))))
+    };
+    Reduced(
+      InputState(nextText, nextCaret, nextAnchor),
+      true,
+      false,
+      false,
+      effects.toArray(),
+    )
+  };
+
+  insertText = (str: String) -> {
+    if (readOnly) {
+      Reduced::ignored(st)
+    } else {
+      clean = str.replace("\n", "").replace("\r", "");
+      before = String::fromChars(chars.slice(0, selStart));
+      after = String::fromChars(chars.slice(selEnd, len));
+      nextPos = selStart + clean.length();
+      commitText(before + clean + after, nextPos, nextPos)
+    }
+  };
+
+  event match {
+  | PointerDown{button => PointerPrimary()} ->
+    Reduced(
+      InputState(curText, len, len),
+      true,
+      false,
+      false,
+      Array[(SetFocus(Some(id)) : Effect)],
+    )
+  | TextInput{text} -> insertText(text)
+  | KeyDown{key, modifiers} ->
+    if ((modifiers.ctrl || modifiers.meta) && key == KeyChar('a')) {
+      return Reduced(InputState(curText, len, 0), true)
+    };
+    key match {
+    | KeyChar(ch) if (!modifiers.ctrl && !modifiers.meta && !modifiers.alt) ->
+      insertText(String::fromChars(Array[ch]))
+    | KeySpace() if (!modifiers.ctrl && !modifiers.meta && !modifiers.alt) ->
+      insertText(" ")
+    | KeyBackspace() ->
+      if (readOnly) {
+        Reduced::ignored(st)
+      } else if (hasSel) {
+        before = String::fromChars(chars.slice(0, selStart));
+        after = String::fromChars(chars.slice(selEnd, len));
+        commitText(before + after, selStart, selStart)
+      } else if (st.caret > 0) {
+        before = String::fromChars(chars.slice(0, st.caret - 1));
+        after = String::fromChars(chars.slice(st.caret, len));
+        commitText(before + after, st.caret - 1, st.caret - 1)
+      } else {
+        Reduced(st, true)
+      }
+    | KeyDelete() ->
+      if (readOnly) {
+        Reduced::ignored(st)
+      } else if (hasSel) {
+        before = String::fromChars(chars.slice(0, selStart));
+        after = String::fromChars(chars.slice(selEnd, len));
+        commitText(before + after, selStart, selStart)
+      } else if (st.caret < len) {
+        before = String::fromChars(chars.slice(0, st.caret));
+        after = String::fromChars(chars.slice(st.caret + 1, len));
+        commitText(before + after, st.caret, st.caret)
+      } else {
+        Reduced(st, true)
+      }
+    | KeyArrowLeft() ->
+      next = if (modifiers.shift) {
+        Math.max(0, st.caret - 1)
+      } else if (hasSel) {
+        selStart
+      } else {
+        Math.max(0, st.caret - 1)
+      };
+      nextAnchor = if (modifiers.shift) st.anchor else next;
+      Reduced(InputState(curText, next, nextAnchor), true)
+    | KeyArrowRight() ->
+      next = if (modifiers.shift) {
+        Math.min(len, st.caret + 1)
+      } else if (hasSel) {
+        selEnd
+      } else {
+        Math.min(len, st.caret + 1)
+      };
+      nextAnchor = if (modifiers.shift) st.anchor else next;
+      Reduced(InputState(curText, next, nextAnchor), true)
+    | KeyHome() ->
+      nextAnchor = if (modifiers.shift) st.anchor else 0;
+      Reduced(InputState(curText, 0, nextAnchor), true)
+    | KeyEnd() ->
+      nextAnchor = if (modifiers.shift) st.anchor else len;
+      Reduced(InputState(curText, len, nextAnchor), true)
+    | KeyEnter() ->
+      effects: Array<Effect> = inp.onSubmit match {
+      | Some(cb) -> Array[(Notify(ctx ~> cb(ctx, curText)) : Effect)]
+      | None() -> Array[]
+      };
+      Reduced(st, true, false, false, effects)
+    | _ -> Reduced::ignored(st)
+    }
+  | SemanticsEvent{action} ->
+    action match {
+    | ActionSetValue(v) if (!readOnly) -> commitText(v, v.length(), v.length())
+    | ActionFocus() ->
+      Reduced(st, true, false, false, Array[(SetFocus(Some(id)) : Effect)])
+    | _ -> Reduced::ignored(st)
+    }
+  | _ -> Reduced::ignored(st)
+  }
+}
+
+private fun reduceTextEditor(
+  context: readonly SKStore.Context,
+  id: ElementId,
+  ed: TextEditor,
+  _rect: Geometry.Rect,
+  rawState: ElementState,
+  event: Event,
+): Reduced {
+  lineCount = Math.max(1, ed.buffer.unsafeLineCount(context));
+  raw = rawState match {
+  | e @ EditorState _ -> e
+  | _ -> EditorState(0, 0)
+  };
+  curLine = Math.clamp(raw.line, 0, lineCount - 1);
+  curLineLen = ed.buffer.unsafeLineAt(context, curLine).length();
+  curCol = Math.clamp(raw.col, 0, curLineLen);
+  st = EditorState(curLine, curCol);
+
+  if (!ed.enabled.unsafeGet(context)) {
+    return Reduced::ignored(st)
+  };
+  readOnly = ed.readOnly.unsafeGet(context);
+  buf = ed.buffer;
+
+  insertStr = (s: String) -> {
+    if (readOnly) {
+      Reduced::ignored(st)
+    } else {
+      parts = s.split("\n");
+      (nextL, nextC) = if (parts.size() <= 1) {
+        (curLine, curCol + s.length())
+      } else {
+        (curLine + parts.size() - 1, parts[parts.size() - 1].length())
+      };
+      eff = WriteProp(ctx ~> {
+        _ = buf.insertAt(ctx, curLine, curCol, s)
+      });
+      Reduced(EditorState(nextL, nextC), true, false, false, Array[eff])
+    }
+  };
+
+  event match {
+  | PointerDown{button => PointerPrimary()} ->
+    Reduced(st, true, false, false, Array[(SetFocus(Some(id)) : Effect)])
+  | TextInput{text} -> insertStr(text)
+  | KeyDown{key, modifiers} ->
+    key match {
+    | KeyChar(ch) if (!modifiers.ctrl && !modifiers.meta && !modifiers.alt) ->
+      insertStr(String::fromChars(Array[ch]))
+    | KeySpace() if (!modifiers.ctrl && !modifiers.meta && !modifiers.alt) ->
+      insertStr(" ")
+    | KeyEnter() -> insertStr("\n")
+    | KeyBackspace() ->
+      if (readOnly) {
+        Reduced::ignored(st)
+      } else if (curCol > 0) {
+        eff = WriteProp(ctx ~> {
+          _ = buf.backspaceAt(ctx, curLine, curCol)
+        });
+        Reduced(
+          EditorState(curLine, curCol - 1),
+          true,
+          false,
+          false,
+          Array[eff],
+        )
+      } else if (curLine > 0) {
+        prevLen = buf.unsafeLineAt(context, curLine - 1).length();
+        eff = WriteProp(ctx ~> {
+          _ = buf.backspaceAt(ctx, curLine, 0)
+        });
+        Reduced(
+          EditorState(curLine - 1, prevLen),
+          true,
+          false,
+          false,
+          Array[eff],
+        )
+      } else {
+        Reduced(st, true)
+      }
+    | KeyDelete() ->
+      if (readOnly) {
+        Reduced::ignored(st)
+      } else {
+        eff = WriteProp(ctx ~> {
+          _ = buf.deleteAt(ctx, curLine, curCol)
+        });
+        Reduced(st, true, false, false, Array[eff])
+      }
+    | KeyArrowLeft() ->
+      if (curCol > 0) {
+        Reduced(EditorState(curLine, curCol - 1), true)
+      } else if (curLine > 0) {
+        prevLen = buf.unsafeLineAt(context, curLine - 1).length();
+        Reduced(EditorState(curLine - 1, prevLen), true)
+      } else {
+        Reduced(st, true)
+      }
+    | KeyArrowRight() ->
+      if (curCol < curLineLen) {
+        Reduced(EditorState(curLine, curCol + 1), true)
+      } else if (curLine + 1 < lineCount) {
+        Reduced(EditorState(curLine + 1, 0), true)
+      } else {
+        Reduced(st, true)
+      }
+    | KeyArrowUp() ->
+      if (curLine > 0) {
+        upLen = buf.unsafeLineAt(context, curLine - 1).length();
+        Reduced(EditorState(curLine - 1, Math.min(curCol, upLen)), true)
+      } else {
+        Reduced(EditorState(0, 0), true)
+      }
+    | KeyArrowDown() ->
+      if (curLine + 1 < lineCount) {
+        dnLen = buf.unsafeLineAt(context, curLine + 1).length();
+        Reduced(EditorState(curLine + 1, Math.min(curCol, dnLen)), true)
+      } else {
+        Reduced(EditorState(curLine, curLineLen), true)
+      }
+    | KeyHome() -> Reduced(EditorState(curLine, 0), true)
+    | KeyEnd() -> Reduced(EditorState(curLine, curLineLen), true)
+    | _ -> Reduced::ignored(st)
+    }
+  | SemanticsEvent{action => ActionFocus()} ->
+    Reduced(st, true, false, false, Array[(SetFocus(Some(id)) : Effect)])
   | _ -> Reduced::ignored(st)
   }
 }

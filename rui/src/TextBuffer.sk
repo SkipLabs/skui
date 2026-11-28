@@ -1,0 +1,256 @@
+module RUi;
+
+// Incremental multi-line text buffer backed by SKStore (DESIGN.md section 7.3
+// & step 9).
+//
+// Unlike framework/'s monospace `Lines(Vector<Line>)` single file — which was
+// rewritten as a whole on every keystroke — each line lives under its own
+// stable `SKStore.IID(lineId)` key in `linesHdl`, while `orderProp` stores the
+// sequence of line IDs. Editing characters on line k writes ONLY key `lineId(k)`
+// in `linesHdl` and leaves `orderProp` and every other line's SKStore entry
+// untouched.
+
+class LineFile(text: String) extends SKStore.File uses Equality
+
+class TextBuffer private (
+  linesHdl: SKStore.EHandle<SKStore.IID, LineFile>,
+  orderProp: Prop<Array<Int>>,
+  nextIdProp: Prop<Int>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    name: String,
+    initialText: String = "",
+  ): TextBuffer {
+    rawLines = initialText.split("\n");
+    lines = if (rawLines.isEmpty()) Vector[""] else rawLines;
+    entries = mutable Vector<(SKStore.IID, LineFile)>[];
+    order = mutable Vector<Int>[];
+    for (i in Range(0, lines.size())) {
+      entries.push((SKStore.IID(i), LineFile(lines[i])));
+      order.push(i)
+    };
+    baseDir = stageDir("text-buffers", name);
+    linesHdl = makeInputDir(
+      SKStore.IID::keyType,
+      LineFile::type,
+      context,
+      baseDir.sub("lines"),
+      entries.toArray(),
+    );
+    orderProp = Prop::create(context, `tb-${name}-order`, order.toArray());
+    nextIdProp = Prop::create(context, `tb-${name}-next`, lines.size());
+    TextBuffer(linesHdl, orderProp, nextIdProp)
+  }
+
+  // Tracked reads (inside reactive computations).
+  fun lineIds(context: mutable SKStore.Context): Array<Int> {
+    this.orderProp.get(context)
+  }
+
+  fun lineCount(context: mutable SKStore.Context): Int {
+    this.orderProp.get(context).size()
+  }
+
+  fun lineById(context: mutable SKStore.Context, lineId: Int): String {
+    this.linesHdl.get(context, SKStore.IID(lineId)).text
+  }
+
+  fun lineAt(context: mutable SKStore.Context, index: Int): String {
+    ids = this.orderProp.get(context);
+    this.linesHdl.get(context, SKStore.IID(ids[index])).text
+  }
+
+  // Untracked reads (outside reactive computations, e.g. in reducers).
+  fun unsafeLineIds(context: readonly SKStore.Context): Array<Int> {
+    this.orderProp.unsafeGet(context)
+  }
+
+  fun unsafeLineCount(context: readonly SKStore.Context): Int {
+    this.orderProp.unsafeGet(context).size()
+  }
+
+  fun unsafeLineById(context: readonly SKStore.Context, lineId: Int): String {
+    this.linesHdl.unsafeGet(context, SKStore.IID(lineId)).text
+  }
+
+  fun unsafeLineAt(context: readonly SKStore.Context, index: Int): String {
+    ids = this.orderProp.unsafeGet(context);
+    this.linesHdl.unsafeGet(context, SKStore.IID(ids[index])).text
+  }
+
+  fun unsafeText(context: readonly SKStore.Context): String {
+    ids = this.orderProp.unsafeGet(context);
+    ids
+      .map(id -> this.linesHdl.unsafeGet(context, SKStore.IID(id)).text)
+      .join("\n")
+  }
+
+  // Replaces the text of a single line at `index` WITHOUT touching `orderProp`
+  // or any other line's entry.
+  fun setLine(
+    context: mutable SKStore.Context,
+    index: Int,
+    text: String,
+  ): void {
+    assertOutsideComputation(context);
+    ids = this.orderProp.unsafeGet(context);
+    invariant(index >= 0 && index < ids.size(), "RUi: TextBuffer index OOB");
+    writeValue(context, this.linesHdl, SKStore.IID(ids[index]), LineFile(text))
+  }
+
+  // Inserts text (which may contain `\n`) at (lineIndex, col), returning the
+  // new (line, col) caret position. Single-line inserts touch only that line.
+  fun insertAt(
+    context: mutable SKStore.Context,
+    lineIndex: Int,
+    col: Int,
+    inserted: String,
+  ): (Int, Int) {
+    assertOutsideComputation(context);
+    ids = this.orderProp.unsafeGet(context);
+    li = Math.clamp(lineIndex, 0, Math.max(0, ids.size() - 1));
+    lineId = ids[li];
+    chars = this.linesHdl.unsafeGet(context, SKStore.IID(lineId))
+      .text.chars()
+      .collect(Array);
+    c = Math.clamp(col, 0, chars.size());
+    prefix = String::fromChars(chars.slice(0, c));
+    suffix = String::fromChars(chars.slice(c, chars.size()));
+    parts = inserted.split("\n");
+    if (parts.size() <= 1) {
+      writeValue(
+        context,
+        this.linesHdl,
+        SKStore.IID(lineId),
+        LineFile(prefix + inserted + suffix),
+      );
+      (li, c + inserted.length())
+    } else {
+      // First part stays on the existing line; remaining parts get new line IDs.
+      writeValue(
+        context,
+        this.linesHdl,
+        SKStore.IID(lineId),
+        LineFile(prefix + parts[0]),
+      );
+      nextId = this.nextIdProp.unsafeGet(context);
+      newIds = mutable Vector<Int>[];
+      for (i in Range(0, li + 1)) {
+        newIds.push(ids[i])
+      };
+      for (pIdx in Range(1, parts.size())) {
+        nid = nextId;
+        !nextId = nextId + 1;
+        body = if (pIdx == parts.size() - 1) parts[pIdx] + suffix else {
+          parts[pIdx]
+        };
+        writeValue(context, this.linesHdl, SKStore.IID(nid), LineFile(body));
+        newIds.push(nid)
+      };
+      for (i in Range(li + 1, ids.size())) {
+        newIds.push(ids[i])
+      };
+      this.nextIdProp.set(context, nextId);
+      this.orderProp.set(context, newIds.toArray());
+      (li + parts.size() - 1, parts[parts.size() - 1].length())
+    }
+  }
+
+  // Deletes one character before (lineIndex, col) (Backspace), joining with
+  // the previous line when col == 0 and lineIndex > 0. Returns new (line, col).
+  fun backspaceAt(
+    context: mutable SKStore.Context,
+    lineIndex: Int,
+    col: Int,
+  ): (Int, Int) {
+    assertOutsideComputation(context);
+    ids = this.orderProp.unsafeGet(context);
+    li = Math.clamp(lineIndex, 0, Math.max(0, ids.size() - 1));
+    lineId = ids[li];
+    chars = this.linesHdl.unsafeGet(context, SKStore.IID(lineId))
+      .text.chars()
+      .collect(Array);
+    c = Math.clamp(col, 0, chars.size());
+    if (c > 0) {
+      nextStr =
+        String::fromChars(chars.slice(0, c - 1)) +
+        String::fromChars(chars.slice(c, chars.size()));
+      writeValue(
+        context,
+        this.linesHdl,
+        SKStore.IID(lineId),
+        LineFile(nextStr),
+      );
+      (li, c - 1)
+    } else if (li > 0) {
+      prevId = ids[li - 1];
+      prevText = this.linesHdl.unsafeGet(context, SKStore.IID(prevId)).text;
+      curText = String::fromChars(chars);
+      writeValue(
+        context,
+        this.linesHdl,
+        SKStore.IID(prevId),
+        LineFile(prevText + curText),
+      );
+      removeValue(context, this.linesHdl, SKStore.IID(lineId));
+      newIds = mutable Vector<Int>[];
+      for (i in Range(0, ids.size())) {
+        if (i != li) newIds.push(ids[i])
+      };
+      this.orderProp.set(context, newIds.toArray());
+      (li - 1, prevText.length())
+    } else {
+      (0, 0)
+    }
+  }
+
+  // Deletes one character at (lineIndex, col) (Delete), joining with the next
+  // line when at end of line. Returns (line, col).
+  fun deleteAt(
+    context: mutable SKStore.Context,
+    lineIndex: Int,
+    col: Int,
+  ): (Int, Int) {
+    assertOutsideComputation(context);
+    ids = this.orderProp.unsafeGet(context);
+    li = Math.clamp(lineIndex, 0, Math.max(0, ids.size() - 1));
+    lineId = ids[li];
+    chars = this.linesHdl.unsafeGet(context, SKStore.IID(lineId))
+      .text.chars()
+      .collect(Array);
+    c = Math.clamp(col, 0, chars.size());
+    if (c < chars.size()) {
+      nextStr =
+        String::fromChars(chars.slice(0, c)) +
+        String::fromChars(chars.slice(c + 1, chars.size()));
+      writeValue(
+        context,
+        this.linesHdl,
+        SKStore.IID(lineId),
+        LineFile(nextStr),
+      );
+      (li, c)
+    } else if (li + 1 < ids.size()) {
+      nextId = ids[li + 1];
+      nextText = this.linesHdl.unsafeGet(context, SKStore.IID(nextId)).text;
+      writeValue(
+        context,
+        this.linesHdl,
+        SKStore.IID(lineId),
+        LineFile(String::fromChars(chars) + nextText),
+      );
+      removeValue(context, this.linesHdl, SKStore.IID(nextId));
+      newIds = mutable Vector<Int>[];
+      for (i in Range(0, ids.size())) {
+        if (i != li + 1) newIds.push(ids[i])
+      };
+      this.orderProp.set(context, newIds.toArray());
+      (li, c)
+    } else {
+      (li, c)
+    }
+  }
+}
+
+module end;
