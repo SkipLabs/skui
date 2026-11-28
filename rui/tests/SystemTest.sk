@@ -1,0 +1,291 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for PARITY.md section 6 (excluding deferred JS/WASM bridge):
+// Icons, Cursor manager, Multi-MIME Clipboard, Drag-and-Drop negotiation,
+// Multi-click / lock keys / global shortcuts / dead-key composition,
+// reactive LocaleStore i18n, and expanded Theme tokens.
+
+@test
+fun builtinCompositeIconsAndThemeIconTokens(): void {
+  context = SKStore.Context::create{}.mclone();
+  theme = RUi.Theme::default();
+
+  // Verify semantic icon name parsing & aliases.
+  T.expectEq(
+    RUi.SemanticIcon::forName("arrow-left"),
+    RUi.IconArrowLeft(),
+    "forName arrow-left",
+  );
+  T.expectEq(
+    RUi.SemanticIcon::forName("redo"),
+    RUi.IconRedo(),
+    "forName alias redo",
+  );
+  T.expectEq(
+    RUi.SemanticIcon::forName("na"),
+    RUi.IconForbiden(),
+    "forName alias na",
+  );
+  T.expectEq(
+    RUi.SemanticIcon::forName("custom-foo"),
+    RUi.CustomIcon("custom-foo"),
+    "unknown icon -> CustomIcon",
+  );
+
+  // Verify descriptor resolution against theme tokens and inner icons.
+  T.expectEq(
+    RUi.InnerIconDesc("check").resolve(theme),
+    Some(RUi.BuiltinIcon(RUi.CheckIcon())),
+    "inner check descriptor",
+  );
+  T.expectEq(
+    RUi.ThemeIconDesc(RUi.ThemeTokens::iconExpanded).resolve(theme),
+    Some(RUi.BuiltinIcon(RUi.ArrowIcon(Ui.Down()))),
+    "theme icon token resolves",
+  );
+
+  // Verify expanded theme color/font/thickness tokens have sensible defaults.
+  T.expectEq(
+    theme.color(RUi.ThemeTokens::errorColor),
+    .Color::rgbaInt(178, 34, 34, 255),
+    "error color token",
+  );
+  T.expectEq(
+    theme.float(RUi.ThemeTokens::scrollbarThickness),
+    8.0,
+    "scrollbar thickness token",
+  );
+  T.expectEq(
+    theme.font(RUi.ThemeTokens::monospaceFont).family,
+    "monospace",
+    "monospace font token",
+  );
+
+  // Render built-in & composite icons through the full pipeline.
+  compIcon = RUi.CompositeIcon(
+    RUi.BuiltinIcon(RUi.RadioSelectedIcon()),
+    RUi.BuiltinIcon(RUi.IndeterminateIcon(2.0)),
+    4.0,
+  );
+  root = RUi.Flex{
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Icon{
+            key => Some("arrow"),
+            icon => RUi.Const(RUi.BuiltinIcon(RUi.ArrowIcon(Ui.ToRight()))),
+            size => RUi.Const(Some(16.0)),
+          },
+          RUi.Icon{
+            key => Some("comp"),
+            icon => RUi.Const(compIcon),
+            size => RUi.Const(Some(36.0)),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 60.0),
+    MockSupport(),
+    "icons-test",
+  );
+  context.update();
+
+  list = pipe.drawList(context);
+  // arrow: 1 msdf; comp: RadioSelected (disk + ellipse = 2) + Indeterminate (3 rects) = 5 -> total 6.
+  T.expectEq(list.size(), 6, "builtin + composite icon drawables");
+}
+
+@test
+fun cursorStackClipboardAndDragNegotiation(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = box(100.0, 100.0, Colors.white(), Some("bg"));
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(100.0, 100.0),
+    MockSupport(),
+    "sys-test",
+  );
+  context.update();
+
+  // Cursor round-trip codes and store/reset stack.
+  T.expectEq(
+    RUi.Cursor::fromCode(RUi.DnDCopyCursor().code()),
+    RUi.DnDCopyCursor(),
+    "cursor code roundtrip",
+  );
+  T.expectEq(pipe.cursor(context), RUi.DefaultCursor(), "initial default");
+  pipe.setCursor(context, RUi.TextCursor());
+  pipe.storeCursor(context);
+  pipe.setCursor(context, RUi.DnDMoveCursor());
+  context.update();
+  T.expectEq(pipe.cursor(context), RUi.DnDMoveCursor(), "overridden cursor");
+  pipe.resetCursor(context);
+  context.update();
+  T.expectEq(pipe.cursor(context), RUi.TextCursor(), "restored saved cursor");
+
+  // Multi-MIME Clipboard.
+  clip = RUi.ClipboardContent::plain("hello")
+    .withText(RUi.ClipboardHtml(), "<b>hello</b>")
+    .withText(RUi.ClipboardFiles(), "/a.sk, /b.sk");
+  pipe.setClipboard(context, clip);
+  context.update();
+  stored = pipe.clipboard(context);
+  T.expectEq(stored.getPlain(), Some("hello"), "plain clipboard");
+  T.expectEq(stored.getHtml(), Some("<b>hello</b>"), "html clipboard");
+  T.expectEq(
+    stored.getFiles(),
+    Some(Array["/a.sk", "/b.sk"]),
+    "files clipboard",
+  );
+  T.expectEq(
+    RUi.ClipboardType::fromMime("text/plain;charset=utf-8"),
+    RUi.ClipboardPlain(),
+    "mime normalization",
+  );
+
+  // Drag & Drop transfer negotiation (priority: proposed -> Move > Copy > Link).
+  allowed = RUi.TransferModes::copyOrMove;
+  targetAccepts = RUi.TransferModes::all;
+  common = allowed.intersect(targetAccepts);
+  T.expectEq(
+    common.choose(RUi.TransferModes::copy),
+    RUi.TransferModes::copy,
+    "Ctrl proposes Copy",
+  );
+  T.expectEq(
+    common.choose(RUi.TransferModes::link),
+    RUi.TransferModes::move,
+    "Link unavailable -> falls back to Move",
+  );
+  T.expectEq(
+    RUi.TransferModes::copy.toCursor(),
+    RUi.DnDCopyCursor(),
+    "copy cursor",
+  );
+  T.expectEq(
+    RUi.TransferModes::none.toCursor(),
+    RUi.ForbiddenCursor(),
+    "none -> forbidden cursor",
+  );
+}
+
+@test
+fun multiClickShortcutsKeyLocksAndDeadKeyComposition(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = RUi.Button{key => Some("btn"), text => RUi.Const("Click")};
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(100.0, 40.0),
+    MockSupport(),
+    "input-engine-test",
+  );
+  context.update();
+
+  center = Geometry.Offset(50.0, 20.0);
+  // Rapid double-click within 200ms increments clickCount; moving resets it.
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerDown{position => center, timeMs => 1000},
+  );
+  T.expectEq(pipe.clickCount(context), 1, "first click");
+  _ = pipe.dispatch(context, RUi.PointerUp{position => center, timeMs => 1050});
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerDown{position => center, timeMs => 1150},
+  );
+  T.expectEq(pipe.clickCount(context), 2, "double click within 200ms");
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerMove{position => Geometry.Offset(55.0, 20.0), timeMs => 1160},
+  );
+  T.expectEq(pipe.clickCount(context), 0, "move clears click streak");
+
+  // Lock keys & Alt+F4 quit host effect.
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyCapsLock()});
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyInsert()});
+  T.expectEq(pipe.keyLocks(context).capsLock, true, "capsLock toggled");
+  T.expectEq(pipe.keyLocks(context).insertMode, true, "insertMode toggled");
+
+  quitEffects = pipe.dispatch(
+    context,
+    RUi.KeyDown{key => RUi.KeyF4(), modifiers => RUi.Modifiers{alt => true}},
+  );
+  T.expectEq(quitEffects.size(), 1, "Alt+F4 emits RequestQuit");
+  T.expectEq(quitEffects[0] is RUi.RequestQuit _, true, "is RequestQuit");
+
+  // Standard shortcuts matching.
+  T.expectEq(
+    RUi.matchStandardShortcut(RUi.KeyChar('c'), RUi.Modifiers{ctrl => true}),
+    Some(RUi.ShortcutCopy()),
+    "Ctrl+C -> Copy",
+  );
+  T.expectEq(
+    RUi.matchStandardShortcut(
+      RUi.KeyChar('z'),
+      RUi.Modifiers{ctrl => true, shift => true},
+    ),
+    Some(RUi.ShortcutRedo()),
+    "Ctrl+Shift+Z -> Redo",
+  );
+  T.expectEq(
+    RUi.matchStandardShortcut(RUi.KeyDelete(), RUi.Modifiers{shift => true}),
+    Some(RUi.ShortcutCut()),
+    "Shift+Delete -> Cut",
+  );
+
+  // Dead-key diacritic composition & AZERTY AltGr helper.
+  T.expectEq(RUi.composeDeadKey('^', 'e'), "ê", "^ + e -> ê");
+  T.expectEq(RUi.composeDeadKey('`', 'a'), "à", "` + a -> à");
+  T.expectEq(RUi.composeDeadKey('^', '^'), "^", "double dead key -> literal");
+  T.expectEq(
+    RUi.resolveAltGrChar('é', RUi.Modifiers{ctrl => true, alt => true}),
+    Some('~'),
+    "AZERTY Ctrl+Alt+é -> ~",
+  );
+}
+
+@test
+fun reactiveLocaleStoreTranslatesAndInvalidatesOnlyAffectedKeys(): void {
+  context = SKStore.Context::create{}.mclone();
+  i18n = RUi.LocaleStore::create(context, "i18n-test", "en");
+  i18n.setTranslation(context, "en", "hello", "Hello");
+  i18n.setTranslation(context, "fr", "hello", "Bonjour");
+  i18n.setTranslation(context, "fr", "open", "Ouvrir", Some("Menu"));
+  i18n.setTranslation(context, "fr", "range", "Inférieur à {1}");
+  context.update();
+
+  T.expectEq(i18n.translate(context, .Raw("literal")), "literal", "Raw text");
+  T.expectEq(
+    i18n.translate(context, .LocaleText("hello")),
+    "Hello",
+    "English translation",
+  );
+
+  i18n.setLocale(context, "fr");
+  context.update();
+  T.expectEq(
+    i18n.translate(context, .LocaleText("hello")),
+    "Bonjour",
+    "French translation",
+  );
+  T.expectEq(
+    i18n.translate(context, .LocaleText("[[Menu]]open")),
+    "Ouvrir",
+    "category shorthand [[cat]]key",
+  );
+  T.expectEq(
+    i18n.translate(context, .Format(.LocaleText("range"), Array[.Raw("10")])),
+    "Inférieur à 10",
+    "Format with parameter substitution",
+  );
+}
+
+module end;

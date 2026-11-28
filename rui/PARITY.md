@@ -173,20 +173,20 @@ Architecture decision:
 
 ## 6. Icons, System Services, Input Engine & JS Bridge
 
-- [ ] **Icon system (`framework/src/icon/*`)**:
-  - [ ] Embedded icon fonts + lazy MSDF cache: **Material Icons (2,235 icons)** and **Themify (128 icons)** + 107 typed `UiIcon.Icon` variants + `Custom(name)`
-  - [ ] Built-in vector/primitive icons (`Arrow`, `Check`, `Uncheck`, `Indeterminate`, `Select`, `Unselect`, `Dot`, `Fill`), composite `LeftRight`, serializable `UiIcon.Description`
-  - [ ] 33 semantic `UiTheme.Icon` tokens
-- [ ] **Native cursor manager (`Cursor.sk`, `Pointer.sk`)**: 28 cursor variants (hand, text, 8 directional resize, wait, forbidden, 5 DnD…), `storeCursor`/`resetCursor` stack, native `applyCursor` hook
-- [ ] **Advanced pointer & keyboard engine**:
-  - [ ] Multi-click detection (double/triple/quadruple within `200ms`, reset on move/wheel)
-  - [ ] Drag initiation threshold (`5px`), wheel forwarding during drag, modal pointer capture (`Lock`), full **Drag & Drop transfer negotiation** (`TrCopy`/`TrMove`/`TrLink` bitmask, Ctrl/Shift modifiers, `Target` `In`/`OnTop`/`OnBottom`/`OnLeft`/`OnRight`, live DnD cursor feedback)
-  - [ ] Standard shortcuts (`SelectAll`, `Save`, `SaveAll`, `Find`, `FindAll`, `Replace`, `ReplaceAll`, `Copy`, `Cut`, `Paste`, `Undo`, `Redo`), auto-repeat for keys & mouse, `CapsLock`/`NumLock`/`Insert` state, AZERTY/AltGr/dead-key handling
-  - [ ] Global focus shortcuts (`Alt+F4` quit hook, `ContextMenu` key, one-shot programmatic focus requests)
-- [ ] **Clipboard (`FWKClipboard`)**: multi-MIME (`Plain`, `Html`, `Rtf`, `Files`, `Url`, `Mime`) copy & paste
-- [ ] **Localization / i18n (`Text`)**: `Raw`, `LocaleText` (`[[cat]]key`), `Format(pattern, params)` via `context.translate`
-- [ ] **Theme tokens**: complete `Font` / `Color` / `Thickness` / `Icon` token coverage (`Disabled`, `Error(level)`, `Highlight(focused/unfocused)`, `Target`, `Veil`, `Tooltip`, `WhiteSpace`, etc.)
-- [ ] **JS / WASM Bridge (`engine/`)**:
+- [x] **Icon system (`rui/src/Icons.sk` + opt-in pack `rui/icons` / `skui_rui_icons`)**:
+  - [x] Embedded icon fonts + lazy MSDF cache: **Material Icons (2,235 icons)** and **Themify (128 icons)** + 108 typed `SemanticIcon` variants + `CustomIcon(name)` + `IconRegistry`
+  - [x] Built-in vector/primitive icons (`ArrowIcon`, `CheckIcon`, `UncheckIcon`, `IndeterminateIcon`, `RadioSelectedIcon`, `RadioUnselectedIcon`, `DotIcon`, `FillIcon`), composite `CompositeIcon`, serializable `IconDescriptor`
+  - [x] Semantic `IconToken` theme icons (`Theme.icon` / `Theme.withIcon`)
+- [x] **Native cursor manager (`rui/src/System.sk`, `Pipeline`)**: 28 `Cursor` variants with code round-trip, `CursorFact` `store`/`reset` stack, `SetCursor`/`StoreCursor`/`ResetCursor`/`ApplyCursor` effects
+- [x] **Advanced pointer & keyboard engine (`rui/src/System.sk`, `Events.sk`, `Pipeline.sk`)**:
+  - [x] Multi-click detection (double/triple/quadruple within `200ms`, reset on move/wheel)
+  - [x] Drag initiation threshold (`5px`), wheel forwarding during drag, modal pointer capture, full **Drag & Drop transfer negotiation** (`TransferModes` bitmask `copy`/`move`/`link`, Ctrl/Shift modifiers, `DropTargetPosition` `In`/`OnTop`/`OnBottom`/`OnLeft`/`OnRight`, live DnD cursor feedback, `DragStartEvent`/`DragOverEvent`/`DropEvent`/`DragEndEvent`)
+  - [x] Standard shortcuts (`matchStandardShortcut`: `SelectAll`, `Save`, `SaveAll`, `Find`, `FindAll`, `Replace`, `ReplaceAll`, `Copy`, `Cut`, `Paste`, `Undo`, `Redo`), repeat timing constants (`500/50ms`), `KeyLocks` (`CapsLock`/`NumLock`/`ScrollLock`/`Insert`), AZERTY/AltGr (`resolveAltGrChar`) & dead-key composition (`composeDeadKey`)
+  - [x] Global shortcuts (`Alt+F4` → `RequestQuit`, `ContextMenu` → `ContextMenuEvent`, programmatic `SetFocus` / `Pipeline.setFocus`)
+- [x] **Clipboard (`ClipboardContent`, `ClipboardType`)**: multi-MIME (`Plain`, `Html`, `Rtf`, `Files`, `Url`, `Mime`) copy & paste + `CopyToClipboard`/`RequestPaste`/`PasteEvent`
+- [x] **Localization / i18n (`LocaleStore`)**: reactive SKStore catalog translating `Raw`, `LocaleText` (including `[[cat]]key` shorthand), and `Format(pattern, params)`
+- [x] **Theme tokens (`ThemeTokens`)**: complete `Font` / `Color` / `Float` / `Insets` / `Icon` token coverage (`warnColor`, `errorColor`, `warningColor`, `infoColor`, `highlightFocused`/`Unfocused`, `targetColor`, `veilColor`, `tooltipBg`/`Text`, `whitespaceColor`, `monospaceFont`, thicknesses, and built-in semantic icons)
+- [ ] **JS / WASM Bridge (`engine/`)** *(deferred for later)*:
   - [ ] WASM exports (`create`/`getValue`/`setValue`/`combine`/`alert`/`dialog`)
   - [ ] JSON serialization (`SObject` / `Serializable`)
   - [ ] JS component functions (`RenderableFn` with reactive scopes) & callback handle registry (`Handle.sk`)

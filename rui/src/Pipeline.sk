@@ -572,8 +572,11 @@ class Pipeline private (
   themeHdl: SKStore.EHandle<SKStore.UnitID, Theme>,
   pointerHdl: SKStore.EHandle<SKStore.UnitID, PointerFact>,
   focusHdl: SKStore.EHandle<SKStore.UnitID, FocusFact>,
+  cursorHdl: SKStore.EHandle<SKStore.UnitID, CursorFact>,
+  clipboardHdl: SKStore.EHandle<SKStore.UnitID, ClipboardContent>,
   statesHdl: SKStore.EHandle<ElementId, ElementState>,
   fonts: FontStore,
+  locale: LocaleStore,
   elementsHdl: SKStore.EHandle<ElementId, Element>,
   elementThemesHdl: SKStore.LHandle<ElementId, Theme>,
   stylesHdl: SKStore.EHandle<ElementId, ResolvedStyle>,
@@ -593,6 +596,7 @@ class Pipeline private (
     prefix: String = "main",
     optTheme: ?Theme = None(),
     optFonts: ?FontStore = None(),
+    optLocale: ?LocaleStore = None(),
   ): Pipeline {
     baseDir = moduleDir(prefix);
     rootNodeHdl = makeInputDir(
@@ -630,6 +634,20 @@ class Pipeline private (
       baseDir.sub("focus"),
       Array[(SKStore.UnitID::singleton, FocusFact())],
     );
+    cursorHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      CursorFact::type,
+      context,
+      baseDir.sub("cursor"),
+      Array[(SKStore.UnitID::singleton, CursorFact())],
+    );
+    clipboardHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      ClipboardContent::type,
+      context,
+      baseDir.sub("clipboard"),
+      Array[(SKStore.UnitID::singleton, ClipboardContent::empty)],
+    );
     statesHdl = makeInputDir(
       ElementId::keyType,
       ElementState::stateType,
@@ -639,6 +657,10 @@ class Pipeline private (
     fonts = optFonts match {
     | Some(fs) -> fs
     | None() -> FontStore::create(context, prefix)
+    };
+    locale = optLocale match {
+    | Some(ls) -> ls
+    | None() -> LocaleStore::create(context, prefix)
     };
     elementsHdl = buildElementTree(
       context,
@@ -819,8 +841,11 @@ class Pipeline private (
       themeHdl,
       pointerHdl,
       focusHdl,
+      cursorHdl,
+      clipboardHdl,
       statesHdl,
       fonts,
+      locale,
       elementsHdl,
       elementThemesHdl,
       stylesHdl,
@@ -832,6 +857,53 @@ class Pipeline private (
       semanticsHdl,
       paintHdl,
     )
+  }
+
+  fun cursor(context: readonly SKStore.Context): Cursor {
+    this.cursorHdl.unsafeGet(context, SKStore.UnitID::singleton).current
+  }
+
+  fun setCursor(context: mutable SKStore.Context, cursor: Cursor): void {
+    cur = this.cursorHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    writeValue(
+      context,
+      this.cursorHdl,
+      SKStore.UnitID::singleton,
+      cur.set(cursor),
+    )
+  }
+
+  fun storeCursor(context: mutable SKStore.Context): void {
+    cur = this.cursorHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    writeValue(context, this.cursorHdl, SKStore.UnitID::singleton, cur.store())
+  }
+
+  fun resetCursor(context: mutable SKStore.Context): void {
+    cur = this.cursorHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    writeValue(context, this.cursorHdl, SKStore.UnitID::singleton, cur.reset())
+  }
+
+  fun clipboard(context: readonly SKStore.Context): ClipboardContent {
+    this.clipboardHdl.unsafeGet(context, SKStore.UnitID::singleton)
+  }
+
+  fun setClipboard(
+    context: mutable SKStore.Context,
+    content: ClipboardContent,
+  ): void {
+    writeValue(context, this.clipboardHdl, SKStore.UnitID::singleton, content)
+  }
+
+  fun activeDrag(context: readonly SKStore.Context): ?DragSession {
+    this.pointerHdl.unsafeGet(context, SKStore.UnitID::singleton).optDrag
+  }
+
+  fun clickCount(context: readonly SKStore.Context): Int {
+    this.pointerHdl.unsafeGet(context, SKStore.UnitID::singleton).clickCount
+  }
+
+  fun keyLocks(context: readonly SKStore.Context): KeyLocks {
+    this.pointerHdl.unsafeGet(context, SKStore.UnitID::singleton).keyLocks
   }
 
   // Updates the root node (outside of reactive computations).
@@ -1048,8 +1120,15 @@ class Pipeline private (
       context,
       SKStore.UnitID::singleton,
     ).optFocused;
+    curCursor = this.cursorHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    curClipboard = this.clipboardHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    );
     pointerChanged = false;
     focusChanged = false;
+    cursorChanged = false;
+    clipboardChanged = false;
     pendingStates = mutable Map<ElementId, ElementState>[];
     postNotify = mutable Vector<mutable SKStore.Context ~> void>[];
     hostEffects = mutable Vector<Effect>[];
@@ -1078,26 +1157,269 @@ class Pipeline private (
           // values via unsafeGet; a single context.update() commits the batch.
           fn(context)
         | Notify(fn) -> postNotify.push(fn)
-        | ScheduleTimer _ -> hostEffects.push(eff)
+        | SetCursor(c) ->
+          if (curCursor.current != c) {
+            !curCursor = curCursor.set(c);
+            !cursorChanged = true;
+            hostEffects.push(ApplyCursor(c))
+          }
+        | StoreCursor() ->
+          !curCursor = curCursor.store();
+          !cursorChanged = true
+        | ResetCursor() ->
+          prev = curCursor.current;
+          !curCursor = curCursor.reset();
+          !cursorChanged = true;
+          if (curCursor.current != prev) {
+            hostEffects.push(ApplyCursor(curCursor.current))
+          }
+        | CopyToClipboard(content) ->
+          !curClipboard = content;
+          !clipboardChanged = true;
+          hostEffects.push(eff)
+        | BeginDrag(sourceId, payload, allowed) ->
+          !curCursor = curCursor.store();
+          !cursorChanged = true;
+          !curPointer = curPointer with {
+            optDrag => Some(DragSession(sourceId, payload, allowed)),
+          };
+          !pointerChanged = true
+        | UpdateDrag(optTargetId, optTargetPos, effMode) ->
+          curPointer.optDrag.each(drag -> {
+            !curPointer = curPointer with {
+              optDrag => Some(
+                drag with {
+                  optTargetId,
+                  optTargetPosition => optTargetPos,
+                  effectiveMode => effMode,
+                },
+              ),
+            };
+            !pointerChanged = true;
+            dndCursor = effMode.toCursor();
+            if (curCursor.current != dndCursor) {
+              !curCursor = curCursor.set(dndCursor);
+              !cursorChanged = true;
+              hostEffects.push(ApplyCursor(dndCursor))
+            }
+          })
+        | ScheduleTimer _
+        | RequestPaste _
+        | RequestQuit _
+        | ApplyCursor _ ->
+          hostEffects.push(eff)
         }
       }
     };
 
-    for (event in events) {
-      // Update pointer fact first when pointer moves/leaves/presses.
+    runRoute = (route: Array<ElementId>, ev: Event) -> {
+      for (tid in route) {
+        this.elementsHdl.unsafeMaybeGet(context, tid) match {
+        | None() -> void
+        | Some(el) ->
+          optGeom = this.geometryHdl.unsafeMaybeGet(context, tid);
+          rect = optGeom.map(g -> g.rect()).default(Geometry.Rect::zero());
+          optContentSize = optGeom.flatMap(g -> g.optContentSize) match {
+          | s @ Some _ -> s
+          | None() ->
+            if (el.node is Scroll _ && !el.childIds.isEmpty()) {
+              this.geometryHdl.unsafeMaybeGet(context, el.childIds[0]).map(
+                cg -> cg.size,
+              )
+            } else {
+              None()
+            }
+          };
+          st = readState(tid, el.node);
+          red = reduceElement(context, el, rect, optContentSize, st, ev);
+          if (red.state != st) {
+            pendingStates.set(tid, red.state)
+          };
+          if (red.capturePointer && curPointer.optCaptured != Some(tid)) {
+            !curPointer = curPointer with {optCaptured => Some(tid)};
+            !pointerChanged = true
+          };
+          if (red.releasePointer && curPointer.optCaptured == Some(tid)) {
+            !curPointer = curPointer with {optCaptured => None()};
+            !pointerChanged = true
+          };
+          applyReducerEffects(red.effects);
+          if (red.handled) {
+            break void
+          }
+        }
+      }
+    };
+
+    for (rawEvent in events) {
+      event = rawEvent;
+      // Update pointer/click-count/drag/key-lock facts before routing.
       event match {
-      | PointerMove{position} ->
-        !curPointer = PointerFact(Some(position), curPointer.optCaptured);
-        !pointerChanged = true
-      | PointerDown{position} ->
-        !curPointer = PointerFact(Some(position), curPointer.optCaptured);
-        !pointerChanged = true
-      | PointerUp{position} ->
-        !curPointer = PointerFact(Some(position), curPointer.optCaptured);
+      | PointerMove{position, modifiers, timeMs} ->
+        // Moving the pointer resets multi-click streaks (matching framework).
+        !curPointer = curPointer with {
+          optPosition => Some(position),
+          clickCount => 0,
+        };
+        !pointerChanged = true;
+        // Active Drag session: forward DragOverEvent to target under pointer.
+        curPointer.optDrag match {
+        | Some(drag) ->
+          proposed = TransferModes::proposedForModifiers(modifiers);
+          overEv = DragOverEvent{
+            position,
+            payload => drag.payload,
+            proposed,
+            modifiers,
+            timeMs,
+          };
+          this.hitTest(context, position).each(tid ->
+            runRoute(this.routeToRoot(tid), overEv)
+          );
+          continue
+        | None() ->
+          // Check 5px drag initiation threshold while primary button is held.
+          if (
+            curPointer.optPressButton == Some(PointerPrimary()) &&
+            curPointer.optCaptured.isNone()
+          ) {
+            curPointer.optPressPos.each(pressPos -> {
+              dx = position.dx - pressPos.dx;
+              dy = position.dy - pressPos.dy;
+              if (dx * dx + dy * dy > dragThresholdPx * dragThresholdPx) {
+                startEv = DragStartEvent{
+                  position => pressPos,
+                  modifiers,
+                  timeMs,
+                };
+                this.hitTest(context, pressPos).each(tid ->
+                  runRoute(this.routeToRoot(tid), startEv)
+                )
+              }
+            })
+          }
+        }
+      | PointerDown{position, button, modifiers, timeMs} ->
+        // Compute multi-click count (within multiClickDelayMs = 200ms).
+        nextClicks = if (
+          curPointer.lastClickButton == Some(button) &&
+          timeMs > 0 &&
+          timeMs - curPointer.lastClickTimeMs <= multiClickDelayMs
+        ) {
+          curPointer.clickCount + 1
+        } else {
+          1
+        };
+        !curPointer = curPointer with {
+          optPosition => Some(position),
+          optPressPos => Some(position),
+          optPressButton => Some(button),
+          lastClickTimeMs => timeMs,
+          lastClickButton => Some(button),
+          clickCount => nextClicks,
+        };
+        !pointerChanged = true;
+        !event = PointerDown{
+          position,
+          button,
+          modifiers,
+          clickCount => nextClicks,
+          timeMs,
+        }
+      | PointerUp{position, button, modifiers, timeMs} ->
+        activeClicks = Math.max(1, curPointer.clickCount);
+        optActiveDrag = curPointer.optDrag;
+        !curPointer = curPointer with {
+          optPosition => Some(position),
+          optPressPos => None(),
+          optPressButton => None(),
+          optDrag => None(),
+        };
+        !pointerChanged = true;
+        // Finish an active drag-and-drop session on primary button release.
+        optActiveDrag match {
+        | Some(drag) if (button == PointerPrimary()) ->
+          if (!drag.effectiveMode.isEmpty()) {
+            drag.optTargetId.each(tid ->
+              runRoute(
+                Array[tid],
+                DropEvent{
+                  position,
+                  payload => drag.payload,
+                  mode => drag.effectiveMode,
+                  timeMs,
+                },
+              )
+            )
+          };
+          runRoute(
+            Array[drag.sourceId],
+            DragEndEvent{mode => drag.effectiveMode, timeMs},
+          );
+          prevC = curCursor.current;
+          !curCursor = curCursor.reset();
+          !cursorChanged = true;
+          if (curCursor.current != prevC) {
+            hostEffects.push(ApplyCursor(curCursor.current))
+          };
+          continue
+        | _ -> void
+        };
+        !event = PointerUp{
+          position,
+          button,
+          modifiers,
+          clickCount => activeClicks,
+          timeMs,
+        }
+      | PointerWheel{position} ->
+        // Wheel resets multi-click streak; wheel continues routing even during
+        // an active drag (allows scrolling containers while dragging).
+        !curPointer = curPointer with {
+          optPosition => Some(position),
+          clickCount => 0,
+        };
         !pointerChanged = true
       | PointerLeave{} ->
-        !curPointer = PointerFact(None(), curPointer.optCaptured);
+        !curPointer = curPointer with {optPosition => None(), clickCount => 0};
         !pointerChanged = true
+      | KeyDown{key, modifiers, timeMs} ->
+        // Update lock/toggle keys (CapsLock, NumLock, ScrollLock, Insert).
+        locks = curPointer.keyLocks;
+        nextLocks = key match {
+        | KeyCapsLock() -> locks with {capsLock => !locks.capsLock}
+        | KeyNumLock() -> locks with {numLock => !locks.numLock}
+        | KeyScrollLock() -> locks with {scrollLock => !locks.scrollLock}
+        | KeyInsert() if (
+          !modifiers.ctrl &&
+          !modifiers.shift &&
+          !modifiers.alt
+        ) ->
+          locks with {insertMode => !locks.insertMode}
+        | _ -> locks
+        };
+        if (nextLocks != locks) {
+          !curPointer = curPointer with {keyLocks => nextLocks};
+          !pointerChanged = true
+        };
+        // Global shortcuts: Alt+F4 -> RequestQuit, ContextMenu -> ContextMenuEvent.
+        matchStandardShortcut(key, modifiers) match {
+        | Some(ShortcutQuit()) ->
+          hostEffects.push(RequestQuit());
+          continue
+        | Some(ShortcutContextMenu()) ->
+          curFocus.each(fid -> {
+            pos = this.geometryHdl.unsafeMaybeGet(context, fid)
+              .map(g -> g.rect().center())
+              .default(Geometry.Offset::zero);
+            runRoute(
+              this.routeToRoot(fid),
+              ContextMenuEvent{position => pos, timeMs},
+            )
+          });
+          continue
+        | _ -> void
+        }
       | _ -> void
       };
 
@@ -1162,55 +1484,35 @@ class Pipeline private (
         }
       | KeyDown _
       | KeyUp _
-      | TextInput _ ->
+      | TextInput _
+      | DeadKey _
+      | PasteEvent _ ->
         curFocus match {
         | Some(fid) -> this.routeToRoot(fid)
+        | None() -> Array[]
+        }
+      | ContextMenuEvent{position} ->
+        this.hitTest(context, position) match {
+        | Some(tid) -> this.routeToRoot(tid)
+        | None() -> Array[]
+        }
+      | DragStartEvent{position}
+      | DragOverEvent{position}
+      | DropEvent{position} ->
+        this.hitTest(context, position) match {
+        | Some(tid) -> this.routeToRoot(tid)
+        | None() -> Array[]
+        }
+      | DragEndEvent _ ->
+        curPointer.optDrag match {
+        | Some(d) -> Array[d.sourceId]
         | None() -> Array[]
         }
       | SemanticsEvent{target} -> Array[target]
       | TimerEvent _ -> Array[]
       };
 
-      // Run pure reducers along the route until handled.
-      for (tid in route) {
-        this.elementsHdl.unsafeMaybeGet(context, tid) match {
-        | None() -> void
-        | Some(el) ->
-          optGeom = this.geometryHdl.unsafeMaybeGet(context, tid);
-          rect = optGeom.map(g -> g.rect()).default(Geometry.Rect::zero());
-          optContentSize = optGeom.flatMap(g -> g.optContentSize) match {
-          | s @ Some _ -> s
-          | None() ->
-            // Bounded Scroll skips measuring its child during layout (to act
-            // as an invalidation boundary), so read the child's committed size
-            // directly here when needed by `reduceScroll`.
-            if (el.node is Scroll _ && !el.childIds.isEmpty()) {
-              this.geometryHdl.unsafeMaybeGet(context, el.childIds[0]).map(
-                cg -> cg.size,
-              )
-            } else {
-              None()
-            }
-          };
-          st = readState(tid, el.node);
-          red = reduceElement(context, el, rect, optContentSize, st, event);
-          if (red.state != st) {
-            pendingStates.set(tid, red.state)
-          };
-          if (red.capturePointer && curPointer.optCaptured != Some(tid)) {
-            !curPointer = PointerFact(curPointer.optPosition, Some(tid));
-            !pointerChanged = true
-          };
-          if (red.releasePointer && curPointer.optCaptured == Some(tid)) {
-            !curPointer = PointerFact(curPointer.optPosition, None());
-            !pointerChanged = true
-          };
-          applyReducerEffects(red.effects);
-          if (red.handled) {
-            break void
-          }
-        }
-      }
+      runRoute(route, event)
     };
 
     // Single transaction commit: apply all writes, then one `context.update()`.
@@ -1228,6 +1530,17 @@ class Pipeline private (
         this.focusHdl,
         SKStore.UnitID::singleton,
         FocusFact(curFocus),
+      )
+    };
+    if (cursorChanged) {
+      writeValue(context, this.cursorHdl, SKStore.UnitID::singleton, curCursor)
+    };
+    if (clipboardChanged) {
+      writeValue(
+        context,
+        this.clipboardHdl,
+        SKStore.UnitID::singleton,
+        curClipboard,
       )
     };
     for (kv in pendingStates.items()) {

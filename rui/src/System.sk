@@ -1,0 +1,644 @@
+module RUi;
+
+// ============================================================================
+// System Services: Native Cursors, Clipboard (multi-MIME), Drag-and-Drop
+// Transfer Negotiation, Standard Shortcuts, Multi-Click & Drag Threshold,
+// Dead-key / Unicode Composition, and Reactive Localization (i18n).
+// (PARITY.md section 6, excluding the JS/WASM bridge deferred for later.)
+// ============================================================================
+
+// ============================================================================
+// 1. Native Cursor Manager (28 cursor variants + store/reset stack)
+// ============================================================================
+
+base class Cursor uses Hashable, Equality, Show {
+  children =
+  | NoneCursor()
+  | DefaultCursor()
+  | HandCursor()
+  | OpenHandCursor()
+  | ClosedHandCursor()
+  | CrosshairCursor()
+  | DisappearCursor()
+  | MoveCursor()
+  | NorthResizeCursor()
+  | NorthEastResizeCursor()
+  | EastResizeCursor()
+  | SouthEastResizeCursor()
+  | SouthResizeCursor()
+  | SouthWestResizeCursor()
+  | WestResizeCursor()
+  | NorthWestResizeCursor()
+  | HorizontalResizeCursor()
+  | VerticalResizeCursor()
+  | TextCursor()
+  | WaitCursor()
+  | ForbiddenCursor()
+  | PlusCursor()
+  | QuestionCursor()
+  | DnDCopyCursor()
+  | DnDLinkCursor()
+  | DnDMoveCursor()
+  | DnDNoneCursor()
+  | DnDAskCursor()
+
+  fun code(): Int
+  | NoneCursor() -> 0
+  | DefaultCursor() -> 1
+  | HandCursor() -> 2
+  | OpenHandCursor() -> 3
+  | ClosedHandCursor() -> 4
+  | CrosshairCursor() -> 5
+  | DisappearCursor() -> 6
+  | MoveCursor() -> 7
+  | NorthResizeCursor() -> 8
+  | NorthEastResizeCursor() -> 9
+  | EastResizeCursor() -> 10
+  | SouthEastResizeCursor() -> 11
+  | SouthResizeCursor() -> 12
+  | SouthWestResizeCursor() -> 13
+  | WestResizeCursor() -> 14
+  | NorthWestResizeCursor() -> 15
+  | HorizontalResizeCursor() -> 16
+  | VerticalResizeCursor() -> 17
+  | TextCursor() -> 18
+  | WaitCursor() -> 19
+  | ForbiddenCursor() -> 20
+  | PlusCursor() -> 21
+  | QuestionCursor() -> 22
+  | DnDCopyCursor() -> 23
+  | DnDLinkCursor() -> 24
+  | DnDMoveCursor() -> 25
+  | DnDNoneCursor() -> 26
+  | DnDAskCursor() -> 27
+
+  static fun fromCode(code: Int): Cursor {
+    code match {
+    | 0 -> NoneCursor()
+    | 1 -> DefaultCursor()
+    | 2 -> HandCursor()
+    | 3 -> OpenHandCursor()
+    | 4 -> ClosedHandCursor()
+    | 5 -> CrosshairCursor()
+    | 6 -> DisappearCursor()
+    | 7 -> MoveCursor()
+    | 8 -> NorthResizeCursor()
+    | 9 -> NorthEastResizeCursor()
+    | 10 -> EastResizeCursor()
+    | 11 -> SouthEastResizeCursor()
+    | 12 -> SouthResizeCursor()
+    | 13 -> SouthWestResizeCursor()
+    | 14 -> WestResizeCursor()
+    | 15 -> NorthWestResizeCursor()
+    | 16 -> HorizontalResizeCursor()
+    | 17 -> VerticalResizeCursor()
+    | 18 -> TextCursor()
+    | 19 -> WaitCursor()
+    | 20 -> ForbiddenCursor()
+    | 21 -> PlusCursor()
+    | 22 -> QuestionCursor()
+    | 23 -> DnDCopyCursor()
+    | 24 -> DnDLinkCursor()
+    | 25 -> DnDMoveCursor()
+    | 26 -> DnDNoneCursor()
+    | 27 -> DnDAskCursor()
+    | _ -> DefaultCursor()
+    }
+  }
+
+  fun toString(): String {
+    `Cursor(${this.code()})`
+  }
+}
+
+// Reactive cursor state with a save/restore stack (used during drag-and-drop
+// and modal pointer captures).
+class CursorFact(
+  current: Cursor = DefaultCursor(),
+  saved: Array<Cursor> = Array[],
+) extends SKStore.File {
+  fun set(cursor: Cursor): CursorFact {
+    CursorFact(cursor, this.saved)
+  }
+
+  fun store(): CursorFact {
+    CursorFact(this.current, this.saved.concat(Array[this.current]))
+  }
+
+  fun reset(): CursorFact {
+    if (this.saved.isEmpty()) {
+      CursorFact(DefaultCursor(), Array[])
+    } else {
+      lastIdx = this.saved.size() - 1;
+      CursorFact(this.saved[lastIdx], this.saved.slice(0, lastIdx))
+    }
+  }
+}
+
+// ============================================================================
+// 2. Multi-MIME Clipboard
+// ============================================================================
+
+base class ClipboardType uses Hashable, Equality, Show {
+  children =
+  | ClipboardPlain()
+  | ClipboardHtml()
+  | ClipboardRtf()
+  | ClipboardFiles()
+  | ClipboardUrl()
+  | ClipboardMime(mime: String)
+
+  fun toMime(): String
+  | ClipboardPlain() -> "text/plain; charset=utf-8"
+  | ClipboardHtml() -> "text/html"
+  | ClipboardRtf() -> "text/rtf"
+  | ClipboardFiles() -> "application/file-list"
+  | ClipboardUrl() -> "text/uri-list"
+  | ClipboardMime(m) -> m
+
+  static fun fromMime(mime: String): ClipboardType {
+    mime.trim().lowercase() match {
+    | "application/file-list" -> ClipboardFiles()
+    | "text/html" -> ClipboardHtml()
+    | "text/rtf" -> ClipboardRtf()
+    | "text/plain" | "text/plain;charset=utf-8" | "text/plain;charset=utf8"
+    | "text/plain; charset=utf-8" ->
+      ClipboardPlain()
+    | "text/uri-list" -> ClipboardUrl()
+    | _ -> ClipboardMime(mime)
+    }
+  }
+
+  fun toString(): String {
+    this.toMime()
+  }
+}
+
+base class ClipboardPayload uses Hashable, Equality {
+  children =
+  | ClipText(text: String)
+  | ClipBytes(bytes: Array<UInt8>)
+}
+
+class ClipboardContent(
+  entries: Map<ClipboardType, ClipboardPayload> = Map[],
+) extends SKStore.File uses Equality {
+  const empty: ClipboardContent = ClipboardContent();
+
+  static fun plain(text: String): ClipboardContent {
+    ClipboardContent(Map[ClipboardPlain() => ClipText(text)])
+  }
+
+  fun withEntry(
+    kind: ClipboardType,
+    payload: ClipboardPayload,
+  ): ClipboardContent {
+    m = this.entries.clone();
+    m.set(kind, payload);
+    ClipboardContent(m.chill())
+  }
+
+  fun withText(kind: ClipboardType, text: String): ClipboardContent {
+    this.withEntry(kind, ClipText(text))
+  }
+
+  fun getPlain(): ?String {
+    this.getText(ClipboardPlain())
+  }
+
+  fun getHtml(): ?String {
+    this.getText(ClipboardHtml())
+  }
+
+  fun getRtf(): ?String {
+    this.getText(ClipboardRtf())
+  }
+
+  fun getUrl(): ?String {
+    this.getText(ClipboardUrl())
+  }
+
+  fun getFiles(): ?Array<String> {
+    this.getText(ClipboardFiles()).map(s ->
+      s.split(",").map(p -> p.trim()).filter(p -> !p.isEmpty()).toArray()
+    )
+  }
+
+  fun getText(kind: ClipboardType): ?String {
+    this.entries.maybeGet(kind).flatMap(p ->
+      p match {
+      | ClipText(t) -> Some(t)
+      | ClipBytes _ -> None()
+      }
+    )
+  }
+
+  fun getBytes(kind: ClipboardType): ?Array<UInt8> {
+    this.entries.maybeGet(kind).flatMap(p ->
+      p match {
+      | ClipBytes(b) -> Some(b)
+      | ClipText(t) -> Some(t.toBytes())
+      }
+    )
+  }
+
+  fun isEmpty(): Bool {
+    this.entries.isEmpty()
+  }
+}
+
+// ============================================================================
+// 3. Drag & Drop Transfer Negotiation
+// ============================================================================
+
+// Bitmask of allowed drag-and-drop transfer modes: Copy (1), Move (2), Link (4).
+value class TransferModes private (mask: Int) uses Hashable, Equality, Show {
+  const none: TransferModes = TransferModes(0);
+  const copy: TransferModes = TransferModes(1);
+  const move: TransferModes = TransferModes(2);
+  const link: TransferModes = TransferModes(4);
+  const copyOrMove: TransferModes = TransferModes(3);
+  const copyOrLink: TransferModes = TransferModes(5);
+  const linkOrMove: TransferModes = TransferModes(6);
+  const all: TransferModes = TransferModes(7);
+
+  fun isEmpty(): Bool {
+    this.mask == 0
+  }
+
+  fun contains(other: TransferModes): Bool {
+    other.mask != 0 && this.mask.and(other.mask) == other.mask
+  }
+
+  fun intersect(other: TransferModes): TransferModes {
+    TransferModes(this.mask.and(other.mask))
+  }
+
+  fun union(other: TransferModes): TransferModes {
+    TransferModes(this.mask.or(other.mask))
+  }
+
+  // Picks the effective single transfer mode from the negotiated intersection
+  // given the user's proposed mode (fallback priority: Move > Copy > Link).
+  fun choose(proposed: TransferModes): TransferModes {
+    if (this.isEmpty()) return static::none;
+    if (this.contains(proposed)) return proposed;
+    if (this.contains(static::move)) return static::move;
+    if (this.contains(static::copy)) return static::copy;
+    if (this.contains(static::link)) return static::link;
+    static::none
+  }
+
+  // Maps a negotiated single transfer mode to the matching DnD cursor.
+  fun toCursor(): Cursor {
+    if (this.mask == 1) {
+      DnDCopyCursor()
+    } else if (this.mask == 2) {
+      DnDMoveCursor()
+    } else if (this.mask == 4) {
+      DnDLinkCursor()
+    } else {
+      ForbiddenCursor()
+    }
+  }
+
+  // Proposed transfer mode derived from active keyboard modifiers during drag.
+  static fun proposedForModifiers(modifiers: Modifiers): TransferModes {
+    if (modifiers.ctrl) {
+      static::copy
+    } else if (modifiers.shift) {
+      static::link
+    } else {
+      static::move
+    }
+  }
+
+  fun toString(): String {
+    if (this.isEmpty()) return "none";
+    parts = mutable Vector<String>[];
+    if (this.contains(static::copy)) parts.push("copy");
+    if (this.contains(static::move)) parts.push("move");
+    if (this.contains(static::link)) parts.push("link");
+    parts.toArray().join("|")
+  }
+}
+
+// Drop target position relative to a hovered element (tree, tabs, list, etc.).
+base class DropTargetPosition uses Hashable, Equality, Show {
+  children =
+  | DropIn()
+  | DropOnTop()
+  | DropOnBottom()
+  | DropOnLeft()
+  | DropOnRight()
+
+  fun toString(): String
+  | DropIn() -> "in"
+  | DropOnTop() -> "top"
+  | DropOnBottom() -> "bottom"
+  | DropOnLeft() -> "left"
+  | DropOnRight() -> "right"
+}
+
+// Active drag-and-drop session stored in SKStore outside the reactive graph.
+class DragSession(
+  sourceId: ElementId,
+  payload: ClipboardContent,
+  allowed: TransferModes = TransferModes::copyOrMove,
+  optTargetId: ?ElementId = None(),
+  optTargetPosition: ?DropTargetPosition = None(),
+  effectiveMode: TransferModes = TransferModes::none,
+) extends SKStore.File uses Equality
+
+// Constants matching framework's pointer thresholds.
+const multiClickDelayMs: Int = 200;
+const dragThresholdPx: Float = 5.0;
+const keyRepeatInitialDelayMs: Int = 500;
+const keyRepeatIntervalMs: Int = 50;
+
+// ============================================================================
+// 4. Standard Keyboard Shortcuts, Lock Keys & Dead-Key / Unicode Composition
+// ============================================================================
+
+base class StandardShortcut uses Hashable, Equality, Show {
+  children =
+  | ShortcutSelectAll()
+  | ShortcutSave()
+  | ShortcutSaveAll()
+  | ShortcutFind()
+  | ShortcutFindAll()
+  | ShortcutReplace()
+  | ShortcutReplaceAll()
+  | ShortcutCopy()
+  | ShortcutCut()
+  | ShortcutPaste()
+  | ShortcutUndo()
+  | ShortcutRedo()
+  | ShortcutContextMenu()
+  | ShortcutQuit()
+
+  fun toString(): String
+  | ShortcutSelectAll() -> "select-all"
+  | ShortcutSave() -> "save"
+  | ShortcutSaveAll() -> "save-all"
+  | ShortcutFind() -> "find"
+  | ShortcutFindAll() -> "find-all"
+  | ShortcutReplace() -> "replace"
+  | ShortcutReplaceAll() -> "replace-all"
+  | ShortcutCopy() -> "copy"
+  | ShortcutCut() -> "cut"
+  | ShortcutPaste() -> "paste"
+  | ShortcutUndo() -> "undo"
+  | ShortcutRedo() -> "redo"
+  | ShortcutContextMenu() -> "context-menu"
+  | ShortcutQuit() -> "quit"
+}
+
+// Matches a KeyDown key + modifiers against the standard shortcut set
+// (matching framework/src/framework/BaseTypes.sk).
+fun matchStandardShortcut(
+  key: KeyCode,
+  modifiers: Modifiers,
+): ?StandardShortcut {
+  ctrlOrMeta = modifiers.ctrl || modifiers.meta;
+  (key, ctrlOrMeta, modifiers.shift, modifiers.alt) match {
+  | (KeyChar('a'), true, false, false)
+  | (KeyChar('A'), true, false, false) ->
+    Some(ShortcutSelectAll())
+  | (KeyChar('s'), true, false, false)
+  | (KeyChar('S'), true, false, false) ->
+    Some(ShortcutSave())
+  | (KeyChar('s'), true, true, false)
+  | (KeyChar('S'), true, true, false) ->
+    Some(ShortcutSaveAll())
+  | (KeyChar('f'), true, false, false)
+  | (KeyChar('F'), true, false, false) ->
+    Some(ShortcutFind())
+  | (KeyChar('f'), true, true, false)
+  | (KeyChar('F'), true, true, false) ->
+    Some(ShortcutFindAll())
+  | (KeyChar('h'), true, false, false)
+  | (KeyChar('H'), true, false, false) ->
+    Some(ShortcutReplace())
+  | (KeyChar('h'), true, true, false)
+  | (KeyChar('H'), true, true, false) ->
+    Some(ShortcutReplaceAll())
+  | (KeyChar('c'), true, false, false)
+  | (KeyChar('C'), true, false, false)
+  | (KeyInsert(), true, false, false) ->
+    Some(ShortcutCopy())
+  | (KeyChar('x'), true, false, false)
+  | (KeyChar('X'), true, false, false)
+  | (KeyDelete(), false, true, false) ->
+    Some(ShortcutCut())
+  | (KeyChar('v'), true, false, false)
+  | (KeyChar('V'), true, false, false)
+  | (KeyInsert(), false, true, false) ->
+    Some(ShortcutPaste())
+  | (KeyChar('z'), true, false, false)
+  | (KeyChar('Z'), true, false, false)
+  | (KeyBackspace(), false, false, true) ->
+    Some(ShortcutUndo())
+  | (KeyChar('y'), true, false, false)
+  | (KeyChar('Y'), true, false, false)
+  | (KeyChar('z'), true, true, false)
+  | (KeyChar('Z'), true, true, false) ->
+    Some(ShortcutRedo())
+  | (KeyContextMenu(), false, false, false) -> Some(ShortcutContextMenu())
+  | (KeyF4(), false, false, true) -> Some(ShortcutQuit())
+  | _ -> None()
+  }
+}
+
+// Keyboard lock/toggle state tracked across events.
+value class KeyLocks{
+  capsLock: Bool = false,
+  numLock: Bool = false,
+  scrollLock: Bool = false,
+  insertMode: Bool = false,
+} uses Hashable, Equality
+
+// Maps spacing dead-key diacritics to their Unicode combining mark so
+// `combineDeadKey` can compose accented characters cleanly.
+fun deadKeyCombiningMark(ch: Char): ?Char {
+  ch match {
+  | '`' ->
+    Some('\u0300') // grave
+  | '´' ->
+    Some('\u0301') // acute
+  | '^' ->
+    Some('\u0302') // circumflex
+  | '~' ->
+    Some('\u0303') // tilde
+  | '¯' ->
+    Some('\u0304') // macron
+  | '˘' ->
+    Some('\u0306') // breve
+  | '˙' ->
+    Some('\u0307') // dot above
+  | '¨' ->
+    Some('\u0308') // diaeresis
+  | '˚' ->
+    Some('\u030A') // ring above
+  | '˝' ->
+    Some('\u030B') // double acute
+  | 'ˇ' ->
+    Some('\u030C') // caron
+  | '¸' ->
+    Some('\u0327') // cedilla
+  | '˛' ->
+    Some('\u0328') // ogonek
+  | _ -> None()
+  }
+}
+
+// Composes a pending dead-key diacritic with the following base character
+// using Unicode NFC composition (returns both chars when no single precomposed
+// character exists, or the literal dead key when pressed twice).
+fun composeDeadKey(diacritic: Char, next: Char): String {
+  if (diacritic == next || next == ' ') {
+    return String::fromChars(Array[diacritic])
+  };
+  deadKeyCombiningMark(diacritic) match {
+  | Some(mark) ->
+    Unicode.combine(next, mark) match {
+    | Some(combined) -> String::fromChars(Array[combined])
+    | None() -> String::fromChars(Array[diacritic, next])
+    }
+  | None() -> String::fromChars(Array[diacritic, next])
+  }
+}
+
+// Resolves common AZERTY / AltGr combinations when the platform reports raw
+// key chars without layout translation.
+fun resolveAltGrChar(ch: Char, modifiers: Modifiers): ?Char {
+  if (modifiers.ctrl && modifiers.alt) {
+    ch match {
+    | 'è' -> Some('`')
+    | 'é' -> Some('~')
+    | _ -> None()
+    }
+  } else if (modifiers.alt && !modifiers.ctrl) {
+    ch match {
+    | 'n' -> Some('~')
+    | 'L' -> Some('|')
+    | _ -> None()
+    }
+  } else {
+    None()
+  }
+}
+
+// ============================================================================
+// 5. Reactive Localization / i18n (`LocaleStore`)
+// ============================================================================
+
+// Reactive translation catalog backed by an SKStore input directory:
+// changing a translation entry or switching locale only invalidates elements
+// that read the affected key.
+class LocaleEntryFile(value: String) extends SKStore.File
+
+class LocaleStore private (
+  localeHdl: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
+  entriesHdl: SKStore.EHandle<SKStore.SID, LocaleEntryFile>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String = "main",
+    initialLocale: String = "en_US",
+  ): LocaleStore {
+    baseDir = stageDir(prefix, "i18n");
+    localeHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      SKStore.StringFile::type,
+      context,
+      baseDir.sub("locale"),
+      Array[(SKStore.UnitID::singleton, SKStore.StringFile(initialLocale))],
+    );
+    entriesHdl = makeInputDir(
+      SKStore.SID::keyType,
+      LocaleEntryFile::type,
+      context,
+      baseDir.sub("entries"),
+    );
+    LocaleStore(localeHdl, entriesHdl)
+  }
+
+  static fun entryKey(
+    locale: String,
+    key: String,
+    optCategory: ?String = None(),
+  ): SKStore.SID {
+    optCategory match {
+    | Some(cat) -> SKStore.SID(`${locale}::${cat}::${key}`)
+    | None() -> SKStore.SID(`${locale}::${key}`)
+    }
+  }
+
+  fun setLocale(context: mutable SKStore.Context, locale: String): void {
+    writeValue(
+      context,
+      this.localeHdl,
+      SKStore.UnitID::singleton,
+      SKStore.StringFile(locale),
+    )
+  }
+
+  fun currentLocale(context: mutable SKStore.Context): String {
+    this.localeHdl.get(context, SKStore.UnitID::singleton).value
+  }
+
+  fun setTranslation(
+    context: mutable SKStore.Context,
+    locale: String,
+    key: String,
+    translated: String,
+    optCategory: ?String = None(),
+  ): void {
+    writeValue(
+      context,
+      this.entriesHdl,
+      static::entryKey(locale, key, optCategory),
+      LocaleEntryFile(translated),
+    )
+  }
+
+  // Translates any `base/src/foundation/Internationalization.sk` `Text`
+  // (`Raw`, `LocaleText`, `Format`) reactively against the current locale.
+  // Also parses the `[[category]]key` shorthand when present in `LocaleText`.
+  fun translate(context: mutable SKStore.Context, text: .Text): String {
+    text match {
+    | .Raw(s) -> s
+    | .LocaleText(rawKey, optCat) ->
+      (catOpt, key) = optCat match {
+      | Some(_) -> (optCat, rawKey)
+      | None() -> static::parseCategoryShorthand(rawKey)
+      };
+      loc = this.currentLocale(context);
+      this.entriesHdl.maybeGet(context, static::entryKey(loc, key, catOpt))
+        .map(f -> f.value)
+        .default(key)
+    | .Format(pattern, params) ->
+      out = this.translate(context, pattern);
+      params.eachWithIndex((idx, p) ->
+        !out = out.replace(`{${idx + 1}}`, this.translate(context, p))
+      );
+      out
+    }
+  }
+
+  static fun parseCategoryShorthand(raw: String): (?String, String) {
+    if (raw.startsWith("[[")) {
+      rest = raw.stripPrefix("[[");
+      parts = rest.split("]]");
+      if (parts.size() >= 2) {
+        cat = parts[0];
+        key = parts.slice(1, parts.size()).join("]]");
+        return (Some(cat), key)
+      }
+    };
+    (None(), raw)
+  }
+}
+
+module end;
