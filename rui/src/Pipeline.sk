@@ -491,7 +491,8 @@ fun isInteractiveNode(node: Node): Bool {
   | Split _
   | Scroll _
   | Input _
-  | TextEditor _ ->
+  | TextEditor _
+  | CodeEditor _ ->
     true
   | _ -> false
   }
@@ -506,6 +507,7 @@ fun isNodeDisabled(context: mutable SKStore.Context, node: Node): Bool {
   | Split{resizable} -> !resizable.get(context)
   | Input{enabled} -> !enabled.get(context)
   | TextEditor{enabled} -> !enabled.get(context)
+  | CodeEditor{enabled} -> !enabled.get(context)
   | _ -> false
   }
 }
@@ -1489,9 +1491,29 @@ class Pipeline private (
       | _ -> void
       };
 
-      // Handle Tab / Shift-Tab focus traversal at the dispatcher level.
+      // Handle Tab / Shift-Tab (and F2 / Shift-F2 for editable CodeEditor,
+      // which reserves Tab / Shift-Tab for indentation) focus traversal.
+      isEditableCodeEditorFocus = curFocus match {
+      | Some(fid) ->
+        this.elementsHdl.unsafeMaybeGet(context, fid) match {
+        | Some(el) ->
+          el.node match {
+          | ce @ CodeEditor _ ->
+            ce.enabled.unsafeGet(context) && !ce.readOnly.unsafeGet(context)
+          | _ -> false
+          }
+        | None() -> false
+        }
+      | None() -> false
+      };
       event match {
-      | KeyDown{key => KeyTab(), modifiers} ->
+      | KeyDown{
+        key,
+        modifiers,
+      } if (
+        (key == KeyTab() && !isEditableCodeEditorFocus) ||
+        (key == KeyF2() && isEditableCodeEditorFocus)
+      ) ->
         order = this.focusOrder(context);
         if (!order.isEmpty()) {
           nextFocus = curFocus match {

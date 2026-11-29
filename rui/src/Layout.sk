@@ -140,6 +140,8 @@ fun computeLayout(
   | Input _ -> layoutMinStyled(context, element, constraints, layouter)
   | node @ TextEditor _ ->
     layoutTextEditor(context, node, element, constraints, layouter)
+  | node @ CodeEditor _ ->
+    layoutCodeEditor(context, node, element, constraints, layouter)
   | Indicator _ -> layoutMinStyled(context, element, constraints, layouter)
   | node @ ImageView _ -> layoutImageView(context, node, constraints)
   | Component _ ->
@@ -316,6 +318,26 @@ fun layoutTextEditor(
   style = layouter.style(context, element.id);
   lineH = node.lineHeight.get(context);
   linesH = Math.max(1, node.buffer.lineCount(context)).toFloat() * lineH;
+  preferred = style.padding
+    .inflateSize(Geometry.Size(style.minSize.width, linesH))
+    .max(style.minSize);
+  LayoutResult(constraints.constrain(preferred))
+}
+
+fun layoutCodeEditor(
+  context: mutable SKStore.Context,
+  node: CodeEditor,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  // Layout invalidation boundary when tight: never reads lineCount or folds.
+  if (constraints.isTight()) {
+    return LayoutResult(constraints.biggest())
+  };
+  style = layouter.style(context, element.id);
+  lineH = node.lineHeight.get(context);
+  linesH = Math.max(1, node.document.lineCount(context)).toFloat() * lineH;
   preferred = style.padding
     .inflateSize(Geometry.Size(style.minSize.width, linesH))
     .max(style.minSize);

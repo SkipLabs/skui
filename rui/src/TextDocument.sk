@@ -1,0 +1,1106 @@
+module RUi;
+
+// ============================================================================
+// Shared TextDocument SKStore Core (PARITY.md section 1.2)
+//
+// Shared by both `CodeEditor` (O(1) monospace grid) and `MarkdownView`
+// (proportional block reader + fold):
+// - Per-line stable SKStore `IID` storage (`TextBuffer`)
+// - Line-ID keyed `LineAnnotation`s (errors, warnings, breakpoints, git,
+//   search hits) consumed by both the annotation gutter and overview scrollbar
+// - `FoldingModel` & `FoldingProjection` (logical line <-> visible row) with
+//   automatic Skip brace/comment and Markdown heading/fence fold detection
+// - Incremental multi-line `SyntaxLanguage` highlighting cache (stops
+//   propagating as soon as a line's exit `LexState` is unchanged)
+// - Patch-based Undo/Redo history (`DocPatch`)
+// - `Indentation` (Space/Tabulation + display<->text column mapping + visible
+//   whitespace `·`/`―→`) & `EndLine` (`CR`/`LF`/`CRLF`)
+// - Line-level diffing on external text updates preserving unchanged line IDs
+// ============================================================================
+
+// ============================================================================
+// 1. Positions, Ranges, Indentation, EndLine & StorePolicy
+// ============================================================================
+
+value class DocPosition(line: Int, col: Int) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    `[${this.line + 1}:${this.col + 1}]`
+  }
+}
+
+value class DocRange(
+  start: DocPosition,
+  end: DocPosition,
+) uses Hashable, Orderable {
+  static fun normalized(a: DocPosition, b: DocPosition): DocRange {
+    if (a <= b) DocRange(a, b) else DocRange(b, a)
+  }
+
+  fun isEmpty(): Bool {
+    this.start == this.end
+  }
+}
+
+base class Indentation uses Hashable, Equality {
+  children =
+  | IndentSpaces(size: Int = 2)
+  | IndentTabs(size: Int = 4)
+
+  fun tabWidth(): Int {
+    this match {
+    | IndentSpaces(s) -> Math.max(1, s)
+    | IndentTabs(s) -> Math.max(1, s)
+    }
+  }
+
+  // Returns the indent string inserted for one tab stop at `displayCol`.
+  fun indentUnit(displayCol: Int = 0): String {
+    this match {
+    | IndentTabs _ -> "\t"
+    | IndentSpaces(s) ->
+      w = Math.max(1, s);
+      rem = w - (displayCol % w);
+      String::fromChars(Array::fill(rem, ' '))
+    }
+  }
+}
+
+base class EndLine uses Hashable, Equality, Show {
+  children =
+  | EndLineLF()
+  | EndLineCR()
+  | EndLineCRLF()
+
+  fun separator(): String
+  | EndLineLF() -> "\n"
+  | EndLineCR() -> "\r"
+  | EndLineCRLF() -> "\r\n"
+
+  fun toString(): String
+  | EndLineLF() -> "LF"
+  | EndLineCR() -> "CR"
+  | EndLineCRLF() -> "CRLF"
+
+  static fun detect(raw: String): EndLine {
+    if (raw.contains("\r\n")) {
+      EndLineCRLF()
+    } else if (raw.contains("\r")) {
+      EndLineCR()
+    } else {
+      EndLineLF()
+    }
+  }
+}
+
+base class StorePolicy uses Hashable, Equality {
+  children =
+  | StoreOnChange()
+  | StoreOnSave()
+  | StoreOnFocusLost()
+}
+
+// Maps a char index on `line` to its tab-expanded display column.
+fun textColToDisplay(line: String, col: Int, tabSize: Int = 4): Int {
+  w = Math.max(1, tabSize);
+  chars = line.chars().collect(Array);
+  limit = Math.clamp(col, 0, chars.size());
+  disp = 0;
+  for (i in Range(0, limit)) {
+    if (chars[i] == '\t') {
+      !disp = disp + (w - (disp % w))
+    } else {
+      !disp = disp + 1
+    }
+  };
+  disp
+}
+
+// Maps a tab-expanded display column back to the nearest char index on `line`.
+fun displayColToText(line: String, targetDisp: Int, tabSize: Int = 4): Int {
+  w = Math.max(1, tabSize);
+  chars = line.chars().collect(Array);
+  disp = 0;
+  for (i in Range(0, chars.size())) {
+    if (disp >= targetDisp) return i;
+    adv = if (chars[i] == '\t') w - (disp % w) else 1;
+    if (targetDisp < disp + adv) {
+      return if (targetDisp - disp < adv / 2) i else i + 1
+    };
+    !disp = disp + adv
+  };
+  chars.size()
+}
+
+// Expands tabs to tab stops and optionally replaces whitespace with visible
+// markers (`'·'` for spaces, `'―'` + `'→'` for tabs, matching framework).
+fun renderMonospaceLine(
+  line: String,
+  tabSize: Int = 4,
+  showWhitespace: Bool = false,
+): String {
+  w = Math.max(1, tabSize);
+  out = mutable Vector<Char>[];
+  col = 0;
+  for (c in line.chars()) {
+    if (c == '\t') {
+      adv = w - (col % w);
+      for (k in Range(0, adv)) {
+        if (showWhitespace) {
+          out.push(if (k == adv - 1) '→' else '―')
+        } else {
+          out.push(' ')
+        }
+      };
+      !col = col + adv
+    } else if (c == ' ' && showWhitespace) {
+      out.push('·');
+      !col = col + 1
+    } else {
+      out.push(c);
+      !col = col + 1
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+// ============================================================================
+// 2. Line-ID Keyed Annotations (Gutter + Overview Scrollbar Markers)
+// ============================================================================
+
+base class AnnotationKind uses Hashable, Equality, Show {
+  children =
+  | AnnotError()
+  | AnnotWarning()
+  | AnnotInfo()
+  | AnnotBreakpoint()
+  | AnnotGitAdd()
+  | AnnotGitModified()
+  | AnnotGitDelete()
+  | AnnotSearchHit()
+
+  fun defaultColor(): .Color
+  | AnnotError() -> .Color::rgbaInt(220, 38, 38, 255)
+  | AnnotWarning() -> .Color::rgbaInt(234, 138, 0, 255)
+  | AnnotInfo() -> .Color::rgbaInt(37, 99, 235, 255)
+  | AnnotBreakpoint() -> .Color::rgbaInt(185, 28, 28, 255)
+  | AnnotGitAdd() -> .Color::rgbaInt(22, 163, 74, 255)
+  | AnnotGitModified() -> .Color::rgbaInt(37, 99, 235, 255)
+  | AnnotGitDelete() -> .Color::rgbaInt(220, 38, 38, 255)
+  | AnnotSearchHit() -> .Color::rgbaInt(234, 179, 8, 255)
+
+  fun toString(): String
+  | AnnotError() -> "error"
+  | AnnotWarning() -> "warning"
+  | AnnotInfo() -> "info"
+  | AnnotBreakpoint() -> "breakpoint"
+  | AnnotGitAdd() -> "git-add"
+  | AnnotGitModified() -> "git-modified"
+  | AnnotGitDelete() -> "git-delete"
+  | AnnotSearchHit() -> "search-hit"
+}
+
+class LineAnnotation(
+  kind: AnnotationKind,
+  message: String = "",
+  optColor: ?.Color = None(),
+) uses Hashable, Equality {
+  fun color(): .Color {
+    this.optColor.default(this.kind.defaultColor())
+  }
+}
+
+class LineAnnotationsFile(
+  items: Array<LineAnnotation> = Array[],
+) extends SKStore.File uses Equality
+
+// One colored marker projected onto the overview scrollbar track [0.0..1.0].
+class OverviewMarker(
+  lineId: Int,
+  visibleRow: Int,
+  ratioY: Float,
+  kind: AnnotationKind,
+  color: .Color,
+) uses Equality
+
+// ============================================================================
+// 3. Folding Model & Projection (Logical Line <-> Visible Row)
+// ============================================================================
+
+class FoldRegion(
+  startLine: Int,
+  endLine: Int,
+  startLineId: Int,
+  placeholder: String = "…",
+) uses Hashable, Equality
+
+class FoldingProjection(
+  // Ordered logical line indices currently visible (excluding folded interiors).
+  visibleLines: Array<Int>,
+  // Map from startLine -> FoldRegion for all detected foldable regions.
+  foldablesByStart: Map<Int, FoldRegion>,
+  // Set of startLine indices currently collapsed.
+  collapsedStarts: Set<Int>,
+) {
+  fun visibleCount(): Int {
+    this.visibleLines.size()
+  }
+
+  fun visibleToLogical(visibleRow: Int): Int {
+    if (this.visibleLines.isEmpty()) return 0;
+    this.visibleLines[Math.clamp(visibleRow, 0, this.visibleLines.size() - 1)]
+  }
+
+  fun logicalToVisible(logicalLine: Int): Int {
+    best = 0;
+    for (i in Range(0, this.visibleLines.size())) {
+      if (this.visibleLines[i] <= logicalLine) !best = i else break void
+    };
+    best
+  }
+
+  fun isFoldable(logicalLine: Int): Bool {
+    this.foldablesByStart.containsKey(logicalLine)
+  }
+
+  fun isCollapsed(logicalLine: Int): Bool {
+    this.collapsedStarts.contains(logicalLine)
+  }
+
+  fun collapsedHiddenCount(logicalLine: Int): Int {
+    if (!this.collapsedStarts.contains(logicalLine)) return 0;
+    this.foldablesByStart.maybeGet(logicalLine) match {
+    | Some(reg) -> Math.max(0, reg.endLine - reg.startLine)
+    | None() -> 0
+    }
+  }
+}
+
+// Detects foldable regions for Skip (`{ ... }`, multi-line `/* ... */`) or
+// Markdown (headings `#`..`######` sections and fenced ` ``` ` blocks).
+fun detectFoldRegions(
+  lines: Array<String>,
+  lineIds: Array<Int>,
+  language: SyntaxLanguage,
+): Array<FoldRegion> {
+  n = Math.min(lines.size(), lineIds.size());
+  regions = mutable Vector<FoldRegion>[];
+  language match {
+  | MarkdownLanguage() ->
+    // 1. Fenced code blocks.
+    fenceStart: ?Int = None();
+    // Stack of (headingLevel, startLine).
+    headingStack = mutable Vector<(Int, Int)>[];
+    for (i in Range(0, n)) {
+      t = lines[i].trim();
+      if (t.startsWith("```")) {
+        fenceStart match {
+        | None() -> !fenceStart = Some(i)
+        | Some(s) ->
+          if (i > s) {
+            regions.push(FoldRegion(s, i, lineIds[s], "```…```"))
+          };
+          !fenceStart = None()
+        };
+        continue
+      };
+      if (fenceStart.isSome()) continue;
+      // Heading level 1..6.
+      if (t.startsWith("#")) {
+        lvl = 0;
+        for (ch in t.chars()) {
+          if (ch == '#' && lvl < 6) !lvl = lvl + 1 else break void
+        };
+        if (lvl > 0) {
+          while (
+            !headingStack.isEmpty() &&
+            headingStack[headingStack.size() - 1].i0 >= lvl
+          ) {
+            (_, sLine) = headingStack.pop();
+            if (i - 1 > sLine) {
+              regions.push(FoldRegion(sLine, i - 1, lineIds[sLine], "…"))
+            }
+          };
+          headingStack.push((lvl, i))
+        }
+      }
+    };
+    while (!headingStack.isEmpty()) {
+      (_, sLine) = headingStack.pop();
+      if (n - 1 > sLine) {
+        regions.push(FoldRegion(sLine, n - 1, lineIds[sLine], "…"))
+      }
+    }
+  | SkipLanguage()
+  | PlainLanguage() ->
+    // Brace `{ ... }` and block comment `/* ... */` regions.
+    braceStack = mutable Vector<Int>[];
+    commentStart: ?Int = None();
+    for (i in Range(0, n)) {
+      chars = lines[i].chars().collect(Array);
+      m = chars.size();
+      j = 0;
+      inStr: ?Char = None();
+      while (j < m) {
+        c = chars[j];
+        if (commentStart.isSome()) {
+          if (c == '*' && j + 1 < m && chars[j + 1] == '/') {
+            cs = commentStart.fromSome();
+            if (i > cs) {
+              regions.push(FoldRegion(cs, i, lineIds[cs], "/* … */"))
+            };
+            !commentStart = None();
+            !j = j + 2;
+            continue
+          };
+          !j = j + 1;
+          continue
+        };
+        inStr match {
+        | Some(q) ->
+          if (c == '\\' && j + 1 < m) {
+            !j = j + 2;
+            continue
+          };
+          if (c == q) !inStr = None();
+          !j = j + 1;
+          continue
+        | None() -> void
+        };
+        if (c == '/' && j + 1 < m && chars[j + 1] == '/') break void;
+        if (c == '/' && j + 1 < m && chars[j + 1] == '*') {
+          !commentStart = Some(i);
+          !j = j + 2;
+          continue
+        };
+        if (c == '"' || c == '\'') {
+          !inStr = Some(c);
+          !j = j + 1;
+          continue
+        };
+        if (c == '{') {
+          braceStack.push(i)
+        } else if (c == '}' && !braceStack.isEmpty()) {
+          startL = braceStack.pop();
+          if (i > startL) {
+            regions.push(FoldRegion(startL, i, lineIds[startL], "{ … }"))
+          }
+        };
+        !j = j + 1
+      }
+    }
+  };
+  regions.toArray()
+}
+
+// ============================================================================
+// 4. Patch-Based Undo / Redo History
+// ============================================================================
+
+class DocPatch(
+  startLine: Int,
+  oldLines: Array<String>,
+  newLines: Array<String>,
+  beforeCaret: DocPosition,
+  afterCaret: DocPosition,
+) uses Equality
+
+class DocHistoryFile(
+  patches: Array<DocPatch> = Array[],
+  index: Int = 0,
+) extends SKStore.File
+
+// ============================================================================
+// 5. TextDocument (Shared Incremental SKStore Document Core)
+// ============================================================================
+
+class TextDocument private (
+  name: String,
+  buffer: TextBuffer,
+  languageProp: Prop<SyntaxLanguage>,
+  indentationProp: Prop<Indentation>,
+  endLineProp: Prop<EndLine>,
+  annotationsHdl: SKStore.EHandle<SKStore.IID, LineAnnotationsFile>,
+  foldedStartsHdl: SKStore.EHandle<SKStore.IID, SKStore.BoolFile>,
+  syntaxHdl: SKStore.EHandle<SKStore.IID, LineSyntax>,
+  historyHdl: SKStore.EHandle<SKStore.UnitID, DocHistoryFile>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    name: String,
+    initialText: String = "",
+    language: SyntaxLanguage = PlainLanguage(),
+    indentation: Indentation = IndentSpaces(2),
+    optEndLine: ?EndLine = None(),
+  ): TextDocument {
+    detectedEnd = optEndLine.default(EndLine::detect(initialText));
+    normalized = initialText.replace("\r\n", "\n").replace("\r", "\n");
+    buffer = TextBuffer::create(context, name, normalized);
+    baseDir = stageDir("text-docs", name);
+    languageProp = Prop::create(context, `doc-${name}-lang`, language);
+    indentationProp = Prop::create(context, `doc-${name}-indent`, indentation);
+    endLineProp = Prop::create(context, `doc-${name}-eol`, detectedEnd);
+    annotationsHdl = makeInputDir(
+      SKStore.IID::keyType,
+      LineAnnotationsFile::type,
+      context,
+      baseDir.sub("annotations"),
+    );
+    foldedStartsHdl = makeInputDir(
+      SKStore.IID::keyType,
+      SKStore.BoolFile::type,
+      context,
+      baseDir.sub("folds"),
+    );
+    syntaxHdl = makeInputDir(
+      SKStore.IID::keyType,
+      LineSyntax::type,
+      context,
+      baseDir.sub("syntax"),
+    );
+    historyHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      DocHistoryFile::type,
+      context,
+      baseDir.sub("history"),
+      Array[(SKStore.UnitID::singleton, DocHistoryFile())],
+    );
+    doc = TextDocument(
+      name,
+      buffer,
+      languageProp,
+      indentationProp,
+      endLineProp,
+      annotationsHdl,
+      foldedStartsHdl,
+      syntaxHdl,
+      historyHdl,
+    );
+    _ = doc.rescanSyntaxFrom(context, 0);
+    doc
+  }
+
+  // ---- Tracked reads (inside reactive computations) ----
+
+  fun lineCount(context: mutable SKStore.Context): Int {
+    this.buffer.lineCount(context)
+  }
+
+  fun lineIds(context: mutable SKStore.Context): Array<Int> {
+    this.buffer.lineIds(context)
+  }
+
+  fun lineById(context: mutable SKStore.Context, lineId: Int): String {
+    this.buffer.lineById(context, lineId)
+  }
+
+  fun lineAt(context: mutable SKStore.Context, index: Int): String {
+    this.buffer.lineAt(context, index)
+  }
+
+  fun language(context: mutable SKStore.Context): SyntaxLanguage {
+    this.languageProp.get(context)
+  }
+
+  fun indentation(context: mutable SKStore.Context): Indentation {
+    this.indentationProp.get(context)
+  }
+
+  fun endLine(context: mutable SKStore.Context): EndLine {
+    this.endLineProp.get(context)
+  }
+
+  fun annotationsForLineId(
+    context: mutable SKStore.Context,
+    lineId: Int,
+  ): Array<LineAnnotation> {
+    this.annotationsHdl.maybeGet(context, SKStore.IID(lineId))
+      .map(f -> f.items)
+      .default(Array[])
+  }
+
+  fun syntaxForLineId(
+    context: mutable SKStore.Context,
+    lineId: Int,
+  ): LineSyntax {
+    this.syntaxHdl.maybeGet(context, SKStore.IID(lineId)).default(
+      LineSyntax(LexNormal(), LexNormal(), Array[]),
+    )
+  }
+
+  fun isFoldedById(context: mutable SKStore.Context, lineId: Int): Bool {
+    this.foldedStartsHdl.maybeGet(context, SKStore.IID(lineId))
+      .map(f -> f.value)
+      .default(false)
+  }
+
+  // Computes the active FoldingProjection (tracked against line order,
+  // line contents, language, and collapsed fold IDs).
+  fun foldingProjection(context: mutable SKStore.Context): FoldingProjection {
+    ids = this.buffer.lineIds(context);
+    n = ids.size();
+    lines = ids.map(id -> this.buffer.lineById(context, id));
+    lang = this.languageProp.get(context);
+    regions = detectFoldRegions(lines, ids, lang);
+    foldables = mutable Map<Int, FoldRegion>[];
+    collapsed = mutable Set<Int>[];
+    for (r in regions) {
+      if (!foldables.containsKey(r.startLine)) {
+        foldables.set(r.startLine, r)
+      };
+      if (this.isFoldedById(context, r.startLineId)) {
+        collapsed.add(r.startLine)
+      }
+    };
+    vis = mutable Vector<Int>[];
+    i = 0;
+    while (i < n) {
+      vis.push(i);
+      if (collapsed.contains(i)) {
+        foldables.maybeGet(i) match {
+        | Some(reg) -> !i = Math.max(i + 1, reg.endLine + 1)
+        | None() -> !i = i + 1
+        }
+      } else {
+        !i = i + 1
+      }
+    };
+    FoldingProjection(vis.toArray(), foldables.chill(), collapsed.chill())
+  }
+
+  // Maps all line annotations onto overview scrollbar marker positions.
+  fun overviewMarkers(
+    context: mutable SKStore.Context,
+    proj: FoldingProjection,
+  ): Array<OverviewMarker> {
+    ids = this.buffer.lineIds(context);
+    visCount = Math.max(1, proj.visibleCount());
+    out = mutable Vector<OverviewMarker>[];
+    for (vRow in Range(0, proj.visibleCount())) {
+      logIdx = proj.visibleLines[vRow];
+      if (logIdx >= 0 && logIdx < ids.size()) {
+        lid = ids[logIdx];
+        annots = this.annotationsForLineId(context, lid);
+        if (!annots.isEmpty()) {
+          first = annots[0];
+          ratio = vRow.toFloat() / visCount.toFloat();
+          out.push(OverviewMarker(lid, vRow, ratio, first.kind, first.color()))
+        }
+      }
+    };
+    out.toArray()
+  }
+
+  // ---- Untracked reads ----
+
+  fun unsafeLineIds(context: readonly SKStore.Context): Array<Int> {
+    this.buffer.unsafeLineIds(context)
+  }
+
+  fun unsafeLineCount(context: readonly SKStore.Context): Int {
+    this.buffer.unsafeLineCount(context)
+  }
+
+  fun unsafeLineAt(context: readonly SKStore.Context, index: Int): String {
+    this.buffer.unsafeLineAt(context, index)
+  }
+
+  fun unsafeText(context: readonly SKStore.Context): String {
+    eol = this.endLineProp.unsafeGet(context).separator();
+    ids = this.buffer.unsafeLineIds(context);
+    ids.map(id -> this.buffer.unsafeLineById(context, id)).join(eol)
+  }
+
+  fun unsafeIsFoldedById(context: readonly SKStore.Context, lineId: Int): Bool {
+    this.foldedStartsHdl.unsafeMaybeGet(context, SKStore.IID(lineId))
+      .map(f -> f.value)
+      .default(false)
+  }
+
+  fun unsafeSyntaxForLineId(
+    context: readonly SKStore.Context,
+    lineId: Int,
+  ): LineSyntax {
+    this.syntaxHdl.unsafeMaybeGet(context, SKStore.IID(lineId)).default(
+      LineSyntax(LexNormal(), LexNormal(), Array[]),
+    )
+  }
+
+  // ---- Mutations (outside reactive computations) ----
+
+  fun setLanguage(
+    context: mutable SKStore.Context,
+    language: SyntaxLanguage,
+  ): void {
+    this.languageProp.set(context, language);
+    _ = this.rescanSyntaxFrom(context, 0)
+  }
+
+  fun setIndentation(
+    context: mutable SKStore.Context,
+    indent: Indentation,
+  ): void {
+    this.indentationProp.set(context, indent)
+  }
+
+  fun setEndLine(context: mutable SKStore.Context, eol: EndLine): void {
+    this.endLineProp.set(context, eol)
+  }
+
+  fun setAnnotations(
+    context: mutable SKStore.Context,
+    lineId: Int,
+    annotations: Array<LineAnnotation>,
+  ): void {
+    if (annotations.isEmpty()) {
+      removeValue(context, this.annotationsHdl, SKStore.IID(lineId))
+    } else {
+      writeValue(
+        context,
+        this.annotationsHdl,
+        SKStore.IID(lineId),
+        LineAnnotationsFile(annotations),
+      )
+    }
+  }
+
+  fun addAnnotation(
+    context: mutable SKStore.Context,
+    lineId: Int,
+    annotation: LineAnnotation,
+  ): void {
+    cur = this.annotationsHdl.unsafeMaybeGet(context, SKStore.IID(lineId))
+      .map(f -> f.items)
+      .default(Array[]);
+    this.setAnnotations(context, lineId, cur.concat(Array[annotation]))
+  }
+
+  fun setFolded(
+    context: mutable SKStore.Context,
+    lineId: Int,
+    folded: Bool,
+  ): void {
+    if (folded) {
+      writeValue(
+        context,
+        this.foldedStartsHdl,
+        SKStore.IID(lineId),
+        SKStore.BoolFile(true),
+      )
+    } else {
+      removeValue(context, this.foldedStartsHdl, SKStore.IID(lineId))
+    }
+  }
+
+  fun toggleFold(context: mutable SKStore.Context, lineId: Int): void {
+    this.setFolded(context, lineId, !this.unsafeIsFoldedById(context, lineId))
+  }
+
+  // Incremental syntax rescan starting at `startLine`.
+  // Stops immediately as soon as a line's `exitState` equals its previously
+  // stored `exitState` and its entry state matched, so editing line k only
+  // updates line k (unless it opens/closes a multi-line comment/string/fence).
+  // Returns the number of lines re-tokenized (useful for verification/tests).
+  fun rescanSyntaxFrom(
+    context: mutable SKStore.Context,
+    startLine: Int,
+    minLinesToRescan: Int = 1,
+  ): Int {
+    assertOutsideComputation(context);
+    ids = this.buffer.unsafeLineIds(context);
+    n = ids.size();
+    if (n == 0) return 0;
+    lang = this.languageProp.unsafeGet(context);
+    fromIdx = Math.clamp(startLine, 0, n - 1);
+    entry: LexState = if (fromIdx == 0) {
+      LexNormal()
+    } else {
+      this.syntaxHdl.unsafeMaybeGet(context, SKStore.IID(ids[fromIdx - 1]))
+        .map(s -> s.exitState)
+        .default(LexNormal())
+    };
+    rescanned = 0;
+    for (i in Range(fromIdx, n)) {
+      lid = ids[i];
+      prevOpt = this.syntaxHdl.unsafeMaybeGet(context, SKStore.IID(lid));
+      mustCompute =
+        rescanned < minLinesToRescan ||
+        (prevOpt match {
+        | Some(prev) -> prev.entryState != entry
+        | None() -> true
+        });
+      if (!mustCompute) break void;
+      lineStr = this.buffer.unsafeLineById(context, lid);
+      nextSyn = tokenizeLine(lineStr, lang, entry);
+      writeValue(context, this.syntaxHdl, SKStore.IID(lid), nextSyn);
+      !rescanned = rescanned + 1;
+      !entry = nextSyn.exitState
+    };
+    rescanned
+  }
+
+  // Applies a line-range splice directly to `TextBuffer` (preserving line IDs
+  // outside `[startLine, startLine + oldCount)`) and rescans syntax from
+  // `startLine`.
+  private fun applyLineSplice(
+    context: mutable SKStore.Context,
+    startLine: Int,
+    oldCount: Int,
+    newLines: Array<String>,
+  ): void {
+    ids = this.buffer.unsafeLineIds(context);
+    n = ids.size();
+    s = Math.clamp(startLine, 0, n);
+    e = Math.clamp(s + oldCount, s, n);
+    // Fast path: 1-for-1 single-line edit -> keep line ID, never touch orderProp!
+    if (oldCount == 1 && newLines.size() == 1 && s < n) {
+      this.buffer.setLine(context, s, newLines[0]);
+      _ = this.rescanSyntaxFrom(context, s, 1);
+      return void
+    };
+    reuse = Math.min(e - s, newLines.size());
+    for (k in Range(0, reuse)) {
+      this.buffer.setLine(context, s + k, newLines[k])
+    };
+    // Remove excess old lines.
+    for (k in Range(reuse, e - s)) {
+      oldId = ids[s + k];
+      removeValue(context, this.buffer.linesHdl, SKStore.IID(oldId));
+      removeValue(context, this.syntaxHdl, SKStore.IID(oldId));
+      removeValue(context, this.annotationsHdl, SKStore.IID(oldId));
+      removeValue(context, this.foldedStartsHdl, SKStore.IID(oldId))
+    };
+    // Allocate IDs for extra new lines.
+    nextId = this.buffer.nextIdProp.unsafeGet(context);
+    addedIds = mutable Vector<Int>[];
+    for (k in Range(reuse, newLines.size())) {
+      nid = nextId;
+      !nextId = nextId + 1;
+      writeValue(
+        context,
+        this.buffer.linesHdl,
+        SKStore.IID(nid),
+        LineFile(newLines[k]),
+      );
+      addedIds.push(nid)
+    };
+    newOrder = mutable Vector<Int>[];
+    for (i in Range(0, s)) newOrder.push(ids[i]);
+    for (k in Range(0, reuse)) newOrder.push(ids[s + k]);
+    for (nid in addedIds) newOrder.push(nid);
+    for (i in Range(e, n)) newOrder.push(ids[i]);
+    if (newOrder.isEmpty()) {
+      nid = nextId;
+      !nextId = nextId + 1;
+      writeValue(context, this.buffer.linesHdl, SKStore.IID(nid), LineFile(""));
+      newOrder.push(nid)
+    };
+    this.buffer.nextIdProp.set(context, nextId);
+    this.buffer.orderProp.set(context, newOrder.toArray());
+    _ = this.rescanSyntaxFrom(context, s, Math.max(1, newLines.size()))
+  }
+
+  private fun recordPatch(
+    context: mutable SKStore.Context,
+    patch: DocPatch,
+  ): void {
+    h = this.historyHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    truncated = h.patches.slice(0, Math.clamp(h.index, 0, h.patches.size()));
+    nextPatches = truncated.concat(Array[patch]);
+    writeValue(
+      context,
+      this.historyHdl,
+      SKStore.UnitID::singleton,
+      DocHistoryFile(nextPatches, nextPatches.size()),
+    )
+  }
+
+  // Extracts the substring covered by `range`.
+  fun unsafeRangeText(
+    context: readonly SKStore.Context,
+    range: DocRange,
+  ): String {
+    n = this.buffer.unsafeLineCount(context);
+    if (n == 0 || range.isEmpty()) return "";
+    l0 = Math.clamp(range.start.line, 0, n - 1);
+    l1 = Math.clamp(range.end.line, 0, n - 1);
+    if (l0 == l1) {
+      chars = this.buffer.unsafeLineAt(context, l0).chars().collect(Array);
+      c0 = Math.clamp(range.start.col, 0, chars.size());
+      c1 = Math.clamp(range.end.col, c0, chars.size());
+      return String::fromChars(chars.slice(c0, c1))
+    };
+    out = mutable Vector<String>[];
+    firstChars = this.buffer.unsafeLineAt(context, l0).chars().collect(Array);
+    c0 = Math.clamp(range.start.col, 0, firstChars.size());
+    out.push(String::fromChars(firstChars.slice(c0, firstChars.size())));
+    for (li in Range(l0 + 1, l1)) {
+      out.push(this.buffer.unsafeLineAt(context, li))
+    };
+    lastChars = this.buffer.unsafeLineAt(context, l1).chars().collect(Array);
+    c1 = Math.clamp(range.end.col, 0, lastChars.size());
+    out.push(String::fromChars(lastChars.slice(0, c1)));
+    eol = this.endLineProp.unsafeGet(context).separator();
+    out.toArray().join(eol)
+  }
+
+  // Replaces `range` with `inserted` (splitting on CR/LF/CRLF), records a
+  // `DocPatch` for Undo/Redo, and returns the resulting caret `DocPosition`.
+  fun replaceRange(
+    context: mutable SKStore.Context,
+    range: DocRange,
+    inserted: String,
+    beforeCaret: DocPosition,
+  ): DocPosition {
+    assertOutsideComputation(context);
+    n = this.buffer.unsafeLineCount(context);
+    l0 = Math.clamp(range.start.line, 0, Math.max(0, n - 1));
+    l1 = Math.clamp(range.end.line, l0, Math.max(0, n - 1));
+    oldLines = mutable Vector<String>[];
+    for (i in Range(l0, l1 + 1)) {
+      oldLines.push(this.buffer.unsafeLineAt(context, i))
+    };
+    firstChars = oldLines[0].chars().collect(Array);
+    lastChars = oldLines[oldLines.size() - 1].chars().collect(Array);
+    c0 = Math.clamp(range.start.col, 0, firstChars.size());
+    c1 = Math.clamp(range.end.col, 0, lastChars.size());
+    prefix = String::fromChars(firstChars.slice(0, c0));
+    suffix = String::fromChars(lastChars.slice(c1, lastChars.size()));
+
+    parts = splitHardLines(inserted);
+    newLines = if (parts.size() <= 1) {
+      Array[prefix + parts[0] + suffix]
+    } else {
+      vec = mutable Vector<String>[prefix + parts[0]];
+      for (k in Range(1, parts.size() - 1)) vec.push(parts[k]);
+      vec.push(parts[parts.size() - 1] + suffix);
+      vec.toArray()
+    };
+    afterPos = if (parts.size() <= 1) {
+      DocPosition(l0, c0 + parts[0].chars().collect(Array).size())
+    } else {
+      DocPosition(
+        l0 + parts.size() - 1,
+        parts[parts.size() - 1].chars().collect(Array).size(),
+      )
+    };
+    oldArr = oldLines.toArray();
+    if (oldArr != newLines) {
+      this.applyLineSplice(context, l0, oldArr.size(), newLines);
+      this.recordPatch(
+        context,
+        DocPatch(l0, oldArr, newLines, beforeCaret, afterPos),
+      )
+    };
+    afterPos
+  }
+
+  // Indents lines [startLine..endLine] by one indentation unit.
+  fun indentLines(
+    context: mutable SKStore.Context,
+    startLine: Int,
+    endLine: Int,
+    beforeCaret: DocPosition,
+  ): DocPosition {
+    n = this.buffer.unsafeLineCount(context);
+    l0 = Math.clamp(startLine, 0, n - 1);
+    l1 = Math.clamp(endLine, l0, n - 1);
+    ind = this.indentationProp.unsafeGet(context);
+    unit = ind.indentUnit(0);
+    oldLines = mutable Vector<String>[];
+    newLines = mutable Vector<String>[];
+    for (i in Range(l0, l1 + 1)) {
+      s = this.buffer.unsafeLineAt(context, i);
+      oldLines.push(s);
+      newLines.push(unit + s)
+    };
+    afterCaret = DocPosition(
+      beforeCaret.line,
+      beforeCaret.col + unit.chars().collect(Array).size(),
+    );
+    oldArr = oldLines.toArray();
+    newArr = newLines.toArray();
+    this.applyLineSplice(context, l0, oldArr.size(), newArr);
+    this.recordPatch(
+      context,
+      DocPatch(l0, oldArr, newArr, beforeCaret, afterCaret),
+    );
+    afterCaret
+  }
+
+  // Outdents lines [startLine..endLine] by up to one tab stop.
+  fun outdentLines(
+    context: mutable SKStore.Context,
+    startLine: Int,
+    endLine: Int,
+    beforeCaret: DocPosition,
+  ): DocPosition {
+    n = this.buffer.unsafeLineCount(context);
+    l0 = Math.clamp(startLine, 0, n - 1);
+    l1 = Math.clamp(endLine, l0, n - 1);
+    tabW = this.indentationProp.unsafeGet(context).tabWidth();
+    oldLines = mutable Vector<String>[];
+    newLines = mutable Vector<String>[];
+    removedOnCaret = 0;
+    for (i in Range(l0, l1 + 1)) {
+      s = this.buffer.unsafeLineAt(context, i);
+      oldLines.push(s);
+      chars = s.chars().collect(Array);
+      rm = if (!chars.isEmpty() && chars[0] == '\t') {
+        1
+      } else {
+        k = 0;
+        while (k < chars.size() && k < tabW && chars[k] == ' ') !k = k + 1;
+        k
+      };
+      if (i == beforeCaret.line) !removedOnCaret = rm;
+      newLines.push(String::fromChars(chars.slice(rm, chars.size())))
+    };
+    oldArr = oldLines.toArray();
+    newArr = newLines.toArray();
+    afterCaret = DocPosition(
+      beforeCaret.line,
+      Math.max(0, beforeCaret.col - removedOnCaret),
+    );
+    if (oldArr != newArr) {
+      this.applyLineSplice(context, l0, oldArr.size(), newArr);
+      this.recordPatch(
+        context,
+        DocPatch(l0, oldArr, newArr, beforeCaret, afterCaret),
+      )
+    };
+    afterCaret
+  }
+
+  // Duplicates current line below (when range is empty) or duplicates selection.
+  fun duplicateSelectionOrLine(
+    context: mutable SKStore.Context,
+    range: DocRange,
+    caret: DocPosition,
+  ): DocPosition {
+    if (!range.isEmpty()) {
+      sel = this.unsafeRangeText(context, range);
+      return this.replaceRange(
+        context,
+        DocRange(range.end, range.end),
+        sel,
+        caret,
+      )
+    };
+    n = this.buffer.unsafeLineCount(context);
+    li = Math.clamp(caret.line, 0, n - 1);
+    lineStr = this.buffer.unsafeLineAt(context, li);
+    afterCaret = DocPosition(li + 1, caret.col);
+    this.applyLineSplice(context, li, 1, Array[lineStr, lineStr]);
+    this.recordPatch(
+      context,
+      DocPatch(li, Array[lineStr], Array[lineStr, lineStr], caret, afterCaret),
+    );
+    afterCaret
+  }
+
+  // Swaps line `lineIndex` with `lineIndex + delta` (-1 = up, +1 = down).
+  // `followCaret` true -> moves caret with the line (`Ctrl+Shift+Up/Down`);
+  // false -> keeps caret on same line index (`Ctrl+T`).
+  fun swapLine(
+    context: mutable SKStore.Context,
+    lineIndex: Int,
+    delta: Int,
+    caret: DocPosition,
+    followCaret: Bool = true,
+  ): DocPosition {
+    n = this.buffer.unsafeLineCount(context);
+    target = lineIndex + delta;
+    if (lineIndex < 0 || lineIndex >= n || target < 0 || target >= n) {
+      return caret
+    };
+    lo = Math.min(lineIndex, target);
+    a = this.buffer.unsafeLineAt(context, lo);
+    b = this.buffer.unsafeLineAt(context, lo + 1);
+    afterCaret = if (followCaret) DocPosition(target, caret.col) else caret;
+    this.applyLineSplice(context, lo, 2, Array[b, a]);
+    this.recordPatch(
+      context,
+      DocPatch(lo, Array[a, b], Array[b, a], caret, afterCaret),
+    );
+    afterCaret
+  }
+
+  // Undoes the latest patch, returning the restored caret position (if any).
+  fun undo(context: mutable SKStore.Context): ?DocPosition {
+    h = this.historyHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    if (h.index <= 0) return None();
+    patch = h.patches[h.index - 1];
+    this.applyLineSplice(
+      context,
+      patch.startLine,
+      patch.newLines.size(),
+      patch.oldLines,
+    );
+    writeValue(
+      context,
+      this.historyHdl,
+      SKStore.UnitID::singleton,
+      DocHistoryFile(h.patches, h.index - 1),
+    );
+    Some(patch.beforeCaret)
+  }
+
+  // Redoes the next patch, returning the restored caret position (if any).
+  fun redo(context: mutable SKStore.Context): ?DocPosition {
+    h = this.historyHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    if (h.index >= h.patches.size()) return None();
+    patch = h.patches[h.index];
+    this.applyLineSplice(
+      context,
+      patch.startLine,
+      patch.oldLines.size(),
+      patch.newLines,
+    );
+    writeValue(
+      context,
+      this.historyHdl,
+      SKStore.UnitID::singleton,
+      DocHistoryFile(h.patches, h.index + 1),
+    );
+    Some(patch.afterCaret)
+  }
+
+  // Applies an external full-text update using prefix/suffix line diffing so
+  // unchanged leading & trailing lines keep their original SKStore line IDs
+  // (preserving their annotations, fold flags, and syntax cache).
+  fun applyExternalText(
+    context: mutable SKStore.Context,
+    newFullText: String,
+  ): void {
+    assertOutsideComputation(context);
+    newLines = splitHardLines(newFullText);
+    oldIds = this.buffer.unsafeLineIds(context);
+    oldLines = oldIds.map(id -> this.buffer.unsafeLineById(context, id));
+    oldN = oldLines.size();
+    newN = newLines.size();
+    // Skip common prefix.
+    prefix = 0;
+    while (
+      prefix < oldN &&
+      prefix < newN &&
+      oldLines[prefix] == newLines[prefix]
+    ) {
+      !prefix = prefix + 1
+    };
+    // Skip common suffix.
+    suffix = 0;
+    while (
+      suffix < oldN - prefix &&
+      suffix < newN - prefix &&
+      oldLines[oldN - 1 - suffix] == newLines[newN - 1 - suffix]
+    ) {
+      !suffix = suffix + 1
+    };
+    oldMidCount = oldN - prefix - suffix;
+    newMid = newLines.slice(prefix, newN - suffix);
+    if (oldMidCount == 0 && newMid.isEmpty()) return void;
+    this.applyLineSplice(context, prefix, oldMidCount, newMid)
+  }
+}
+
+module end;

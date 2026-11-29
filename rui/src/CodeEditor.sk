@@ -1,0 +1,1253 @@
+module RUi;
+
+// ============================================================================
+// CodeEditor Pure Reducer & Skin (O(1) Monospace Grid over `TextDocument`)
+// (PARITY.md section 1.2)
+// ============================================================================
+
+// Computes gutter layout widths (annotation gutter, line numbers, fold gutter).
+fun codeEditorGutterWidths(
+  lineCount: Int,
+  charW: Float,
+  showLineNumbers: Bool,
+  showAnnotations: Bool,
+  showFoldGutter: Bool,
+): (Float, Float, Float, Float) { // (annotW, numW, foldW, totalGutterW)
+  annotW = if (showAnnotations) 14.0 else 0.0;
+  digits = Math.max(3, `${Math.max(1, lineCount)}`.length());
+  numW = if (showLineNumbers) digits.toFloat() * charW + 10.0 else 0.0;
+  foldW = if (showFoldGutter) 14.0 else 0.0;
+  (annotW, numW, foldW, annotW + numW + foldW)
+}
+
+// Helper: jump/center viewport on a 1-based line number (for `Ctrl+G`).
+fun codeEditorGoToLine(
+  state: EditorState,
+  oneBasedLine: Int,
+  lineCount: Int,
+  visibleRowCount: Int,
+): EditorState {
+  target = Math.clamp(oneBasedLine - 1, 0, Math.max(0, lineCount - 1));
+  centered = Math.max(0, target - Math.max(1, visibleRowCount) / 2);
+  state with {
+    line => target,
+    col => 0,
+    anchorLine => target,
+    anchorCol => 0,
+    scrollLine => centered,
+    caretVisible => true,
+  }
+}
+
+fun reduceCodeEditor(
+  context: readonly SKStore.Context,
+  id: ElementId,
+  ce: CodeEditor,
+  rect: Geometry.Rect,
+  rawState: ElementState,
+  event: Event,
+): Reduced {
+  doc = ce.document;
+  ids = doc.unsafeLineIds(context);
+  lineCount = Math.max(1, ids.size());
+  raw = rawState match {
+  | e @ EditorState _ -> e
+  | _ -> EditorState()
+  };
+  curLine = Math.clamp(raw.line, 0, lineCount - 1);
+  curLineStr = doc.unsafeLineAt(context, curLine);
+  curLineChars = curLineStr.chars().collect(Array);
+  curCol = Math.clamp(raw.col, 0, curLineChars.size());
+  anchLine = Math.clamp(raw.anchorLine, 0, lineCount - 1);
+  anchCol = Math.clamp(
+    raw.anchorCol,
+    0,
+    doc.unsafeLineAt(context, anchLine).chars().collect(Array).size(),
+  );
+  st = raw with {
+    line => curLine,
+    col => curCol,
+    anchorLine => anchLine,
+    anchorCol => anchCol,
+    scrollLine => Math.clamp(raw.scrollLine, 0, Math.max(0, lineCount - 1)),
+    scrollCol => Math.max(0, raw.scrollCol),
+  };
+
+  if (!ce.enabled.unsafeGet(context) || ce.fontLoading.unsafeGet(context)) {
+    return Reduced::ignored(st with {selecting => false, optDropPos => None()})
+  };
+
+  readOnly = ce.readOnly.unsafeGet(context);
+  lineH = Math.max(10.0, ce.lineHeight.unsafeGet(context));
+  charW = 8.4;
+  tabW = doc.indentationProp.unsafeGet(context).tabWidth();
+  pageRows = Math.max(1, Math.floor((rect.height() - 12.0) / lineH).toInt());
+  (annotW, numW, foldW, gutterW) = codeEditorGutterWidths(
+    lineCount,
+    charW,
+    ce.showLineNumbers.unsafeGet(context),
+    ce.showAnnotationGutter.unsafeGet(context),
+    ce.showFoldGutter.unsafeGet(context),
+  );
+  selRange = DocRange::normalized(
+    DocPosition(st.line, st.col),
+    DocPosition(st.anchorLine, st.anchorCol),
+  );
+  hasSel = !selRange.isEmpty();
+  blinkId = `code-blink:${id}`;
+
+  hasPolicy = (p: StorePolicy) -> ce.storePolicies.contains(p);
+
+  posFromPoint = (pt: Geometry.Offset) -> {
+    relY = Math.max(0.0, pt.dy - (rect.top + 6.0));
+    lIdx = Math.clamp(
+      st.scrollLine + Math.floor(relY / lineH).toInt(),
+      0,
+      lineCount - 1,
+    );
+    relX = Math.max(0.0, pt.dx - (rect.left + 6.0 + gutterW));
+    dispCol = st.scrollCol + Math.round(relX / charW).toInt();
+    lStr = doc.unsafeLineAt(context, lIdx);
+    cIdx = displayColToText(lStr, dispCol, tabW);
+    DocPosition(lIdx, cIdx)
+  };
+
+  ensureVisible = (targetLine: Int, targetCol: Int) -> {
+    nextScL = if (targetLine < st.scrollLine) {
+      targetLine
+    } else if (targetLine >= st.scrollLine + pageRows) {
+      Math.max(0, targetLine - pageRows + 1)
+    } else {
+      st.scrollLine
+    };
+    nextScC = if (targetCol < st.scrollCol) {
+      targetCol
+    } else {
+      st.scrollCol
+    };
+    (nextScL, nextScC)
+  };
+
+  moveCaret = (targetLine: Int, targetCol: Int, extendSel: Bool) -> {
+    tl = Math.clamp(targetLine, 0, lineCount - 1);
+    tLen = doc.unsafeLineAt(context, tl).chars().collect(Array).size();
+    tc = Math.clamp(targetCol, 0, tLen);
+    (scL, scC) = ensureVisible(tl, tc);
+    Reduced(
+      st with {
+        line => tl,
+        col => tc,
+        anchorLine => if (extendSel) st.anchorLine else tl,
+        anchorCol => if (extendSel) st.anchorCol else tc,
+        scrollLine => scL,
+        scrollCol => scC,
+        caretVisible => true,
+      },
+      true,
+    )
+  };
+
+  // Applies a TextDocument mutation via WriteProp, syncing caret + StoreOnChange.
+  commitDocEditWith = (
+    nextPos: DocPosition,
+    mutate: mutable SKStore.Context ~> void,
+    extraEffects: Array<Effect>,
+  ) -> {
+    effects = mutable Vector<Effect>[WriteProp(mutate)];
+    for (e in extraEffects) effects.push(e);
+    if (hasPolicy(StoreOnChange())) {
+      ce.onSave.each(cb ->
+        effects.push(Notify(ctx ~> cb(ctx, doc.unsafeText(ctx))))
+      )
+    };
+    effects.push(ScheduleTimer(blinkId, caretBlinkIntervalMs));
+    (scL, scC) = ensureVisible(nextPos.line, nextPos.col);
+    Reduced(
+      st with {
+        line => nextPos.line,
+        col => nextPos.col,
+        anchorLine => nextPos.line,
+        anchorCol => nextPos.col,
+        scrollLine => scL,
+        scrollCol => scC,
+        caretVisible => true,
+        optPendingDeadKey => None(),
+        optDropPos => None(),
+      },
+      true,
+      false,
+      false,
+      effects.toArray(),
+    )
+  };
+  commitDocEdit = (
+    nextPos: DocPosition,
+    mutate: mutable SKStore.Context ~> void,
+  ) ->
+    commitDocEditWith(nextPos, mutate, Array[]);
+
+  insertText = (rawStr: String) -> {
+    if (readOnly) return Reduced::ignored(st);
+    resolved = st.optPendingDeadKey match {
+    | Some(dk) ->
+      rChars = rawStr.chars().collect(Array);
+      if (rChars.isEmpty()) {
+        rawStr
+      } else {
+        composeDeadKey(dk, rChars[0]) +
+          String::fromChars(rChars.slice(1, rChars.size()))
+      }
+    | None() -> rawStr
+    };
+    parts = splitHardLines(resolved);
+    nextPos = if (parts.size() <= 1) {
+      DocPosition(
+        selRange.start.line,
+        selRange.start.col + parts[0].chars().collect(Array).size(),
+      )
+    } else {
+      DocPosition(
+        selRange.start.line + parts.size() - 1,
+        parts[parts.size() - 1].chars().collect(Array).size(),
+      )
+    };
+    beforePos = DocPosition(st.line, st.col);
+    commitDocEdit(nextPos, ctx ~> {
+      _ = doc.replaceRange(ctx, selRange, resolved, beforePos)
+    })
+  };
+
+  event match {
+  | PointerMove{position} ->
+    relY = Math.max(0.0, position.dy - (rect.top + 6.0));
+    hLine = Math.clamp(
+      st.scrollLine + Math.floor(relY / lineH).toInt(),
+      0,
+      lineCount - 1,
+    );
+    if (st.selecting) {
+      p = posFromPoint(position);
+      Reduced(
+        st with {
+          line => p.line,
+          col => p.col,
+          hoverLine => hLine,
+          caretVisible => true,
+        },
+        true,
+      )
+    } else {
+      inText = position.dx >= rect.left + 6.0 + gutterW;
+      cur: Cursor = if (inText) TextCursor() else HandCursor();
+      Reduced(
+        st with {hoverLine => hLine},
+        false,
+        false,
+        false,
+        Array[(SetCursor(cur) : Effect)],
+      )
+    }
+  | PointerLeave{} ->
+    Reduced(
+      st with {hoverLine => -1, selecting => false},
+      false,
+      false,
+      st.selecting,
+    )
+  | PointerDown{position, button => PointerPrimary(), modifiers, clickCount} ->
+    // Click on fold gutter toggles folding for that line!
+    foldLeft = rect.left + 6.0 + annotW + numW;
+    if (
+      foldW > 0.0 &&
+      position.dx >= foldLeft &&
+      position.dx <= foldLeft + foldW
+    ) {
+      relY = Math.max(0.0, position.dy - (rect.top + 6.0));
+      lIdx = Math.clamp(
+        st.scrollLine + Math.floor(relY / lineH).toInt(),
+        0,
+        lineCount - 1,
+      );
+      lid = ids[lIdx];
+      return Reduced(
+        st,
+        true,
+        false,
+        false,
+        Array[
+          (WriteProp(ctx ~> doc.toggleFold(ctx, lid)) : Effect),
+          SetFocus(Some(id)),
+        ],
+      )
+    };
+    p = posFromPoint(position);
+    pLineChars = doc.unsafeLineAt(context, p.line).chars().collect(Array);
+    if (clickCount >= 4) {
+      // Quadruple-click selects entire document.
+      lastLen = doc
+        .unsafeLineAt(context, lineCount - 1)
+        .chars()
+        .collect(Array)
+        .size();
+      Reduced(
+        st with {
+          line => lineCount - 1,
+          col => lastLen,
+          anchorLine => 0,
+          anchorCol => 0,
+          selecting => false,
+          caretVisible => true,
+        },
+        true,
+        false,
+        false,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    } else if (clickCount == 3) {
+      // Triple-click selects full line (to next line col 0 if any).
+      (endL, endC) = if (p.line + 1 < lineCount) {
+        (p.line + 1, 0)
+      } else {
+        (p.line, pLineChars.size())
+      };
+      Reduced(
+        st with {
+          line => endL,
+          col => endC,
+          anchorLine => p.line,
+          anchorCol => 0,
+          selecting => false,
+          caretVisible => true,
+        },
+        true,
+        false,
+        false,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    } else if (clickCount == 2) {
+      // Double-click selects word/group.
+      (ws, we) = wordRangeAt(pLineChars, p.col);
+      Reduced(
+        st with {
+          line => p.line,
+          col => we,
+          anchorLine => p.line,
+          anchorCol => ws,
+          selecting => false,
+          caretVisible => true,
+        },
+        true,
+        false,
+        false,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    } else if (modifiers.shift) {
+      Reduced(
+        st with {
+          line => p.line,
+          col => p.col,
+          selecting => true,
+          caretVisible => true,
+        },
+        true,
+        true,
+        false,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    } else if (hasSel && p >= selRange.start && p <= selRange.end) {
+      // Click inside existing selection prepares DnD without collapsing.
+      Reduced(
+        st with {selecting => false, caretVisible => true},
+        true,
+        false,
+        false,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    } else {
+      Reduced(
+        st with {
+          line => p.line,
+          col => p.col,
+          anchorLine => p.line,
+          anchorCol => p.col,
+          selecting => true,
+          caretVisible => true,
+        },
+        true,
+        true,
+        false,
+        Array[
+          (SetFocus(Some(id)) : Effect),
+          ScheduleTimer(blinkId, caretBlinkIntervalMs),
+        ],
+      )
+    }
+  | PointerUp{button => PointerPrimary()} ->
+    if (st.selecting) {
+      Reduced(st with {selecting => false}, true, false, true)
+    } else {
+      Reduced::ignored(st)
+    }
+  | PointerWheel{deltaY, modifiers} ->
+    // ±5 lines vertical; Shift+wheel scrolls ±5 columns horizontally.
+    dir = if (deltaY > 0.0) 5 else if (deltaY < 0.0) -5 else 0;
+    if (dir == 0) return Reduced::ignored(st);
+    if (modifiers.shift) {
+      Reduced(st with {scrollCol => Math.max(0, st.scrollCol + dir)}, true)
+    } else {
+      nextL = Math.clamp(st.scrollLine + dir, 0, Math.max(0, lineCount - 1));
+      Reduced(st with {scrollLine => nextL}, true)
+    }
+  | DragStartEvent _ if (hasSel) ->
+    selText = doc.unsafeRangeText(context, selRange);
+    allowed = if (readOnly) TransferModes::copy else TransferModes::copyOrMove;
+    Reduced(
+      st with {selecting => false},
+      true,
+      false,
+      false,
+      Array[
+        (BeginDrag(id, ClipboardContent::plain(selText), allowed) : Effect),
+      ],
+    )
+  | DragOverEvent{position, payload, proposed} ->
+    if (readOnly || payload.getPlain().isNone()) {
+      return Reduced(
+        st with {optDropPos => None()},
+        true,
+        false,
+        false,
+        Array[(UpdateDrag(None(), None(), TransferModes::none) : Effect)],
+      )
+    };
+    p = posFromPoint(position);
+    mode = TransferModes::copyOrMove.choose(proposed);
+    Reduced(
+      st with {optDropPos => Some(p)},
+      true,
+      false,
+      false,
+      Array[(UpdateDrag(Some(id), Some(DropIn()), mode) : Effect)],
+    )
+  | DropEvent{position, payload} ->
+    if (readOnly) return Reduced(st with {optDropPos => None()}, true);
+    p = posFromPoint(position);
+    payload.getPlain() match {
+    | Some(txt) ->
+      parts = splitHardLines(txt);
+      nextPos = if (parts.size() <= 1) {
+        DocPosition(p.line, p.col + parts[0].chars().collect(Array).size())
+      } else {
+        DocPosition(
+          p.line + parts.size() - 1,
+          parts[parts.size() - 1].chars().collect(Array).size(),
+        )
+      };
+      commitDocEditWith(
+        nextPos,
+        ctx ~> {
+          _ = doc.replaceRange(
+            ctx,
+            DocRange(p, p),
+            txt,
+            DocPosition(st.line, st.col),
+          )
+        },
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    | None() -> Reduced(st with {optDropPos => None()}, true)
+    }
+  | DragEndEvent{mode} ->
+    if (mode == TransferModes::move && hasSel && !readOnly) {
+      commitDocEdit(selRange.start, ctx ~> {
+        _ = doc.replaceRange(ctx, selRange, "", DocPosition(st.line, st.col))
+      })
+    } else {
+      Reduced(st with {optDropPos => None()}, true)
+    }
+  | DeadKey{diacritic} ->
+    if (readOnly) {
+      Reduced::ignored(st)
+    } else {
+      st.optPendingDeadKey match {
+      | Some(prev) -> insertText(String::fromChars(Array[prev, diacritic]))
+      | None() -> Reduced(st with {optPendingDeadKey => Some(diacritic)}, true)
+      }
+    }
+  | PasteEvent{content} ->
+    content.getPlain() match {
+    | Some(txt) -> insertText(txt)
+    | None() -> Reduced::ignored(st)
+    }
+  | FocusLostEvent{} ->
+    effects: Array<Effect> = if (hasPolicy(StoreOnFocusLost())) {
+      ce.onSave match {
+      | Some(cb) ->
+        Array[(Notify(ctx ~> cb(ctx, doc.unsafeText(ctx))) : Effect)]
+      | None() -> Array[]
+      }
+    } else {
+      Array[]
+    };
+    Reduced(
+      st with {caretVisible => true, selecting => false, optDropPos => None()},
+      true,
+      false,
+      false,
+      effects,
+    )
+  | TimerEvent{id => tid} if (tid == blinkId) ->
+    Reduced(
+      st with {caretVisible => !st.caretVisible},
+      true,
+      false,
+      false,
+      Array[(ScheduleTimer(blinkId, caretBlinkIntervalMs) : Effect)],
+    )
+  | TextInput{text} -> insertText(text)
+  | KeyDown{key, modifiers} ->
+    ctrl = modifiers.ctrl || modifiers.meta;
+    // Standard shortcuts: SelectAll, Save, Copy, Cut, Paste, Undo, Redo.
+    matchStandardShortcut(key, modifiers) match {
+    | Some(ShortcutSelectAll()) ->
+      lastLen = doc
+        .unsafeLineAt(context, lineCount - 1)
+        .chars()
+        .collect(Array)
+        .size();
+      return Reduced(
+        st with {
+          line => lineCount - 1,
+          col => lastLen,
+          anchorLine => 0,
+          anchorCol => 0,
+          caretVisible => true,
+        },
+        true,
+      )
+    | Some(ShortcutSave()) ->
+      effects: Array<Effect> = if (hasPolicy(StoreOnSave())) {
+        ce.onSave match {
+        | Some(cb) ->
+          Array[(Notify(ctx ~> cb(ctx, doc.unsafeText(ctx))) : Effect)]
+        | None() -> Array[]
+        }
+      } else {
+        Array[]
+      };
+      return Reduced(st, true, false, false, effects)
+    | Some(ShortcutCopy()) ->
+      // Empty selection copies current line (matching framework's Monospace).
+      clipStr = if (hasSel) doc.unsafeRangeText(context, selRange) else {
+        curLineStr
+      };
+      return Reduced(
+        st,
+        true,
+        false,
+        false,
+        Array[(CopyToClipboard(ClipboardContent::plain(clipStr)) : Effect)],
+      )
+    | Some(ShortcutCut()) ->
+      if (readOnly) return Reduced::ignored(st);
+      clipStr = if (hasSel) doc.unsafeRangeText(context, selRange) else {
+        doc.unsafeText(context)
+      };
+      targetRange = if (hasSel) {
+        selRange
+      } else {
+        lastLen = doc
+          .unsafeLineAt(context, lineCount - 1)
+          .chars()
+          .collect(Array)
+          .size();
+        DocRange(DocPosition(0, 0), DocPosition(lineCount - 1, lastLen))
+      };
+      return commitDocEditWith(
+        targetRange.start,
+        ctx ~> {
+          _ = doc.replaceRange(
+            ctx,
+            targetRange,
+            "",
+            DocPosition(st.line, st.col),
+          )
+        },
+        Array[(CopyToClipboard(ClipboardContent::plain(clipStr)) : Effect)],
+      )
+    | Some(ShortcutPaste()) ->
+      if (readOnly) return Reduced::ignored(st);
+      return Reduced(
+        st,
+        true,
+        false,
+        false,
+        Array[(RequestPaste(ClipboardPlain(), id) : Effect)],
+      )
+    | Some(ShortcutUndo()) ->
+      if (readOnly) return Reduced::ignored(st);
+      h = doc.historyHdl.unsafeGet(context, SKStore.UnitID::singleton);
+      if (h.index <= 0) return Reduced(st, true);
+      restored = h.patches[h.index - 1].beforeCaret;
+      return commitDocEdit(restored, ctx ~> {
+        _ = doc.undo(ctx)
+      })
+    | Some(ShortcutRedo()) ->
+      if (readOnly) return Reduced::ignored(st);
+      h = doc.historyHdl.unsafeGet(context, SKStore.UnitID::singleton);
+      if (h.index >= h.patches.size()) return Reduced(st, true);
+      restored = h.patches[h.index].afterCaret;
+      return commitDocEdit(restored, ctx ~> {
+        _ = doc.redo(ctx)
+      })
+    | _ -> void
+    };
+
+    // CodeEditor line operations: Ctrl+D (duplicate), Ctrl+T (swap up),
+    // Ctrl+Shift+Up/Down (move line), Ctrl+U/Ctrl+Shift+U (case), Ctrl+G (go to line).
+    if (
+      ctrl &&
+      !modifiers.shift &&
+      (key == KeyChar('d') || key == KeyChar('D'))
+    ) {
+      if (readOnly) return Reduced::ignored(st);
+      beforePos = DocPosition(st.line, st.col);
+      nextPos = if (hasSel) selRange.end else DocPosition(st.line + 1, st.col);
+      return commitDocEdit(nextPos, ctx ~> {
+        _ = doc.duplicateSelectionOrLine(ctx, selRange, beforePos)
+      })
+    };
+    if (
+      ctrl &&
+      !modifiers.shift &&
+      (key == KeyChar('t') || key == KeyChar('T'))
+    ) {
+      if (readOnly || st.line <= 0) return Reduced(st, true);
+      beforePos = DocPosition(st.line, st.col);
+      return commitDocEdit(beforePos, ctx ~> {
+        _ = doc.swapLine(ctx, st.line, -1, beforePos, false)
+      })
+    };
+    if (
+      ctrl &&
+      !modifiers.shift &&
+      (key == KeyChar('g') || key == KeyChar('G'))
+    ) {
+      effects: Array<Effect> = ce.onGoToLineRequest match {
+      | Some(cb) -> Array[(Notify(cb) : Effect)]
+      | None() -> Array[]
+      };
+      return Reduced(st, true, false, false, effects)
+    };
+    if (ctrl && (key == KeyChar('u') || key == KeyChar('U'))) {
+      if (readOnly || !hasSel) return Reduced(st, true);
+      selTxt = doc.unsafeRangeText(context, selRange);
+      converted = if (modifiers.shift) selTxt.lowercase() else {
+        selTxt.uppercase()
+      };
+      beforePos = DocPosition(st.line, st.col);
+      return commitDocEdit(selRange.end, ctx ~> {
+        _ = doc.replaceRange(ctx, selRange, converted, beforePos)
+      })
+    };
+    if (ctrl && modifiers.shift && key == KeyArrowUp()) {
+      if (readOnly || st.line <= 0) return Reduced(st, true);
+      beforePos = DocPosition(st.line, st.col);
+      return commitDocEdit(DocPosition(st.line - 1, st.col), ctx ~> {
+        _ = doc.swapLine(ctx, st.line, -1, beforePos, true)
+      })
+    };
+    if (ctrl && modifiers.shift && key == KeyArrowDown()) {
+      if (readOnly || st.line + 1 >= lineCount) return Reduced(st, true);
+      beforePos = DocPosition(st.line, st.col);
+      return commitDocEdit(DocPosition(st.line + 1, st.col), ctx ~> {
+        _ = doc.swapLine(ctx, st.line, 1, beforePos, true)
+      })
+    };
+
+    key match {
+    | KeyTab() ->
+      if (readOnly) return Reduced::ignored(st);
+      beforePos = DocPosition(st.line, st.col);
+      if (modifiers.shift) {
+        (l0, l1) = if (hasSel) (selRange.start.line, selRange.end.line) else {
+          (st.line, st.line)
+        };
+        commitDocEdit(DocPosition(st.line, Math.max(0, st.col - tabW)), ctx ~> {
+          _ = doc.outdentLines(ctx, l0, l1, beforePos)
+        })
+      } else if (hasSel) {
+        commitDocEdit(DocPosition(st.line, st.col + tabW), ctx ~> {
+          _ = doc.indentLines(
+            ctx,
+            selRange.start.line,
+            selRange.end.line,
+            beforePos,
+          )
+        })
+      } else {
+        dispCol = textColToDisplay(curLineStr, st.col, tabW);
+        unit = doc.indentationProp.unsafeGet(context).indentUnit(dispCol);
+        insertText(unit)
+      }
+    | KeyEnter() -> insertText("\n")
+    | KeySpace() if (!ctrl && !modifiers.alt) -> insertText(" ")
+    | KeyChar(ch) if (!ctrl && !modifiers.alt) ->
+      insertText(String::fromChars(Array[ch]))
+    | KeyBackspace() ->
+      if (readOnly) return Reduced::ignored(st);
+      beforePos = DocPosition(st.line, st.col);
+      delRange = if (hasSel) {
+        selRange
+      } else if (ctrl && modifiers.shift) {
+        DocRange(DocPosition(0, 0), beforePos)
+      } else if (ctrl) {
+        ws = prevWordBoundary(curLineChars, st.col);
+        DocRange(DocPosition(st.line, ws), beforePos)
+      } else if (st.col > 0) {
+        DocRange(DocPosition(st.line, st.col - 1), beforePos)
+      } else if (st.line > 0) {
+        prevLen = doc
+          .unsafeLineAt(context, st.line - 1)
+          .chars()
+          .collect(Array)
+          .size();
+        DocRange(DocPosition(st.line - 1, prevLen), beforePos)
+      } else {
+        return Reduced(st, true)
+      };
+      commitDocEdit(delRange.start, ctx ~> {
+        _ = doc.replaceRange(ctx, delRange, "", beforePos)
+      })
+    | KeyDelete() ->
+      if (readOnly) return Reduced::ignored(st);
+      beforePos = DocPosition(st.line, st.col);
+      delRange = if (hasSel) {
+        selRange
+      } else if (ctrl && modifiers.shift) {
+        lastLen = doc
+          .unsafeLineAt(context, lineCount - 1)
+          .chars()
+          .collect(Array)
+          .size();
+        DocRange(beforePos, DocPosition(lineCount - 1, lastLen))
+      } else if (ctrl) {
+        we = nextWordBoundary(curLineChars, st.col);
+        DocRange(beforePos, DocPosition(st.line, we))
+      } else if (st.col < curLineChars.size()) {
+        DocRange(beforePos, DocPosition(st.line, st.col + 1))
+      } else if (st.line + 1 < lineCount) {
+        DocRange(beforePos, DocPosition(st.line + 1, 0))
+      } else {
+        return Reduced(st, true)
+      };
+      commitDocEdit(delRange.start, ctx ~> {
+        _ = doc.replaceRange(ctx, delRange, "", beforePos)
+      })
+    | KeyArrowLeft() ->
+      if (ctrl) {
+        moveCaret(
+          st.line,
+          prevWordBoundary(curLineChars, st.col),
+          modifiers.shift,
+        )
+      } else if (hasSel && !modifiers.shift) {
+        moveCaret(selRange.start.line, selRange.start.col, false)
+      } else if (st.col > 0) {
+        moveCaret(st.line, st.col - 1, modifiers.shift)
+      } else if (st.line > 0) {
+        prevLen = doc
+          .unsafeLineAt(context, st.line - 1)
+          .chars()
+          .collect(Array)
+          .size();
+        moveCaret(st.line - 1, prevLen, modifiers.shift)
+      } else {
+        Reduced(st, true)
+      }
+    | KeyArrowRight() ->
+      if (ctrl) {
+        moveCaret(
+          st.line,
+          nextWordBoundary(curLineChars, st.col),
+          modifiers.shift,
+        )
+      } else if (hasSel && !modifiers.shift) {
+        moveCaret(selRange.end.line, selRange.end.col, false)
+      } else if (st.col < curLineChars.size()) {
+        moveCaret(st.line, st.col + 1, modifiers.shift)
+      } else if (st.line + 1 < lineCount) {
+        moveCaret(st.line + 1, 0, modifiers.shift)
+      } else {
+        Reduced(st, true)
+      }
+    | KeyArrowUp() ->
+      moveCaret(Math.max(0, st.line - 1), st.col, modifiers.shift)
+    | KeyArrowDown() ->
+      moveCaret(Math.min(lineCount - 1, st.line + 1), st.col, modifiers.shift)
+    | KeyPageUp() ->
+      moveCaret(Math.max(0, st.line - pageRows), st.col, modifiers.shift)
+    | KeyPageDown() ->
+      moveCaret(
+        Math.min(lineCount - 1, st.line + pageRows),
+        st.col,
+        modifiers.shift,
+      )
+    | KeyHome() ->
+      if (ctrl) moveCaret(0, 0, modifiers.shift) else {
+        moveCaret(st.line, 0, modifiers.shift)
+      }
+    | KeyEnd() ->
+      if (ctrl) {
+        lastLen = doc
+          .unsafeLineAt(context, lineCount - 1)
+          .chars()
+          .collect(Array)
+          .size();
+        moveCaret(lineCount - 1, lastLen, modifiers.shift)
+      } else {
+        moveCaret(st.line, curLineChars.size(), modifiers.shift)
+      }
+    | _ -> Reduced::ignored(st)
+    }
+  | SemanticsEvent{action => ActionFocus()} ->
+    Reduced(
+      st with {caretVisible => true},
+      true,
+      false,
+      false,
+      Array[(SetFocus(Some(id)) : Effect)],
+    )
+  | _ -> Reduced::ignored(st)
+  }
+}
+
+// Default Skin for `CodeEditor`: O(1) virtualized monospace grid rendering only
+// visible rows with line numbers, annotation gutter, fold chevrons & collapsed
+// pill, column limit ruler, active/hovered line highlight, visible whitespace,
+// per-token syntax coloring, selection, caret, DnD target, and overview
+// scrollbar markers.
+class DefaultCodeEditorSkin() extends Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: Node,
+    theme: Theme,
+  ): ResolvedStyle {
+    ResolvedStyle{
+      color => theme.color(ThemeTokens::textColor),
+      background => Some(theme.color(ThemeTokens::surfaceColor)),
+      border => Some(Ui.Border(theme.color(ThemeTokens::borderColor), 1.0)),
+      cornerRadius => 6.0,
+      padding => Geometry.Insets::all(6.0),
+      minSize => Geometry.Size(320.0, 160.0),
+      font => Some(theme.font(ThemeTokens::monospaceFont)),
+      lineHeightFactor => 1.2,
+    }
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    style: ResolvedStyle,
+    state: ElementState,
+    interaction: InteractionState,
+    theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    ce = node as CodeEditor _;
+    doc = ce.document;
+    out = mutable Vector<Ui.Drawable>[];
+
+    // Background + border.
+    border = if (interaction.focused && !interaction.disabled) {
+      Some(Ui.Border(theme.color(ThemeTokens::focusRingColor), 2.0))
+    } else {
+      style.border
+    };
+    out.push(
+      pctx.support.roundedRectangle(
+        Geometry.Offset::zero,
+        size,
+        style.background.default(Colors.white()),
+        style.cornerRadius,
+        2.0,
+        border,
+      ),
+    );
+
+    // Loading indicator while monospace font is loading.
+    if (ce.fontLoading.get(pctx.context)) {
+      indSz = Math.min(48.0, Math.min(size.width, size.height) * 0.5);
+      out.push(
+        pctx.support.loading(
+          Geometry.Offset(
+            (size.width - indSz) * 0.5,
+            (size.height - indSz) * 0.5,
+          ),
+          Geometry.Size(indSz, indSz),
+          theme.color(ThemeTokens::primaryLoadingColor),
+          theme.color(ThemeTokens::secondaryLoadingColor),
+          0,
+        ),
+      );
+      return out.toArray()
+    };
+
+    spec = style.font.default(FontSpec{family => "monospace", size => 13.0});
+    charW = Math.max(
+      6.0,
+      pctx.fonts.measureText(pctx.context, "W", spec, 1.0).width,
+    );
+    lineH = Math.max(12.0, ce.lineHeight.get(pctx.context));
+    showNums = ce.showLineNumbers.get(pctx.context);
+    showAnnots = ce.showAnnotationGutter.get(pctx.context);
+    showFold = ce.showFoldGutter.get(pctx.context);
+    showOverview = ce.showOverviewScrollbar.get(pctx.context);
+    showWs = ce.showWhitespace.get(pctx.context);
+    optColLimit = ce.columnsLimit.get(pctx.context);
+    tabW = doc.indentation(pctx.context).tabWidth();
+
+    ids = doc.lineIds(pctx.context);
+    lineCount = Math.max(1, ids.size());
+    proj = doc.foldingProjection(pctx.context);
+    visTotal = proj.visibleCount();
+
+    edState = state match {
+    | s @ EditorState _ -> s
+    | _ -> EditorState()
+    };
+    scrollRow = Math.clamp(edState.scrollLine, 0, Math.max(0, visTotal - 1));
+    scrollCol = Math.max(0, edState.scrollCol);
+    selRange = DocRange::normalized(
+      DocPosition(edState.line, edState.col),
+      DocPosition(edState.anchorLine, edState.anchorCol),
+    );
+    hasSel = !selRange.isEmpty();
+
+    (annotW, numW, _foldW, gutterW) = codeEditorGutterWidths(
+      lineCount,
+      charW,
+      showNums,
+      showAnnots,
+      showFold,
+    );
+    overviewW = if (showOverview) 10.0 else 0.0;
+    pad = style.padding;
+    contentLeft = pad.left + gutterW;
+    contentRight = Math.max(
+      contentLeft + 10.0,
+      size.width - pad.right - overviewW,
+    );
+    contentWidth = contentRight - contentLeft;
+    viewH = Math.max(lineH, size.height - pad.vertical());
+    maxVisRows = Math.ceil(viewH / lineH).toInt() + 1;
+
+    // Gutter background strip.
+    if (gutterW > 0.0) {
+      out.push(
+        pctx.support.rectangle(
+          Geometry.Offset(pad.left, pad.top),
+          Geometry.Size(gutterW - 2.0, viewH),
+          theme.color(ThemeTokens::borderColor).withAlpha(0.18),
+        ),
+      )
+    };
+
+    // Column limit vertical ruler (e.g. 80 cols).
+    optColLimit.each(colLimit -> {
+      rulerX = contentLeft + (colLimit - scrollCol).toFloat() * charW;
+      if (rulerX > contentLeft && rulerX < contentRight) {
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(rulerX, pad.top),
+            Geometry.Size(1.5, viewH),
+            theme.color(ThemeTokens::accentColor).withAlpha(0.35),
+          ),
+        )
+      }
+    });
+
+    // O(1) virtualized loop: paint ONLY the rows intersecting the viewport!
+    endRow = Math.min(visTotal, scrollRow + maxVisRows);
+    for (vRow in Range(scrollRow, endRow)) {
+      logIdx = proj.visibleLines[vRow];
+      lid = ids[logIdx];
+      y = pad.top + (vRow - scrollRow).toFloat() * lineH;
+      if (y > size.height - pad.bottom) break void;
+
+      // Active line highlight & hovered line highlight.
+      if (logIdx == edState.line) {
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(contentLeft, y),
+            Geometry.Size(contentWidth, lineH),
+            theme.color(ThemeTokens::accentColor).withAlpha(0.08),
+          ),
+        )
+      } else if (logIdx == edState.hoverLine) {
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(contentLeft, y),
+            Geometry.Size(contentWidth, lineH),
+            theme.color(ThemeTokens::hoverOverlayColor),
+          ),
+        )
+      };
+
+      // Dedicated annotation gutter (error/warning/breakpoint/git markers).
+      if (showAnnots) {
+        annots = doc.annotationsForLineId(pctx.context, lid);
+        if (!annots.isEmpty()) {
+          a = annots[0];
+          a.kind match {
+          | AnnotGitAdd()
+          | AnnotGitModified()
+          | AnnotGitDelete() ->
+            out.push(
+              pctx.support.rectangle(
+                Geometry.Offset(pad.left + 2.0, y + 1.0),
+                Geometry.Size(3.0, Math.max(4.0, lineH - 2.0)),
+                a.color(),
+              ),
+            )
+          | _ ->
+            dotSz = Math.min(8.0, lineH - 4.0);
+            out.push(
+              pctx.support.ellipse(
+                Geometry.Offset(pad.left + 3.0, y + (lineH - dotSz) * 0.5),
+                Geometry.Size(dotSz, dotSz),
+                a.color(),
+              ),
+            )
+          }
+        }
+      };
+
+      // Line number (active line accented).
+      if (showNums) {
+        numStr = `${logIdx + 1}`;
+        numCol = if (logIdx == edState.line) {
+          theme.color(ThemeTokens::accentColor)
+        } else {
+          theme.color(ThemeTokens::mutedTextColor)
+        };
+        numX =
+          pad.left +
+          annotW +
+          numW -
+          6.0 -
+          numStr.length().toFloat() * charW;
+        for (d in pctx.fonts.paintText(
+          pctx.context,
+          pctx.support,
+          numStr,
+          spec,
+          numCol,
+          Geometry.Offset(Math.max(pad.left + annotW, numX), y + 2.0),
+        )) {
+          out.push(d)
+        }
+      };
+
+      // Fold chevron in fold gutter.
+      if (showFold && proj.isFoldable(logIdx)) {
+        chev = if (proj.isCollapsed(logIdx)) ">" else "v";
+        for (d in pctx.fonts.paintText(
+          pctx.context,
+          pctx.support,
+          chev,
+          spec,
+          theme.color(ThemeTokens::mutedTextColor),
+          Geometry.Offset(pad.left + annotW + numW + 2.0, y + 2.0),
+        )) {
+          out.push(d)
+        }
+      };
+
+      lineStr = doc.lineById(pctx.context, lid);
+      lineChars = lineStr.chars().collect(Array);
+
+      // Multi-line selection highlight on this line.
+      if (
+        hasSel &&
+        logIdx >= selRange.start.line &&
+        logIdx <= selRange.end.line
+      ) {
+        sCol = if (logIdx == selRange.start.line) selRange.start.col else 0;
+        eCol = if (logIdx == selRange.end.line) selRange.end.col else {
+          lineChars.size() + 1
+        };
+        d0 = textColToDisplay(lineStr, sCol, tabW);
+        d1 = if (eCol > lineChars.size()) {
+          textColToDisplay(lineStr, lineChars.size(), tabW) + 1
+        } else {
+          textColToDisplay(lineStr, eCol, tabW)
+        };
+        sx0 = contentLeft + Math.max(0, d0 - scrollCol).toFloat() * charW;
+        sx1 = contentLeft + Math.max(0, d1 - scrollCol).toFloat() * charW;
+        if (sx1 > sx0) {
+          hlCol = if (interaction.focused) {
+            theme.color(ThemeTokens::highlightFocusedColor)
+          } else {
+            theme.color(ThemeTokens::highlightUnfocusedColor)
+          };
+          out.push(
+            pctx.support.rectangle(
+              Geometry.Offset(sx0, y),
+              Geometry.Size(Math.min(contentRight - sx0, sx1 - sx0), lineH),
+              hlCol,
+            ),
+          )
+        }
+      };
+
+      // Syntax-highlighted tokens (with tab expansion & optional visible whitespace).
+      syn = doc.syntaxForLineId(pctx.context, lid);
+      if (syn.tokens.isEmpty()) {
+        disp = renderMonospaceLine(lineStr, tabW, showWs);
+        if (!disp.isEmpty()) {
+          for (d in pctx.fonts.paintText(
+            pctx.context,
+            pctx.support,
+            disp,
+            spec,
+            style.color,
+            Geometry.Offset(contentLeft - scrollCol.toFloat() * charW, y + 2.0),
+          )) {
+            out.push(d)
+          }
+        }
+      } else {
+        for (tok in syn.tokens) {
+          t0 = Math.clamp(tok.start, 0, lineChars.size());
+          t1 = Math.clamp(tok.end, t0, lineChars.size());
+          if (t1 <= t0) continue;
+          rawSeg = String::fromChars(lineChars.slice(t0, t1));
+          dispSeg = renderMonospaceLine(rawSeg, tabW, showWs);
+          dispStart = textColToDisplay(lineStr, t0, tabW);
+          tx = contentLeft + (dispStart - scrollCol).toFloat() * charW;
+          tokColor = syntaxTokenColor(tok.kind, theme);
+          for (d in pctx.fonts.paintText(
+            pctx.context,
+            pctx.support,
+            dispSeg,
+            spec,
+            tokColor,
+            Geometry.Offset(tx, y + 2.0),
+          )) {
+            out.push(d)
+          }
+        }
+      };
+
+      // Collapsed fold placeholder pill (`… +N`) after folded header line.
+      if (proj.isCollapsed(logIdx)) {
+        hidden = proj.collapsedHiddenCount(logIdx);
+        endDisp = textColToDisplay(lineStr, lineChars.size(), tabW);
+        pillX = contentLeft + (endDisp - scrollCol + 1).toFloat() * charW;
+        out.push(
+          pctx.support.roundedRectangle(
+            Geometry.Offset(pillX, y + 2.0),
+            Geometry.Size(42.0, Math.max(12.0, lineH - 4.0)),
+            theme.color(ThemeTokens::borderColor).withAlpha(0.55),
+            4.0,
+            1.0,
+          ),
+        );
+        for (d in pctx.fonts.paintText(
+          pctx.context,
+          pctx.support,
+          `…+${hidden}`,
+          spec,
+          theme.color(ThemeTokens::mutedTextColor),
+          Geometry.Offset(pillX + 4.0, y + 2.0),
+        )) {
+          out.push(d)
+        }
+      };
+
+      // Caret or DnD drop caret on this line.
+      edState.optDropPos match {
+      | Some(dp) if (dp.line == logIdx) ->
+        dDisp = textColToDisplay(lineStr, dp.col, tabW);
+        dx = contentLeft + (dDisp - scrollCol).toFloat() * charW;
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(dx, y + 1.0),
+            Geometry.Size(2.0, Math.max(12.0, lineH - 2.0)),
+            theme.color(ThemeTokens::targetColor),
+          ),
+        )
+      | _ ->
+        if (
+          interaction.focused &&
+          !interaction.disabled &&
+          edState.caretVisible &&
+          logIdx == edState.line
+        ) {
+          cDisp = textColToDisplay(lineStr, edState.col, tabW);
+          cx = contentLeft + (cDisp - scrollCol).toFloat() * charW;
+          out.push(
+            pctx.support.rectangle(
+              Geometry.Offset(cx, y + 1.0),
+              Geometry.Size(2.0, Math.max(12.0, lineH - 2.0)),
+              if (ce.readOnly.get(pctx.context)) {
+                theme.color(ThemeTokens::mutedTextColor)
+              } else {
+                theme.color(ThemeTokens::accentColor)
+              },
+            ),
+          )
+        }
+      }
+    };
+
+    // Overview scrollbar track + colored annotation markers + scroll thumb.
+    if (showOverview) {
+      ovX = size.width - pad.right - overviewW + 2.0;
+      ovW = Math.max(4.0, overviewW - 2.0);
+      out.push(
+        pctx.support.rectangle(
+          Geometry.Offset(ovX, pad.top),
+          Geometry.Size(ovW, viewH),
+          theme.color(ThemeTokens::borderColor).withAlpha(0.2),
+        ),
+      );
+      // Viewport thumb on overview bar.
+      if (visTotal > 0) {
+        thumbH = Math.max(
+          16.0,
+          viewH * Math.min(1.0, maxVisRows.toFloat() / visTotal.toFloat()),
+        );
+        thumbY =
+          pad.top +
+          (scrollRow.toFloat() / Math.max(1, visTotal).toFloat()) *
+            Math.max(0.0, viewH - thumbH);
+        out.push(
+          pctx.support.roundedRectangle(
+            Geometry.Offset(ovX, thumbY),
+            Geometry.Size(ovW, thumbH),
+            theme.color(ThemeTokens::mutedTextColor).withAlpha(0.35),
+            ovW * 0.5,
+            1.0,
+          ),
+        )
+      };
+      // Annotation ticks mapped along the overview scrollbar track.
+      for (marker in doc.overviewMarkers(pctx.context, proj)) {
+        my = pad.top + marker.ratioY * Math.max(1.0, viewH - 3.0);
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(ovX, my),
+            Geometry.Size(ovW, 3.0),
+            marker.color,
+          ),
+        )
+      }
+    };
+
+    out.toArray()
+  }
+}
+
+module end;
