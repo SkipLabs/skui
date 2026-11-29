@@ -142,6 +142,7 @@ fun computeLayout(
     layoutTextEditor(context, node, element, constraints, layouter)
   | node @ CodeEditor _ ->
     layoutCodeEditor(context, node, element, constraints, layouter)
+  | node @ CodeLine _ -> layoutCodeLine(context, node, constraints)
   | Indicator _ -> layoutMinStyled(context, element, constraints, layouter)
   | node @ ImageView _ -> layoutImageView(context, node, constraints)
   | Component _ ->
@@ -331,17 +332,48 @@ fun layoutCodeEditor(
   constraints: BoxConstraints,
   layouter: Layouter,
 ): LayoutResult {
-  // Layout invalidation boundary when tight: never reads lineCount or folds.
+  style = layouter.style(context, element.id);
+  lineH = Math.max(12.0, node.lineHeight.get(context));
+  size = if (constraints.isTight()) {
+    constraints.biggest()
+  } else {
+    linesH = Math.max(1, node.document.lineCount(context)).toFloat() * lineH;
+    preferred = style.padding
+      .inflateSize(Geometry.Size(style.minSize.width, linesH))
+      .max(style.minSize);
+    constraints.constrain(preferred)
+  };
+  // Place each materialized visible `CodeLine` child in O(1) at its viewport
+  // row position without measuring it (every row has tight width x lineH).
+  pad = style.padding;
+  rowW = Math.max(0.0, size.width - pad.horizontal());
+  rowConstraints = BoxConstraints::tight(rowW, lineH);
+  placements = mutable Vector<ChildPlacement>[];
+  for (i in Range(0, element.childIds.size())) {
+    y = pad.top + i.toFloat() * lineH;
+    placements.push(
+      ChildPlacement(
+        element.childIds[i],
+        Geometry.Offset(pad.left, y),
+        rowConstraints,
+      ),
+    )
+  };
+  LayoutResult(size, placements.toArray())
+}
+
+fun layoutCodeLine(
+  context: mutable SKStore.Context,
+  node: CodeLine,
+  constraints: BoxConstraints,
+): LayoutResult {
   if (constraints.isTight()) {
     return LayoutResult(constraints.biggest())
   };
-  style = layouter.style(context, element.id);
-  lineH = node.lineHeight.get(context);
-  linesH = Math.max(1, node.document.lineCount(context)).toFloat() * lineH;
-  preferred = style.padding
-    .inflateSize(Geometry.Size(style.minSize.width, linesH))
-    .max(style.minSize);
-  LayoutResult(constraints.constrain(preferred))
+  lineH = Math.max(12.0, node.lineHeight.get(context));
+  LayoutResult(
+    constraints.constrain(Geometry.Size(constraints.maxWidth, lineH)),
+  )
 }
 
 fun layoutPassthrough(

@@ -47,11 +47,14 @@ class TreeSelectionFile(
 ) extends SKStore.File
 
 // Incremental tree state: expansion flags live per node id in `expandedHdl`,
-// and selection supports single or multi-select with keyboard navigation.
+// and `selectedByIdHdl` projects `selectionHdl` into sparse per-node keys
+// (`SID -> FlagFile`) so changing selection from node A to B wakes ONLY rows A
+// and B in SKStore (never re-rendering or repainting unrelated tree rows).
 class TreeState private (
   expandedHdl: SKStore.EHandle<SKStore.SID, SKStore.BoolFile>,
   selectedProp: Prop<?String>,
   selectionHdl: SKStore.EHandle<SKStore.UnitID, TreeSelectionFile>,
+  selectedByIdHdl: SKStore.EHandle<SKStore.SID, FlagFile>,
   allowMultiple: Bool,
 ) {
   static fun create(
@@ -60,6 +63,7 @@ class TreeState private (
     initiallyExpanded: Array<String> = Array[],
     allowMultiple: Bool = false,
   ): TreeState {
+    baseDir = stageDir("trees", name);
     entries = initiallyExpanded.map(id ->
       (SKStore.SID(id), SKStore.BoolFile(true))
     );
@@ -67,7 +71,7 @@ class TreeState private (
       SKStore.SID::keyType,
       SKStore.BoolFile::type,
       context,
-      stageDir("trees", name).sub("expanded"),
+      baseDir.sub("expanded"),
       entries,
     );
     selectedProp = Prop::create(
@@ -79,10 +83,33 @@ class TreeState private (
       SKStore.UnitID::keyType,
       TreeSelectionFile::type,
       context,
-      stageDir("trees", name).sub("selection"),
+      baseDir.sub("selection"),
       Array[(SKStore.UnitID::singleton, TreeSelectionFile())],
     );
-    TreeState(expandedHdl, selectedProp, selectionHdl, allowMultiple)
+    selectedByIdHdl = selectionHdl.map(
+      SKStore.SID::keyType,
+      FlagFile::type,
+      context,
+      baseDir.sub("selected-by-id"),
+      (_ctx, writer, _key, values) ~> {
+        for (sid in values.first.selectedIds) {
+          writer.set(SKStore.SID(sid), FlagFile())
+        }
+      },
+    );
+    TreeState(
+      expandedHdl,
+      selectedProp,
+      selectionHdl,
+      selectedByIdHdl,
+      allowMultiple,
+    )
+  }
+
+  // Tracked per-node selection lookup: registers an SKStore dependency ONLY on
+  // `selectedByIdHdl[id]`, never on the whole tree's selection array!
+  fun isSelected(context: mutable SKStore.Context, id: String): Bool {
+    this.selectedByIdHdl.maybeGet(context, SKStore.SID(id)).isSome()
   }
 
   fun isExpanded(context: mutable SKStore.Context, id: String): Bool {
@@ -335,9 +362,10 @@ fun treeView{
       flat = mutable Vector<FlatTreeRow>[];
       flattenTree(context, roots.get(context), state, 0, flat);
       rows = flat.toArray();
-      selFile = state.selection(context);
-      selectedSet = Set::createFromItems(selFile.selectedIds);
-      legacySel = state.selectedProp.get(context);
+      // Do NOT read `state.selection(context)` here: each row is wrapped in
+      // its own `Component` boundary reading ONLY `state.isSelected(ctx, id)`
+      // (a sparse per-node key in `selectedByIdHdl`), so changing selection
+      // from row A to row B wakes ONLY rows A and B!
       Scroll{
         key => Some("tree-scroll"),
         axis => Const(Ui.VerticalAxis()),
@@ -350,102 +378,107 @@ fun treeView{
             gap => Const(2.0),
             itemBuilder => (_ctx, i) ~> {
               row = rows[i];
-              isSel = selectedSet.contains(row.id) || legacySel == Some(row.id);
-              prefix = if (!row.hasChildren) "  " else if (row.expanded) {
-                "- "
-              } else {
-                "+ "
-              };
-              bg = if (isSel) {
-                .Color::rgbaInt(37, 99, 235, 45)
-              } else {
-                Colors.transparent()
-              };
-
-              rowItems = mutable Vector<Node>[];
-              row.progress.each(prog -> {
-                pct = prog match {
-                | DeterminateProgress(p) -> Some(p)
-                | IndeterminateProgress _ -> None()
-                };
-                rowItems.push(
-                  Constrained{
-                    key => Some("row-progress"),
-                    constraints => Const(
-                      BoxConstraints::tight(3.0, rowHeight - 4.0),
-                    ),
-                    child => Const(Indicator{progress => Const(pct)}),
-                  },
-                )
-              });
-              rowItems.push(
-                Button{
-                  key => Some("row-btn"),
-                  text => Const(`${prefix}${row.label}`),
-                  icon => Const(row.icon),
-                  kind => Const(SubtleButton()),
-                  tooltip => Const(row.tooltip),
-                  onPress => Some(ctx ~> {
-                    state.select(ctx, Some(row.id));
-                    if (row.hasChildren) {
-                      state.toggleExpanded(ctx, row.id)
-                    };
-                    ctx.update()
-                  }),
-                  onClickCount => Some((ctx, clicks) ~> {
-                    if (clicks >= 2) {
-                      onActivate.each(cb -> cb(ctx, row.id))
-                    }
-                  }),
-                },
-              );
-              row.badge.each(b ->
-                rowItems.push(badgeView(b, Some("row-badge")))
-              );
-
-              Semantics{
+              Component{
                 key => Some(`item-${row.id}`),
-                role => Const(Some(RoleListItem())),
-                label => Const(Some(row.label)),
-                selected => Const(Some(isSel)),
-                expanded => Const(
-                  if (row.hasChildren) Some(row.expanded) else None(),
-                ),
-                child => Const(
-                  Stack{
-                    fit => Const(StackExpand()),
-                    items => Const(
-                      NodeList::fromArray(
-                        Array[
-                          Shape{
-                            key => Some("bg"),
-                            kind => Const(RoundedRectShape(6.0)),
-                            color => Const(bg),
-                          },
-                          Padding{
-                            key => Some("indent"),
-                            insets => Const(
-                              Geometry.Insets::only{
-                                left => row.depth.toFloat() * indentPx + 6.0,
-                                right => 6.0,
+                render => rctx ~> {
+                  isSel = state.isSelected(rctx, row.id);
+                  prefix = if (!row.hasChildren) "  " else if (row.expanded) {
+                    "- "
+                  } else {
+                    "+ "
+                  };
+                  bg = if (isSel) {
+                    .Color::rgbaInt(37, 99, 235, 45)
+                  } else {
+                    Colors.transparent()
+                  };
+
+                  rowItems = mutable Vector<Node>[];
+                  row.progress.each(prog -> {
+                    pct = prog match {
+                    | DeterminateProgress(p) -> Some(p)
+                    | IndeterminateProgress _ -> None()
+                    };
+                    rowItems.push(
+                      Constrained{
+                        key => Some("row-progress"),
+                        constraints => Const(
+                          BoxConstraints::tight(3.0, rowHeight - 4.0),
+                        ),
+                        child => Const(Indicator{progress => Const(pct)}),
+                      },
+                    )
+                  });
+                  rowItems.push(
+                    Button{
+                      key => Some("row-btn"),
+                      text => Const(`${prefix}${row.label}`),
+                      icon => Const(row.icon),
+                      kind => Const(SubtleButton()),
+                      tooltip => Const(row.tooltip),
+                      onPress => Some(ctx ~> {
+                        state.select(ctx, Some(row.id));
+                        if (row.hasChildren) {
+                          state.toggleExpanded(ctx, row.id)
+                        };
+                        ctx.update()
+                      }),
+                      onClickCount => Some((ctx, clicks) ~> {
+                        if (clicks >= 2) {
+                          onActivate.each(cb -> cb(ctx, row.id))
+                        }
+                      }),
+                    },
+                  );
+                  row.badge.each(b ->
+                    rowItems.push(badgeView(b, Some("row-badge")))
+                  );
+
+                  Semantics{
+                    role => Const(Some(RoleListItem())),
+                    label => Const(Some(row.label)),
+                    selected => Const(Some(isSel)),
+                    expanded => Const(
+                      if (row.hasChildren) Some(row.expanded) else None(),
+                    ),
+                    child => Const(
+                      Stack{
+                        fit => Const(StackExpand()),
+                        items => Const(
+                          NodeList::fromArray(
+                            Array[
+                              Shape{
+                                key => Some("bg"),
+                                kind => Const(RoundedRectShape(6.0)),
+                                color => Const(bg),
                               },
-                            ),
-                            child => Const(
-                              Flex{
-                                direction => Const(Ui.HorizontalAxis()),
-                                crossAxisAlignment => Const(CrossCenter()),
-                                gap => Const(4.0),
-                                items => Const(
-                                  NodeList::fromArray(rowItems.toArray()),
+                              Padding{
+                                key => Some("indent"),
+                                insets => Const(
+                                  Geometry.Insets::only{
+                                    left => row.depth.toFloat() * indentPx +
+                                      6.0,
+                                    right => 6.0,
+                                  },
+                                ),
+                                child => Const(
+                                  Flex{
+                                    direction => Const(Ui.HorizontalAxis()),
+                                    crossAxisAlignment => Const(CrossCenter()),
+                                    gap => Const(4.0),
+                                    items => Const(
+                                      NodeList::fromArray(rowItems.toArray()),
+                                    ),
+                                  },
                                 ),
                               },
-                            ),
-                          },
-                        ],
-                      ),
+                            ],
+                          ),
+                        ),
+                      },
                     ),
-                  },
-                ),
+                  }
+                },
               }
             },
           },
@@ -586,10 +619,38 @@ fun tableView{
       | Some(s) -> sortTableRows(rawRows, s)
       | None() -> rawRows
       };
-      selected = selectedRowProp.get(context);
-      checkedArr = checkedRowsProp.map(cp -> cp.get(context)).default(Array[]);
-      checkedSet = Set::createFromItems(checkedArr);
       showCheckboxes = checkedRowsProp.isSome();
+      // Derive sparse per-row selection & checked directories from the table's
+      // props so selecting or checking row A wakes ONLY row A (and previously
+      // selected row B) instead of re-expanding all visible rows!
+      selByIdHdl = selectedRowProp.writable.map(whdl ->
+        whdl.map(
+          SKStore.SID::keyType,
+          FlagFile::type,
+          context,
+          whdl.dirName.sub("by-id"),
+          (_ctx, writer, _key, values) ~> {
+            values.first.value.each(rid ->
+              writer.set(SKStore.SID(rid), FlagFile())
+            )
+          },
+        )
+      );
+      chkByIdHdl = checkedRowsProp.flatMap(cp ->
+        cp.writable.map(whdl ->
+          whdl.map(
+            SKStore.SID::keyType,
+            FlagFile::type,
+            context,
+            whdl.dirName.sub("by-id"),
+            (_ctx, writer, _key, values) ~> {
+              for (rid in values.first.value) {
+                writer.set(SKStore.SID(rid), FlagFile())
+              }
+            },
+          )
+        )
+      );
 
       headerCells = mutable Vector<Node>[];
       if (showCheckboxes) {
@@ -665,146 +726,163 @@ fun tableView{
               gap => Const(if (showSeparators) 1.0 else 0.0),
               itemBuilder => (_ctx, ri) ~> {
                 row = allRows[ri];
-                isSel = selected == Some(row.id);
-                rowBg = if (isSel) {
-                  .Color::rgbaInt(37, 99, 235, 45)
-                } else if (showOddEven && ri % 2 == 1) {
-                  .Color::rgbaInt(248, 250, 252)
-                } else {
-                  Colors.white()
-                };
-                cells = mutable Vector<Node>[];
-                if (showCheckboxes) {
-                  cp = checkedRowsProp.fromSome();
-                  isChk = checkedSet.contains(row.id);
-                  cells.push(
-                    Constrained{
-                      key => Some("c-chk"),
-                      constraints => Const(
-                        BoxConstraints::tight(32.0, rowHeight),
-                      ),
-                      child => Const(
-                        Align{
-                          alignment => Const(Alignment::center),
+                Component{
+                  key => Some(`row-${row.id}`),
+                  render => rctx ~> {
+                    isSel = selByIdHdl match {
+                    | Some(hdl) ->
+                      hdl.maybeGet(rctx, SKStore.SID(row.id)).isSome()
+                    | None() -> selectedRowProp.get(rctx) == Some(row.id)
+                    };
+                    rowBg = if (isSel) {
+                      .Color::rgbaInt(37, 99, 235, 45)
+                    } else if (showOddEven && ri % 2 == 1) {
+                      .Color::rgbaInt(248, 250, 252)
+                    } else {
+                      Colors.white()
+                    };
+                    cells = mutable Vector<Node>[];
+                    if (showCheckboxes) {
+                      cp = checkedRowsProp.fromSome();
+                      isChk = chkByIdHdl match {
+                      | Some(hdl) ->
+                        hdl.maybeGet(rctx, SKStore.SID(row.id)).isSome()
+                      | None() -> cp.get(rctx).contains(row.id)
+                      };
+                      cells.push(
+                        Constrained{
+                          key => Some("c-chk"),
+                          constraints => Const(
+                            BoxConstraints::tight(32.0, rowHeight),
+                          ),
                           child => Const(
-                            Toggle{
-                              key => Some("chk"),
-                              checked => Const(isChk),
-                              onChange => Some((ctx, next) ~> {
-                                prev = cp.unsafeGet(ctx);
-                                updated = if (next) {
-                                  if (prev.contains(row.id)) prev else {
-                                    prev.concat(Array[row.id])
-                                  }
-                                } else {
-                                  prev.filter(x -> x != row.id)
-                                };
-                                cp.set(ctx, updated);
-                                ctx.update()
-                              }),
+                            Align{
+                              alignment => Const(Alignment::center),
+                              child => Const(
+                                Toggle{
+                                  key => Some("chk"),
+                                  checked => Const(isChk),
+                                  onChange => Some((ctx, next) ~> {
+                                    prev = cp.unsafeGet(ctx);
+                                    updated = if (next) {
+                                      if (prev.contains(row.id)) prev else {
+                                        prev.concat(Array[row.id])
+                                      }
+                                    } else {
+                                      prev.filter(x -> x != row.id)
+                                    };
+                                    cp.set(ctx, updated);
+                                    ctx.update()
+                                  }),
+                                },
+                              ),
                             },
                           ),
                         },
-                      ),
-                    },
-                  )
-                };
-                for (ci in Range(0, columns.size())) {
-                  col = columns[ci];
-                  cellInner: Node = row.richCells.maybeGet(ci) match {
-                  | Some(spec) ->
-                    parts = mutable Vector<Node>[];
-                    spec.icon.each(ic ->
-                      parts.push(
-                        Icon{
-                          key => Some("c-ic"),
-                          icon => Const(ic),
-                          size => Const(Some(16.0)),
-                        },
-                      )
-                    );
-                    parts.push(
-                      Text{
-                        key => Some("c-txt"),
-                        parentData => Some(FlexData{flex => 1}),
-                        text => Const(spec.text),
-                        hAlign => Const(spec.align),
-                        overrun => Const(TextOverrunEndingChar()),
-                      },
-                    );
-                    if (spec.onAction.isSome()) {
-                      parts.push(
-                        Button{
-                          key => Some("c-act"),
-                          text => Const(spec.actionLabel),
-                          icon => Const(spec.actionIcon),
-                          mode => Const(IconButtonMode(true)),
-                          tooltip => Const(spec.actionTooltip),
-                          onPress => spec.onAction,
-                        },
                       )
                     };
-                    Padding{
-                      insets => Const(
-                        Geometry.Insets::fromLTRB(10.0, 4.0, 10.0, 4.0),
-                      ),
-                      child => Const(
-                        Flex{
-                          direction => Const(Ui.HorizontalAxis()),
-                          crossAxisAlignment => Const(CrossCenter()),
-                          gap => Const(6.0),
-                          items => Const(NodeList::fromArray(parts.toArray())),
-                        },
-                      ),
-                    }
-                  | None() ->
-                    cellText = row.cells.maybeGet(ci).default("");
-                    Padding{
-                      insets => Const(
-                        Geometry.Insets::fromLTRB(10.0, 6.0, 10.0, 6.0),
-                      ),
-                      child => Const(
-                        Text{
-                          text => Const(cellText),
-                          hAlign => Const(col.align),
-                        },
-                      ),
-                    }
-                  };
-                  cells.push(
-                    wrapTableCell(
-                      `c-${ci}`,
-                      col,
-                      rowHeight,
-                      percentBaseWidth,
-                      cellInner,
-                    ),
-                  )
-                };
-                Semantics{
-                  key => Some(`row-${row.id}`),
-                  role => Const(Some(RoleListItem())),
-                  label => Const(Some(row.cells.join(" | "))),
-                  selected => Const(Some(isSel)),
-                  child => Const(
-                    Stack{
-                      fit => Const(StackExpand()),
-                      items => Const(
-                        NodeList::fromArray(
-                          Array[
-                            Shape{key => Some("rbg"), color => Const(rowBg)},
+                    for (ci in Range(0, columns.size())) {
+                      col = columns[ci];
+                      cellInner: Node = row.richCells.maybeGet(ci) match {
+                      | Some(spec) ->
+                        parts = mutable Vector<Node>[];
+                        spec.icon.each(ic ->
+                          parts.push(
+                            Icon{
+                              key => Some("c-ic"),
+                              icon => Const(ic),
+                              size => Const(Some(16.0)),
+                            },
+                          )
+                        );
+                        parts.push(
+                          Text{
+                            key => Some("c-txt"),
+                            parentData => Some(FlexData{flex => 1}),
+                            text => Const(spec.text),
+                            hAlign => Const(spec.align),
+                            overrun => Const(TextOverrunEndingChar()),
+                          },
+                        );
+                        if (spec.onAction.isSome()) {
+                          parts.push(
+                            Button{
+                              key => Some("c-act"),
+                              text => Const(spec.actionLabel),
+                              icon => Const(spec.actionIcon),
+                              mode => Const(IconButtonMode(true)),
+                              tooltip => Const(spec.actionTooltip),
+                              onPress => spec.onAction,
+                            },
+                          )
+                        };
+                        Padding{
+                          insets => Const(
+                            Geometry.Insets::fromLTRB(10.0, 4.0, 10.0, 4.0),
+                          ),
+                          child => Const(
                             Flex{
-                              key => Some("cells"),
                               direction => Const(Ui.HorizontalAxis()),
+                              crossAxisAlignment => Const(CrossCenter()),
+                              gap => Const(6.0),
                               items => Const(
-                                NodeList::fromArray(cells.toArray()),
+                                NodeList::fromArray(parts.toArray()),
                               ),
                             },
-                          ],
+                          ),
+                        }
+                      | None() ->
+                        cellText = row.cells.maybeGet(ci).default("");
+                        Padding{
+                          insets => Const(
+                            Geometry.Insets::fromLTRB(10.0, 6.0, 10.0, 6.0),
+                          ),
+                          child => Const(
+                            Text{
+                              text => Const(cellText),
+                              hAlign => Const(col.align),
+                            },
+                          ),
+                        }
+                      };
+                      cells.push(
+                        wrapTableCell(
+                          `c-${ci}`,
+                          col,
+                          rowHeight,
+                          percentBaseWidth,
+                          cellInner,
                         ),
+                      )
+                    };
+                    Semantics{
+                      role => Const(Some(RoleListItem())),
+                      label => Const(Some(row.cells.join(" | "))),
+                      selected => Const(Some(isSel)),
+                      child => Const(
+                        Stack{
+                          fit => Const(StackExpand()),
+                          items => Const(
+                            NodeList::fromArray(
+                              Array[
+                                Shape{
+                                  key => Some("rbg"),
+                                  color => Const(rowBg),
+                                },
+                                Flex{
+                                  key => Some("cells"),
+                                  direction => Const(Ui.HorizontalAxis()),
+                                  items => Const(
+                                    NodeList::fromArray(cells.toArray()),
+                                  ),
+                                },
+                              ],
+                            ),
+                          ),
+                        },
                       ),
-                    },
-                  ),
+                    }
+                  },
                 }
               },
             },

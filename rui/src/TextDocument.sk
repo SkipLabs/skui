@@ -392,6 +392,173 @@ fun detectFoldRegions(
   regions.toArray()
 }
 
+// Per-line structural fold summary derived incrementally via
+// `buffer.linesHdl.map(...)`: editing normal text inside a line produces the
+// exact same `LineFoldSummary`, so SKStore stops propagation before
+// `foldingProjectionHdl` ever runs!
+class LineFoldSummary(
+  // Skip/Plain markers on this line (outside strings and `//` comments):
+  //   0 = '{', 1 = '}', 2 = '/*', 3 = '*/'
+  codeEvents: Array<Int>,
+  // Markdown markers on this line:
+  headingLevel: Int,
+  isFence: Bool,
+) extends SKStore.File uses Equality {
+  const empty: LineFoldSummary = LineFoldSummary(Array[], 0, false);
+
+  fun isEmpty(): Bool {
+    this.codeEvents.isEmpty() && this.headingLevel == 0 && !this.isFence
+  }
+}
+
+fun extractLineFoldSummary(
+  line: String,
+  language: SyntaxLanguage,
+): LineFoldSummary {
+  language match {
+  | MarkdownLanguage() ->
+    t = line.trim();
+    if (t.startsWith("```")) {
+      return LineFoldSummary(Array[], 0, true)
+    };
+    if (t.startsWith("#")) {
+      lvl = 0;
+      for (ch in t.chars()) {
+        if (ch == '#' && lvl < 6) !lvl = lvl + 1 else break void
+      };
+      if (lvl > 0) return LineFoldSummary(Array[], lvl, false)
+    };
+    LineFoldSummary::empty
+  | SkipLanguage()
+  | PlainLanguage() ->
+    chars = line.chars().collect(Array);
+    m = chars.size();
+    events = mutable Vector<Int>[];
+    j = 0;
+    inStr: ?Char = None();
+    while (j < m) {
+      c = chars[j];
+      inStr match {
+      | Some(q) ->
+        if (c == '\\' && j + 1 < m) {
+          !j = j + 2;
+          continue
+        };
+        if (c == q) !inStr = None();
+        !j = j + 1;
+        continue
+      | None() -> void
+      };
+      if (c == '/' && j + 1 < m && chars[j + 1] == '/') break void;
+      if (c == '/' && j + 1 < m && chars[j + 1] == '*') {
+        events.push(2);
+        !j = j + 2;
+        continue
+      };
+      if (c == '*' && j + 1 < m && chars[j + 1] == '/') {
+        events.push(3);
+        !j = j + 2;
+        continue
+      };
+      if (c == '"' || c == '\'') {
+        !inStr = Some(c);
+        !j = j + 1;
+        continue
+      };
+      if (c == '{') {
+        events.push(0)
+      } else if (c == '}') {
+        events.push(1)
+      };
+      !j = j + 1
+    };
+    if (events.isEmpty()) LineFoldSummary::empty else {
+      LineFoldSummary(events.toArray(), 0, false)
+    }
+  }
+}
+
+// Computes `FoldRegion`s strictly from per-line `LineFoldSummary` files (never
+// reading raw line text), so normal edits inside lines never invalidate folds.
+fun detectFoldRegionsFromSummaries(
+  summaries: Array<LineFoldSummary>,
+  lineIds: Array<Int>,
+  language: SyntaxLanguage,
+): Array<FoldRegion> {
+  n = Math.min(summaries.size(), lineIds.size());
+  regions = mutable Vector<FoldRegion>[];
+  language match {
+  | MarkdownLanguage() ->
+    fenceStart: ?Int = None();
+    headingStack = mutable Vector<(Int, Int)>[];
+    for (i in Range(0, n)) {
+      sum = summaries[i];
+      if (sum.isFence) {
+        fenceStart match {
+        | None() -> !fenceStart = Some(i)
+        | Some(s) ->
+          if (i > s) {
+            regions.push(FoldRegion(s, i, lineIds[s], "```…```"))
+          };
+          !fenceStart = None()
+        };
+        continue
+      };
+      if (fenceStart.isSome()) continue;
+      if (sum.headingLevel > 0) {
+        lvl = sum.headingLevel;
+        while (
+          !headingStack.isEmpty() &&
+          headingStack[headingStack.size() - 1].i0 >= lvl
+        ) {
+          (_, sLine) = headingStack.pop();
+          if (i - 1 > sLine) {
+            regions.push(FoldRegion(sLine, i - 1, lineIds[sLine], "…"))
+          }
+        };
+        headingStack.push((lvl, i))
+      }
+    };
+    while (!headingStack.isEmpty()) {
+      (_, sLine) = headingStack.pop();
+      if (n - 1 > sLine) {
+        regions.push(FoldRegion(sLine, n - 1, lineIds[sLine], "…"))
+      }
+    }
+  | SkipLanguage()
+  | PlainLanguage() ->
+    braceStack = mutable Vector<Int>[];
+    commentStart: ?Int = None();
+    for (i in Range(0, n)) {
+      for (ev in summaries[i].codeEvents) {
+        if (commentStart.isSome()) {
+          if (ev == 3) {
+            cs = commentStart.fromSome();
+            if (i > cs) {
+              regions.push(FoldRegion(cs, i, lineIds[cs], "/* … */"))
+            };
+            !commentStart = None()
+          }
+        } else {
+          ev match {
+          | 2 -> !commentStart = Some(i)
+          | 0 -> braceStack.push(i)
+          | 1 ->
+            if (!braceStack.isEmpty()) {
+              startL = braceStack.pop();
+              if (i > startL) {
+                regions.push(FoldRegion(startL, i, lineIds[startL], "{ … }"))
+              }
+            }
+          | _ -> void
+          }
+        }
+      }
+    }
+  };
+  regions.toArray()
+}
+
 // ============================================================================
 // 4. Patch-Based Undo / Redo History
 // ============================================================================
@@ -409,6 +576,13 @@ class DocHistoryFile(
   index: Int = 0,
 ) extends SKStore.File
 
+// Derived SKStore file wrapper for FoldingProjection & OverviewMarkers.
+class FoldingProjectionFile(projection: FoldingProjection) extends SKStore.File
+
+class OverviewMarkerFile(
+  marker: OverviewMarker,
+) extends SKStore.File uses Equality
+
 // ============================================================================
 // 5. TextDocument (Shared Incremental SKStore Document Core)
 // ============================================================================
@@ -421,6 +595,17 @@ class TextDocument private (
   endLineProp: Prop<EndLine>,
   annotationsHdl: SKStore.EHandle<SKStore.IID, LineAnnotationsFile>,
   foldedStartsHdl: SKStore.EHandle<SKStore.IID, SKStore.BoolFile>,
+  // Derived SKStore directories (100% reactive, no manual bypasses):
+  // - lineFoldSummaryHdl: per-line structural fold summary (IID -> LineFoldSummary)
+  // - foldingProjectionHdl: derived FoldingProjection (reads ONLY lineFoldSummaryHdl,
+  //   so normal edits inside lines without `{}`/`/*`/`#`/` ``` ` do NOT invalidate it)
+  // - overviewMarkersHdl: derived ONLY from present keys in `annotationsHdl`
+  //   (O(nb annotations), never O(nb lines)!)
+  // - syntaxHdl: per-line cached syntax tokens (updated incrementally via
+  //   `rescanSyntaxFrom` stopping when exit LexState is unchanged)
+  lineFoldSummaryHdl: SKStore.EHandle<SKStore.IID, LineFoldSummary>,
+  foldingProjectionHdl: SKStore.EHandle<SKStore.UnitID, FoldingProjectionFile>,
+  overviewMarkersHdl: SKStore.EHandle<SKStore.IID, OverviewMarkerFile>,
   syntaxHdl: SKStore.EHandle<SKStore.IID, LineSyntax>,
   historyHdl: SKStore.EHandle<SKStore.UnitID, DocHistoryFile>,
 ) {
@@ -451,6 +636,109 @@ class TextDocument private (
       context,
       baseDir.sub("folds"),
     );
+    // 1. Per-line structural fold summary in SKStore: editing a line without
+    // changing its braces/comments/headings/fences writes the exact same
+    // `LineFoldSummary`, cutting off downstream invalidation in SKStore!
+    lineFoldSummaryHdl = buffer.linesHdl.map(
+      SKStore.IID::keyType,
+      LineFoldSummary::type,
+      context,
+      baseDir.sub("line-fold-summary"),
+      (ctx, writer, key, values) ~> {
+        lang = languageProp.get(ctx);
+        sum = extractLineFoldSummary(values.first.text, lang);
+        writer.set(key, sum)
+      },
+    );
+    // 2. Derived FoldingProjection: reads ONLY `orderProp`, `languageProp`,
+    // `lineFoldSummaryHdl`, and `foldedStartsHdl` (never raw line text).
+    foldingProjectionHdl = buffer.orderProp.writable
+      .fromSome()
+      .map(
+        SKStore.UnitID::keyType,
+        FoldingProjectionFile::type,
+        context,
+        baseDir.sub("folding-projection"),
+        (ctx, writer, key, values) ~> {
+          ids = values.first.value;
+          n = ids.size();
+          lang = languageProp.get(ctx);
+          summaries = ids.map(id ->
+            lineFoldSummaryHdl
+              .maybeGet(ctx, SKStore.IID(id))
+              .default(LineFoldSummary::empty)
+          );
+          regions = detectFoldRegionsFromSummaries(summaries, ids, lang);
+          foldables = mutable Map<Int, FoldRegion>[];
+          collapsed = mutable Set<Int>[];
+          for (r in regions) {
+            if (!foldables.containsKey(r.startLine)) {
+              foldables.set(r.startLine, r)
+            };
+            if (
+              foldedStartsHdl
+                .maybeGet(ctx, SKStore.IID(r.startLineId))
+                .map(f -> f.value)
+                .default(false)
+            ) {
+              collapsed.add(r.startLine)
+            }
+          };
+          vis = mutable Vector<Int>[];
+          i = 0;
+          while (i < n) {
+            vis.push(i);
+            if (collapsed.contains(i)) {
+              foldables.maybeGet(i) match {
+              | Some(reg) -> !i = Math.max(i + 1, reg.endLine + 1)
+              | None() -> !i = i + 1
+              }
+            } else {
+              !i = i + 1
+            }
+          };
+          writer.set(
+            key,
+            FoldingProjectionFile(
+              FoldingProjection(
+                vis.toArray(),
+                foldables.chill(),
+                collapsed.chill(),
+              ),
+            ),
+          )
+        },
+      );
+    // 3. Derived OverviewMarkers: mapped ONLY over present keys in
+    // `annotationsHdl` — O(nb annotations), never scanning unannotated lines!
+    overviewMarkersHdl = annotationsHdl.map(
+      SKStore.IID::keyType,
+      OverviewMarkerFile::type,
+      context,
+      baseDir.sub("overview-markers"),
+      (ctx, writer, key, values) ~> {
+        annots = values.first.items;
+        if (annots.isEmpty()) return void;
+        lid = key.value;
+        ids = buffer.lineIds(ctx);
+        proj = foldingProjectionHdl.get(
+          ctx,
+          SKStore.UnitID::singleton,
+        ).projection;
+        ids.indexOf(lid).each(logIdx -> {
+          vRow = proj.logicalToVisible(logIdx);
+          visCount = Math.max(1, proj.visibleCount());
+          first = annots[0];
+          ratio = vRow.toFloat() / visCount.toFloat();
+          writer.set(
+            key,
+            OverviewMarkerFile(
+              OverviewMarker(lid, vRow, ratio, first.kind, first.color()),
+            ),
+          )
+        })
+      },
+    );
     syntaxHdl = makeInputDir(
       SKStore.IID::keyType,
       LineSyntax::type,
@@ -472,6 +760,9 @@ class TextDocument private (
       endLineProp,
       annotationsHdl,
       foldedStartsHdl,
+      lineFoldSummaryHdl,
+      foldingProjectionHdl,
+      overviewMarkersHdl,
       syntaxHdl,
       historyHdl,
     );
@@ -533,58 +824,24 @@ class TextDocument private (
       .default(false)
   }
 
-  // Computes the active FoldingProjection (tracked against line order,
-  // line contents, language, and collapsed fold IDs).
+  // Returns the incrementally derived `FoldingProjection` from SKStore.
+  // Normal edits inside a line that do not change structural markers
+  // (`LineFoldSummary`) do NOT invalidate or recompute this projection!
   fun foldingProjection(context: mutable SKStore.Context): FoldingProjection {
-    ids = this.buffer.lineIds(context);
-    n = ids.size();
-    lines = ids.map(id -> this.buffer.lineById(context, id));
-    lang = this.languageProp.get(context);
-    regions = detectFoldRegions(lines, ids, lang);
-    foldables = mutable Map<Int, FoldRegion>[];
-    collapsed = mutable Set<Int>[];
-    for (r in regions) {
-      if (!foldables.containsKey(r.startLine)) {
-        foldables.set(r.startLine, r)
-      };
-      if (this.isFoldedById(context, r.startLineId)) {
-        collapsed.add(r.startLine)
-      }
-    };
-    vis = mutable Vector<Int>[];
-    i = 0;
-    while (i < n) {
-      vis.push(i);
-      if (collapsed.contains(i)) {
-        foldables.maybeGet(i) match {
-        | Some(reg) -> !i = Math.max(i + 1, reg.endLine + 1)
-        | None() -> !i = i + 1
-        }
-      } else {
-        !i = i + 1
-      }
-    };
-    FoldingProjection(vis.toArray(), foldables.chill(), collapsed.chill())
+    this.foldingProjectionHdl.get(context, SKStore.UnitID::singleton).projection
   }
 
-  // Maps all line annotations onto overview scrollbar marker positions.
+  // Returns the overview scrollbar markers derived incrementally in
+  // `overviewMarkersHdl` (O(nb annotated lines), never scanning unannotated
+  // lines or raw text).
   fun overviewMarkers(
     context: mutable SKStore.Context,
-    proj: FoldingProjection,
+    _proj: FoldingProjection,
   ): Array<OverviewMarker> {
-    ids = this.buffer.lineIds(context);
-    visCount = Math.max(1, proj.visibleCount());
     out = mutable Vector<OverviewMarker>[];
-    for (vRow in Range(0, proj.visibleCount())) {
-      logIdx = proj.visibleLines[vRow];
-      if (logIdx >= 0 && logIdx < ids.size()) {
-        lid = ids[logIdx];
-        annots = this.annotationsForLineId(context, lid);
-        if (!annots.isEmpty()) {
-          first = annots[0];
-          ratio = vRow.toFloat() / visCount.toFloat();
-          out.push(OverviewMarker(lid, vRow, ratio, first.kind, first.color()))
-        }
+    for (kv in this.overviewMarkersHdl.items(context)) {
+      for (f in kv.i1) {
+        out.push(f.marker)
       }
     };
     out.toArray()
