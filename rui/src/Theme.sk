@@ -1494,17 +1494,32 @@ class DefaultSliderSkin() extends Skin {
 
 class DefaultInputSkin() extends Skin {
   fun resolveStyle(
-    _context: mutable SKStore.Context,
-    _node: Node,
+    context: mutable SKStore.Context,
+    node: Node,
     theme: Theme,
   ): ResolvedStyle {
+    inp = node as Input _;
+    visChars = Math.max(2, inp.visibleChars.get(context));
+    hasLabel = inp.withLabel.get(context);
+    hasStatus = inp.withStatus.get(context) || inp.withCounter.get(context);
+    readOnly = inp.readOnly.get(context);
+    bg = if (readOnly) {
+      theme.color(ThemeTokens::readOnlyBgColor)
+    } else {
+      theme.color(ThemeTokens::editableBgColor)
+    };
+    minW = Math.max(120.0, visChars.toFloat() * 10.0 + 36.0);
+    minH =
+      34.0 +
+      (if (hasLabel) 16.0 else 0.0) +
+      (if (hasStatus) 18.0 else 0.0);
     ResolvedStyle{
       color => theme.color(ThemeTokens::textColor),
-      background => Some(theme.color(ThemeTokens::surfaceColor)),
+      background => Some(bg),
       border => Some(Ui.Border(theme.color(ThemeTokens::borderColor), 1.0)),
       cornerRadius => 6.0,
       padding => Geometry.Insets::fromLTRB(10.0, 7.0, 10.0, 7.0),
-      minSize => Geometry.Size(180.0, 34.0),
+      minSize => Geometry.Size(minW, minH),
       font => Some(theme.font(ThemeTokens::bodyFont)),
       lineHeightFactor => theme.float(ThemeTokens::lineHeightFactor, 1.2),
     }
@@ -1520,87 +1535,346 @@ class DefaultInputSkin() extends Skin {
     size: Geometry.Size,
   ): Array<Ui.Drawable> {
     inp = node as Input _;
-    textStr = resolveInputText(pctx.context, inp.text, state);
+    rawText = resolveInputText(pctx.context, inp.text, state);
+    kind = inp.kind.get(pctx.context);
+    extStatus = inp.status.get(pctx.context);
+    effStatus = effectiveInputStatus(kind, rawText, extStatus);
     placeholder = inp.placeholder.get(pctx.context);
-    spec = style.font.default(FontSpec{family => "sans", size => 14.0});
-    border = if (interaction.focused && !interaction.disabled) {
-      Some(Ui.Border(theme.color(ThemeTokens::focusRingColor), 2.0))
-    } else {
-      style.border
+    labelText = inp.label.get(pctx.context);
+    placeholderAsLabel = inp.placeholderAsLabel.get(pctx.context);
+    prefixStr = inp.prefix.get(pctx.context);
+    suffixStr = inp.suffix.get(pctx.context);
+    optLeadIcon = inp.icon.get(pctx.context);
+    optActIcon = inp.actionIcon.get(pctx.context);
+    withLabel = inp.withLabel.get(pctx.context);
+    withStatus = inp.withStatus.get(pctx.context);
+    withCounter = inp.withCounter.get(pctx.context);
+    withClear = inp.withClear.get(pctx.context);
+    alignRight = inp.alignRight.get(pctx.context);
+    readOnly = inp.readOnly.get(pctx.context);
+    maxChars = inp.maxChars.get(pctx.context);
+    isPassword = kind is PasswordInputKind _;
+
+    (
+      caret,
+      anchor,
+      scrollChars,
+      showPass,
+      caretVis,
+      optDropCaret,
+    ) = state match {
+    | s @ InputState _ ->
+      len = rawText.chars().collect(Array).size();
+      (
+        Math.clamp(s.caret, 0, len),
+        Math.clamp(s.anchor, 0, len),
+        Math.clamp(s.scrollChars, 0, len),
+        s.showingPassword,
+        s.caretVisible,
+        s.optDropCaret,
+      )
+    | _ ->
+      len = rawText.chars().collect(Array).size();
+      (len, len, 0, false, true, (None() : ?Int))
     };
+
+    displayStr = displayInputString(rawText, kind, showPass);
+    allChars = displayStr.chars().collect(Array);
+    totalLen = allChars.size();
+    visChars = if (scrollChars > 0 && scrollChars <= totalLen) {
+      allChars.slice(scrollChars, totalLen)
+    } else {
+      allChars
+    };
+    visText = String::fromChars(visChars);
+
+    spec = style.font.default(FontSpec{family => "sans", size => 14.0});
+    labelSpec = theme.font(ThemeTokens::inputLabelFont);
+    helperSpec = theme.font(ThemeTokens::inputHelperFont);
+
+    // Responsive degradation: hide label/status annex when height is compact,
+    // hide prefix/suffix/icons when width is too narrow.
+    showAnnex = (withStatus || withCounter) && size.height >= 48.0;
+    annexH = if (showAnnex) 18.0 else 0.0;
+    bodyH = Math.max(24.0, size.height - annexH);
+    showTopLabel = withLabel && size.height >= 46.0;
+    showIcons = size.width >= 100.0;
+    showAffixes = size.width >= 130.0;
+
+    statusAccent = effStatus match {
+    | StatusKO(_, StatusError()) -> theme.color(ThemeTokens::errorColor)
+    | StatusKO(_, StatusWarning()) -> theme.color(ThemeTokens::warningColor)
+    | StatusKO(_, StatusInfo()) -> theme.color(ThemeTokens::infoColor)
+    | _ ->
+      if (interaction.disabled) {
+        theme.color(ThemeTokens::disabledColor)
+      } else if (interaction.focused) {
+        theme.color(ThemeTokens::accentColor)
+      } else {
+        theme.color(ThemeTokens::borderColor)
+      }
+    };
+
     out = mutable Vector<Ui.Drawable>[
       pctx.support.roundedRectangle(
         Geometry.Offset::zero,
-        size,
+        Geometry.Size(size.width, bodyH),
         style.background.default(Colors.white()),
         style.cornerRadius,
         2.0,
-        border,
+        style.border,
       ),
     ];
 
-    (caret, anchor) = state match {
-    | InputState(_, c, a) ->
-      len = textStr.length();
-      (Math.clamp(c, 0, len), Math.clamp(a, 0, len))
-    | _ ->
-      len = textStr.length();
-      (len, len)
-    };
-
-    chars = textStr.chars().collect(Array);
-    innerH = Math.max(0.0, size.height - style.padding.vertical());
-    lineSz = pctx.fonts.measureText(
-      pctx.context,
-      if (textStr.isEmpty()) "A" else textStr,
-      spec,
-      style.lineHeightFactor,
-    );
-    ty = style.padding.top + (innerH - lineSz.height) * 0.5;
-
-    // Selection highlight when focused.
-    if (interaction.focused && caret != anchor) {
-      s0 = Math.min(caret, anchor);
-      s1 = Math.max(caret, anchor);
-      x0 =
-        style.padding.left +
-        pctx.fonts.measureText(
-          pctx.context,
-          String::fromChars(chars.slice(0, s0)),
-          spec,
-          style.lineHeightFactor,
-        ).width;
-      x1 =
-        style.padding.left +
-        pctx.fonts.measureText(
-          pctx.context,
-          String::fromChars(chars.slice(0, s1)),
-          spec,
-          style.lineHeightFactor,
-        ).width;
-      accent = theme.color(ThemeTokens::accentColor);
+    // Hover overlay on body.
+    if (interaction.hovered && !interaction.disabled) {
       out.push(
-        pctx.support.rectangle(
-          Geometry.Offset(x0, ty),
-          Geometry.Size(Math.max(2.0, x1 - x0), lineSz.height),
-          accent.withAlpha(0.28),
+        pctx.support.roundedRectangle(
+          Geometry.Offset::zero,
+          Geometry.Size(size.width, bodyH),
+          theme.color(ThemeTokens::hoverOverlayColor),
+          style.cornerRadius,
+          2.0,
         ),
       )
     };
 
-    if (!textStr.isEmpty()) {
+    // Bottom underline accent (4px focused / error, 2px unfocused / disabled).
+    underThick = if (interaction.focused || effStatus is StatusKO _) {
+      3.0
+    } else {
+      1.5
+    };
+    out.push(
+      pctx.support.rectangle(
+        Geometry.Offset(2.0, Math.max(0.0, bodyH - underThick)),
+        Geometry.Size(Math.max(0.0, size.width - 4.0), underThick),
+        statusAccent,
+      ),
+    );
+
+    // Top label (or placeholder promoted to label when focused & non-empty).
+    if (showTopLabel) {
+      topStr = if (!labelText.isEmpty()) {
+        labelText
+      } else if (
+        placeholderAsLabel &&
+        interaction.focused &&
+        totalLen > 0 &&
+        !placeholder.isEmpty()
+      ) {
+        placeholder
+      } else {
+        ""
+      };
+      if (!topStr.isEmpty()) {
+        lblColor = if (interaction.focused) {
+          theme.color(ThemeTokens::accentColor)
+        } else {
+          theme.color(ThemeTokens::mutedTextColor)
+        };
+        for (d in pctx.fonts.paintText(
+          pctx.context,
+          pctx.support,
+          topStr,
+          labelSpec,
+          lblColor,
+          Geometry.Offset(style.padding.left, 2.0),
+        )) {
+          out.push(d)
+        }
+      }
+    };
+
+    textTopY = if (showTopLabel) 14.0 else 0.0;
+    textAreaH = Math.max(16.0, bodyH - textTopY - underThick);
+    lineSz = pctx.fonts.measureText(
+      pctx.context,
+      if (visText.isEmpty()) "A" else visText,
+      spec,
+      style.lineHeightFactor,
+    );
+    ty = textTopY + (textAreaH - lineSz.height) * 0.5;
+    leftX = style.padding.left;
+    rightX = size.width - style.padding.right;
+
+    // Leading icon.
+    if (showIcons) {
+      optLeadIcon.each(ic -> {
+        icSz = 16.0;
+        paintIconData(
+          pctx,
+          ic,
+          Geometry.Rect::fromLTWH(
+            leftX,
+            textTopY + (textAreaH - icSz) * 0.5,
+            icSz,
+            icSz,
+          ),
+          theme.color(ThemeTokens::iconColor),
+          theme.color(ThemeTokens::surfaceColor),
+          out,
+        );
+        !leftX = leftX + icSz + 6.0
+      })
+    };
+
+    // Prefix text.
+    if (showAffixes && !prefixStr.isEmpty()) {
+      pSz = pctx.fonts.measureText(
+        pctx.context,
+        prefixStr,
+        spec,
+        style.lineHeightFactor,
+      );
+      for (d in pctx.fonts.paintText(
+        pctx.context,
+        pctx.support,
+        prefixStr,
+        spec,
+        theme.color(ThemeTokens::mutedTextColor),
+        Geometry.Offset(leftX, ty),
+        style.lineHeightFactor,
+      )) {
+        out.push(d)
+      };
+      !leftX = leftX + pSz.width + 4.0
+    };
+
+    // Trailing action icon, clear button (X), and password eye toggle.
+    if (showIcons) {
+      optActIcon.each(ic -> {
+        icSz = 16.0;
+        !rightX = rightX - icSz;
+        paintIconData(
+          pctx,
+          ic,
+          Geometry.Rect::fromLTWH(
+            rightX,
+            textTopY + (textAreaH - icSz) * 0.5,
+            icSz,
+            icSz,
+          ),
+          theme.color(ThemeTokens::accentColor),
+          theme.color(ThemeTokens::surfaceColor),
+          out,
+        );
+        !rightX = rightX - 6.0
+      });
+      if (withClear && !readOnly && totalLen > 0) {
+        cSz = 14.0;
+        !rightX = rightX - cSz;
+        cy = textTopY + (textAreaH - cSz) * 0.5;
+        out.push(
+          pctx.support.ellipse(
+            Geometry.Offset(rightX, cy),
+            Geometry.Size(cSz, cSz),
+            theme.color(ThemeTokens::mutedTextColor).withAlpha(0.25),
+          ),
+        );
+        !rightX = rightX - 6.0
+      };
+      if (isPassword) {
+        pSz = 14.0;
+        !rightX = rightX - pSz;
+        py = textTopY + (textAreaH - pSz) * 0.5;
+        out.push(
+          pctx.support.disk(
+            Geometry.Offset(rightX, py),
+            Geometry.Size(pSz, pSz),
+            if (showPass) {
+              theme.color(ThemeTokens::accentColor)
+            } else {
+              theme.color(ThemeTokens::mutedTextColor)
+            },
+            1.5,
+          ),
+        );
+        !rightX = rightX - 6.0
+      }
+    };
+
+    // Suffix text.
+    if (showAffixes && !suffixStr.isEmpty()) {
+      sSz = pctx.fonts.measureText(
+        pctx.context,
+        suffixStr,
+        spec,
+        style.lineHeightFactor,
+      );
+      !rightX = rightX - sSz.width;
+      for (d in pctx.fonts.paintText(
+        pctx.context,
+        pctx.support,
+        suffixStr,
+        spec,
+        theme.color(ThemeTokens::mutedTextColor),
+        Geometry.Offset(rightX, ty),
+        style.lineHeightFactor,
+      )) {
+        out.push(d)
+      };
+      !rightX = rightX - 4.0
+    };
+
+    textStartX = if (alignRight) {
+      Math.max(leftX, rightX - lineSz.width)
+    } else {
+      leftX
+    };
+
+    // Selection highlight (focused vs unfocused highlight token).
+    if (caret != anchor) {
+      s0 = Math.max(0, Math.min(caret, anchor) - scrollChars);
+      s1 = Math.max(0, Math.max(caret, anchor) - scrollChars);
+      if (s1 > s0) {
+        x0 =
+          textStartX +
+          pctx.fonts.measureText(
+            pctx.context,
+            String::fromChars(visChars.slice(0, Math.min(s0, visChars.size()))),
+            spec,
+            style.lineHeightFactor,
+          ).width;
+        x1 =
+          textStartX +
+          pctx.fonts.measureText(
+            pctx.context,
+            String::fromChars(visChars.slice(0, Math.min(s1, visChars.size()))),
+            spec,
+            style.lineHeightFactor,
+          ).width;
+        hlColor = if (interaction.focused) {
+          theme.color(ThemeTokens::highlightFocusedColor)
+        } else {
+          theme.color(ThemeTokens::highlightUnfocusedColor)
+        };
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(x0, ty),
+            Geometry.Size(Math.max(2.0, x1 - x0), lineSz.height),
+            hlColor,
+          ),
+        )
+      }
+    };
+
+    // Text or placeholder.
+    if (!visText.isEmpty()) {
       fg = if (interaction.disabled) {
         theme.color(ThemeTokens::disabledColor)
+      } else if (effStatus.isError()) {
+        theme.color(ThemeTokens::errorColor)
       } else {
         style.color
       };
       for (d in pctx.fonts.paintText(
         pctx.context,
         pctx.support,
-        textStr,
+        visText,
         spec,
         fg,
-        Geometry.Offset(style.padding.left, ty),
+        Geometry.Offset(textStartX, ty),
         style.lineHeightFactor,
       )) {
         out.push(d)
@@ -1612,30 +1886,98 @@ class DefaultInputSkin() extends Skin {
         placeholder,
         spec,
         theme.color(ThemeTokens::mutedTextColor),
-        Geometry.Offset(style.padding.left, ty),
+        Geometry.Offset(textStartX, ty),
         style.lineHeightFactor,
       )) {
         out.push(d)
       }
     };
 
-    // Caret bar when focused.
-    if (interaction.focused && !interaction.disabled) {
-      caretX =
-        style.padding.left +
+    // DnD drop target caret overrides normal caret while dragging over.
+    optDropCaret match {
+    | Some(dropPos) ->
+      relDrop = Math.clamp(dropPos - scrollChars, 0, visChars.size());
+      dropX =
+        textStartX +
         pctx.fonts.measureText(
           pctx.context,
-          String::fromChars(chars.slice(0, caret)),
+          String::fromChars(visChars.slice(0, relDrop)),
           spec,
           style.lineHeightFactor,
         ).width;
       out.push(
         pctx.support.rectangle(
-          Geometry.Offset(caretX, ty),
-          Geometry.Size(1.5, lineSz.height),
-          theme.color(ThemeTokens::accentColor),
+          Geometry.Offset(dropX, ty),
+          Geometry.Size(2.0, lineSz.height),
+          theme.color(ThemeTokens::targetColor),
         ),
       )
+    | None() ->
+      if (interaction.focused && !interaction.disabled && caretVis) {
+        relCaret = Math.clamp(caret - scrollChars, 0, visChars.size());
+        caretX =
+          textStartX +
+          pctx.fonts.measureText(
+            pctx.context,
+            String::fromChars(visChars.slice(0, relCaret)),
+            spec,
+            style.lineHeightFactor,
+          ).width;
+        caretColor = if (readOnly) {
+          theme.color(ThemeTokens::mutedTextColor)
+        } else {
+          theme.color(ThemeTokens::accentColor)
+        };
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(caretX, ty),
+            Geometry.Size(2.0, lineSz.height),
+            caretColor,
+          ),
+        )
+      }
+    };
+
+    // Bottom annex row: status message (left) + char counter `count / max` (right).
+    if (showAnnex) {
+      annexY = bodyH + 2.0;
+      if (withStatus) {
+        effStatus match {
+        | StatusKO(msg, _) ->
+          shownMsg = if (msg.isEmpty()) "Error occurs" else msg;
+          for (d in pctx.fonts.paintText(
+            pctx.context,
+            pctx.support,
+            shownMsg,
+            helperSpec,
+            statusAccent,
+            Geometry.Offset(style.padding.left, annexY),
+          )) {
+            out.push(d)
+          }
+        | _ -> void
+        }
+      };
+      if (withCounter && maxChars > 0) {
+        cntStr = `${totalLen} / ${maxChars}`;
+        cSz = pctx.fonts.measureText(pctx.context, cntStr, helperSpec);
+        for (d in pctx.fonts.paintText(
+          pctx.context,
+          pctx.support,
+          cntStr,
+          helperSpec,
+          theme.color(ThemeTokens::mutedTextColor),
+          Geometry.Offset(
+            Math.max(
+              style.padding.left,
+              size.width - style.padding.right - cSz.width,
+            ),
+            annexY,
+          ),
+        )) {
+          out.push(d)
+        }
+      }
     };
 
     out.toArray()

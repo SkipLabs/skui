@@ -768,76 +768,630 @@ private fun reduceInput(
   context: readonly SKStore.Context,
   id: ElementId,
   inp: Input,
-  _rect: Geometry.Rect,
+  rect: Geometry.Rect,
   rawState: ElementState,
   event: Event,
 ): Reduced {
   curText = unsafeResolveInputText(context, inp.text, rawState);
+  kind = inp.kind.unsafeGet(context);
+  maxChars = Math.max(0, inp.maxChars.unsafeGet(context));
+  extStatus = inp.status.unsafeGet(context);
+  withClear = inp.withClear.unsafeGet(context);
+  hasAction = inp.actionIcon.unsafeGet(context).isSome();
+  isPassword = kind is PasswordInputKind _;
   chars = curText.chars().collect(Array);
   len = chars.size();
   st = rawState match {
-  | InputState(_, c, a) ->
-    InputState(curText, Math.clamp(c, 0, len), Math.clamp(a, 0, len))
-  | _ -> InputState(curText, len, len)
+  | s @ InputState _ ->
+    s with {
+      text => curText,
+      caret => Math.clamp(s.caret, 0, len),
+      anchor => Math.clamp(s.anchor, 0, len),
+      scrollChars => Math.clamp(s.scrollChars, 0, len),
+    }
+  | _ ->
+    InputState(
+      curText,
+      len,
+      len,
+      0,
+      false,
+      true,
+      false,
+      None(),
+      "",
+      None(),
+      Array[InputSnapshot(curText, len, len)],
+      0,
+    )
   };
   if (!inp.enabled.unsafeGet(context)) {
-    return Reduced::ignored(st)
+    return Reduced::ignored(
+      st with {selecting => false, optDropCaret => None()},
+    )
   };
   readOnly = inp.readOnly.unsafeGet(context);
   selStart = Math.min(st.caret, st.anchor);
   selEnd = Math.max(st.caret, st.anchor);
   hasSel = selStart != selEnd;
+  blinkTimerId = `input-blink:${id}`;
 
-  commitText = (nextText: String, nextCaret: Int, nextAnchor: Int) -> {
+  // Approximate char index from X inside the input body (fallback-safe without
+  // font metrics; exact pixel mapping is resolved when fonts are present).
+  charIndexFromX = (x: Float) -> {
+    padL = 10.0 + (if (inp.icon.unsafeGet(context).isSome()) 24.0 else 0.0);
+    relX = Math.max(0.0, x - (rect.left + padL));
+    approxCharW = 8.4;
+    Math.clamp(st.scrollChars + Math.round(relX / approxCharW).toInt(), 0, len)
+  };
+
+  // Hit zones for trailing Password show/hide, Clear (X), and Action buttons.
+  rightBtnHit = (x: Float) -> {
+    rightEdge = rect.right - 6.0;
+    btnW = 22.0;
+    if (hasAction) {
+      if (x >= rightEdge - btnW && x <= rightEdge) return "action";
+      !rightEdge = rightEdge - btnW
+    };
+    if (withClear && !readOnly && len > 0) {
+      if (x >= rightEdge - btnW && x <= rightEdge) return "clear";
+      !rightEdge = rightEdge - btnW
+    };
+    if (isPassword) {
+      if (x >= rightEdge - btnW && x <= rightEdge) return "password"
+    };
+    ""
+  };
+
+  ensureVisibleScroll = (pos: Int, nextLen: Int) -> {
+    vis = Math.max(2, inp.visibleChars.unsafeGet(context));
+    sc = Math.clamp(st.scrollChars, 0, nextLen);
+    if (pos < sc) {
+      pos
+    } else if (pos > sc + vis) {
+      Math.max(0, pos - vis)
+    } else {
+      sc
+    }
+  };
+
+  commitTextWith = (
+    rawNext: String,
+    nextCaret: Int,
+    nextAnchor: Int,
+    recordHistory: Bool,
+    extraEffects: Array<Effect>,
+  ) -> {
+    nextChars = rawNext.chars().collect(Array);
+    truncatedChars = if (maxChars > 0 && nextChars.size() > maxChars) {
+      nextChars.slice(0, maxChars)
+    } else {
+      nextChars
+    };
+    nextText = String::fromChars(truncatedChars);
+    nLen = truncatedChars.size();
+    cPos = Math.clamp(nextCaret, 0, nLen);
+    aPos = Math.clamp(nextAnchor, 0, nLen);
+
+    (nextHist, nextHistIdx) = if (recordHistory && nextText != curText) {
+      baseHist = if (st.history.isEmpty()) {
+        Array[InputSnapshot(curText, st.caret, st.anchor)]
+      } else {
+        cut = Math.clamp(st.historyIndex + 1, 1, st.history.size());
+        st.history.slice(0, cut)
+      };
+      appended = baseHist.concat(Array[InputSnapshot(nextText, cPos, aPos)]);
+      (appended, appended.size() - 1)
+    } else {
+      (st.history, st.historyIndex)
+    };
+
     effects = mutable Vector<Effect>[];
+    for (e in extraEffects) effects.push(e);
     if (nextText != curText) {
       inp.textProp.each(wp -> {
         if (wp.isWritable()) {
           effects.push(WriteProp(ctx ~> wp.set(ctx, nextText)))
         }
       });
+      // Reset external user status to OK on edit (matching framework's Input).
+      inp.statusProp.each(sp -> {
+        if (sp.isWritable() && extStatus != StatusOK()) {
+          effects.push(WriteProp(ctx ~> sp.set(ctx, StatusOK())))
+        }
+      });
       inp.onChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, nextText))))
     };
+    effects.push(ScheduleTimer(blinkTimerId, caretBlinkIntervalMs));
     Reduced(
-      InputState(nextText, nextCaret, nextAnchor),
+      st with {
+        text => nextText,
+        caret => cPos,
+        anchor => aPos,
+        scrollChars => ensureVisibleScroll(cPos, nLen),
+        caretVisible => true,
+        optPendingDeadKey => None(),
+        optDropCaret => None(),
+        history => nextHist,
+        historyIndex => nextHistIdx,
+      },
       true,
       false,
       false,
       effects.toArray(),
     )
   };
+  commitText = (rawNext: String, nextCaret: Int, nextAnchor: Int) ->
+    commitTextWith(rawNext, nextCaret, nextAnchor, true, Array[]);
 
-  insertText = (str: String) -> {
+  insertText = (rawStr: String) -> {
     if (readOnly) {
-      Reduced::ignored(st)
+      return Reduced::ignored(st)
+    };
+    resolved = st.optPendingDeadKey match {
+    | Some(dk) ->
+      rChars = rawStr.chars().collect(Array);
+      if (rChars.isEmpty()) {
+        rawStr
+      } else {
+        composed = composeDeadKey(dk, rChars[0]);
+        rest = String::fromChars(rChars.slice(1, rChars.size()));
+        composed + rest
+      }
+    | None() -> rawStr
+    };
+    filtered = kind.filterString(resolved);
+    if (filtered.isEmpty()) {
+      return Reduced(st with {optPendingDeadKey => None()}, true)
+    };
+    fChars = filtered.chars().collect(Array);
+    remaining = if (maxChars > 0) {
+      Math.max(0, maxChars - (len - (selEnd - selStart)))
     } else {
-      clean = str.replace("\n", "").replace("\r", "");
-      before = String::fromChars(chars.slice(0, selStart));
-      after = String::fromChars(chars.slice(selEnd, len));
-      nextPos = selStart + clean.length();
-      commitText(before + clean + after, nextPos, nextPos)
+      fChars.size()
+    };
+    clipped = if (fChars.size() > remaining) {
+      String::fromChars(fChars.slice(0, remaining))
+    } else {
+      filtered
+    };
+    cLen = clipped.chars().collect(Array).size();
+    before = String::fromChars(chars.slice(0, selStart));
+    after = String::fromChars(chars.slice(selEnd, len));
+    nextPos = selStart + cLen;
+    commitText(before + clipped + after, nextPos, nextPos)
+  };
+
+  fireSubmit = () -> {
+    effSt = effectiveInputStatus(kind, curText, extStatus);
+    if (!effSt.allowsSubmit()) {
+      Reduced(st, true)
+    } else {
+      effects: Array<Effect> = inp.onSubmit match {
+      | Some(cb) -> Array[(Notify(ctx ~> cb(ctx, curText)) : Effect)]
+      | None() -> Array[]
+      };
+      Reduced(st, true, false, false, effects)
     }
   };
 
   event match {
-  | PointerDown{button => PointerPrimary()} ->
+  | PointerMove{position} if (st.selecting) ->
+    idx = charIndexFromX(position.dx);
+    // Auto-scroll when dragging past left/right bounds.
+    nextSc = if (position.dx < rect.left + 8.0) {
+      Math.max(0, st.scrollChars - 1)
+    } else if (position.dx > rect.right - 8.0) {
+      Math.min(len, st.scrollChars + 1)
+    } else {
+      ensureVisibleScroll(idx, len)
+    };
     Reduced(
-      InputState(curText, len, len),
+      st with {caret => idx, scrollChars => nextSc, caretVisible => true},
+      true,
+    )
+  | PointerMove _ ->
+    Reduced(st, false, false, false, Array[(SetCursor(TextCursor()) : Effect)])
+  | PointerDown{position, button => PointerPrimary(), modifiers, clickCount} ->
+    rightBtnHit(position.dx) match {
+    | "password" ->
+      return Reduced(
+        st with {showingPassword => !st.showingPassword},
+        true,
+        false,
+        false,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    | "clear" ->
+      return commitTextWith(
+        "",
+        0,
+        0,
+        true,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    | "action" -> return fireSubmit()
+    | _ -> void
+    };
+    idx = charIndexFromX(position.dx);
+    if (clickCount >= 3) {
+      // Triple-click selects entire line.
+      Reduced(
+        st with {
+          caret => len,
+          anchor => 0,
+          selecting => false,
+          caretVisible => true,
+        },
+        true,
+        false,
+        false,
+        Array[
+          (SetFocus(Some(id)) : Effect),
+          ScheduleTimer(blinkTimerId, caretBlinkIntervalMs),
+        ],
+      )
+    } else if (clickCount == 2) {
+      // Double-click selects word/group.
+      (ws, we) = wordRangeAt(chars, idx);
+      Reduced(
+        st with {
+          caret => we,
+          anchor => ws,
+          selecting => false,
+          caretVisible => true,
+        },
+        true,
+        false,
+        false,
+        Array[
+          (SetFocus(Some(id)) : Effect),
+          ScheduleTimer(blinkTimerId, caretBlinkIntervalMs),
+        ],
+      )
+    } else if (modifiers.shift) {
+      Reduced(
+        st with {caret => idx, selecting => true, caretVisible => true},
+        true,
+        true,
+        false,
+        Array[
+          (SetFocus(Some(id)) : Effect),
+          ScheduleTimer(blinkTimerId, caretBlinkIntervalMs),
+        ],
+      )
+    } else if (hasSel && idx >= selStart && idx <= selEnd) {
+      // Clicking inside existing selection prepares drag-and-drop without
+      // immediately collapsing (collapses on mouse-up if no drag starts).
+      Reduced(
+        st with {selecting => false, caretVisible => true},
+        true,
+        false,
+        false,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    } else {
+      Reduced(
+        st with {
+          caret => idx,
+          anchor => idx,
+          selecting => true,
+          caretVisible => true,
+        },
+        true,
+        true,
+        false,
+        Array[
+          (SetFocus(Some(id)) : Effect),
+          ScheduleTimer(blinkTimerId, caretBlinkIntervalMs),
+        ],
+      )
+    }
+  | PointerUp{position, button => PointerPrimary(), clickCount} ->
+    if (st.selecting) {
+      Reduced(st with {selecting => false}, true, false, true)
+    } else if (hasSel && clickCount == 1) {
+      idx = charIndexFromX(position.dx);
+      if (idx >= selStart && idx <= selEnd) {
+        Reduced(st with {caret => idx, anchor => idx}, true)
+      } else {
+        Reduced::ignored(st)
+      }
+    } else {
+      Reduced::ignored(st)
+    }
+  | PointerWheel{deltaY} ->
+    // Horizontal scroll by ±2 chars per wheel tick (matching framework).
+    step = if (deltaY > 0.0) 2 else if (deltaY < 0.0) -2 else 0;
+    if (step == 0) return Reduced::ignored(st);
+    nextSc = Math.clamp(st.scrollChars + step, 0, len);
+    Reduced(st with {scrollChars => nextSc}, true)
+  | DragStartEvent _ if (hasSel) ->
+    selText = String::fromChars(chars.slice(selStart, selEnd));
+    allowed = if (readOnly) TransferModes::copy else TransferModes::copyOrMove;
+    Reduced(
+      st with {selecting => false},
       true,
       false,
       false,
-      Array[(SetFocus(Some(id)) : Effect)],
+      Array[
+        (BeginDrag(id, ClipboardContent::plain(selText), allowed) : Effect),
+      ],
+    )
+  | DragOverEvent{position, payload, proposed} ->
+    if (readOnly) {
+      return Reduced(
+        st with {optDropCaret => None()},
+        true,
+        false,
+        false,
+        Array[(UpdateDrag(None(), None(), TransferModes::none) : Effect)],
+      )
+    };
+    idx = charIndexFromX(position.dx);
+    accepted = payload.getPlain() match {
+    | Some(txt) ->
+      filtered = kind.filterString(txt);
+      !filtered.isEmpty() && kind.validate(filtered).allowsSubmit()
+    | None() -> false
+    };
+    mode = if (accepted) TransferModes::copyOrMove.choose(proposed) else {
+      TransferModes::none
+    };
+    Reduced(
+      st with {optDropCaret => if (accepted) Some(idx) else None()},
+      true,
+      false,
+      false,
+      Array[
+        (UpdateDrag(
+          if (accepted) Some(id) else None(),
+          Some(DropIn()),
+          mode,
+        ) : Effect),
+      ],
+    )
+  | DropEvent{position, payload} ->
+    if (readOnly) {
+      return Reduced(st with {optDropCaret => None()}, true)
+    };
+    idx = charIndexFromX(position.dx);
+    payload.getPlain() match {
+    | Some(txt) ->
+      filtered = kind.filterString(txt);
+      if (filtered.isEmpty()) {
+        return Reduced(st with {optDropCaret => None()}, true)
+      };
+      before = String::fromChars(chars.slice(0, idx));
+      after = String::fromChars(chars.slice(idx, len));
+      nPos = idx + filtered.chars().collect(Array).size();
+      commitTextWith(
+        before + filtered + after,
+        nPos,
+        nPos,
+        true,
+        Array[(SetFocus(Some(id)) : Effect)],
+      )
+    | None() -> Reduced(st with {optDropCaret => None()}, true)
+    }
+  | DragEndEvent{mode} ->
+    if (mode == TransferModes::move && hasSel && !readOnly) {
+      before = String::fromChars(chars.slice(0, selStart));
+      after = String::fromChars(chars.slice(selEnd, len));
+      commitText(before + after, selStart, selStart)
+    } else {
+      Reduced(st with {optDropCaret => None()}, true)
+    }
+  | DeadKey{diacritic} ->
+    if (readOnly) {
+      Reduced::ignored(st)
+    } else {
+      st.optPendingDeadKey match {
+      | Some(prevDk) -> insertText(String::fromChars(Array[prevDk, diacritic]))
+      | None() -> Reduced(st with {optPendingDeadKey => Some(diacritic)}, true)
+      }
+    }
+  | PasteEvent{content} ->
+    content.getPlain() match {
+    | Some(txt) -> insertText(txt)
+    | None() -> Reduced::ignored(st)
+    }
+  | FocusLostEvent{} ->
+    effSt = effectiveInputStatus(kind, curText, extStatus);
+    effects: Array<Effect> = if (effSt.allowsSubmit()) {
+      inp.onFocusLost match {
+      | Some(cb) -> Array[(Notify(ctx ~> cb(ctx, curText)) : Effect)]
+      | None() -> Array[]
+      }
+    } else {
+      Array[]
+    };
+    Reduced(
+      st with {
+        caretVisible => true,
+        selecting => false,
+        optDropCaret => None(),
+      },
+      true,
+      false,
+      false,
+      effects,
+    )
+  | TimerEvent{id => tid} if (tid == blinkTimerId) ->
+    Reduced(
+      st with {caretVisible => !st.caretVisible},
+      true,
+      false,
+      false,
+      Array[(ScheduleTimer(blinkTimerId, caretBlinkIntervalMs) : Effect)],
     )
   | TextInput{text} -> insertText(text)
+  | KeyUp{key} if (key == KeyNamed("Alt") && !st.altCodeBuffer.isEmpty()) ->
+    // Commit accumulated Alt+digits decimal Unicode codepoint on Alt release.
+    nextSt = st with {altCodeBuffer => ""};
+    st.altCodeBuffer.toIntOption() match {
+    | Some(code) if (code > 0 && code <= 0x10FFFF) ->
+      ch = Char::fromCode(code);
+      if (readOnly || !kind.allowsChar(ch)) {
+        Reduced(nextSt, true)
+      } else {
+        before = String::fromChars(chars.slice(0, selStart));
+        after = String::fromChars(chars.slice(selEnd, len));
+        inserted = String::fromChars(Array[ch]);
+        commitText(before + inserted + after, selStart + 1, selStart + 1)
+      }
+    | _ -> Reduced(nextSt, true)
+    }
   | KeyDown{key, modifiers} ->
-    if ((modifiers.ctrl || modifiers.meta) && key == KeyChar('a')) {
-      return Reduced(InputState(curText, len, 0), true)
+    // Alt+digit accumulates decimal Unicode codepoint.
+    if (modifiers.alt && !modifiers.ctrl && !modifiers.meta) {
+      key match {
+      | KeyChar(d) if (d >= '0' && d <= '9') ->
+        return Reduced(
+          st with {altCodeBuffer => st.altCodeBuffer + d.toString()},
+          true,
+        )
+      | _ -> void
+      }
     };
+    // Ctrl+H toggles password visibility on PasswordInputKind.
+    if (
+      isPassword &&
+      (modifiers.ctrl || modifiers.meta) &&
+      !modifiers.shift &&
+      (key == KeyChar('h') || key == KeyChar('H'))
+    ) {
+      return Reduced(st with {showingPassword => !st.showingPassword}, true)
+    };
+    // Ctrl+U / Ctrl+Shift+U: uppercase / lowercase selection (or full text).
+    if (
+      (modifiers.ctrl || modifiers.meta) &&
+      (key == KeyChar('u') || key == KeyChar('U'))
+    ) {
+      if (readOnly) return Reduced::ignored(st);
+      targetStart = if (hasSel) selStart else 0;
+      targetEnd = if (hasSel) selEnd else len;
+      seg = String::fromChars(chars.slice(targetStart, targetEnd));
+      converted = if (modifiers.shift) seg.lowercase() else seg.uppercase();
+      before = String::fromChars(chars.slice(0, targetStart));
+      after = String::fromChars(chars.slice(targetEnd, len));
+      return commitText(before + converted + after, st.caret, st.anchor)
+    };
+    // Standard shortcuts: SelectAll, Copy, Cut, Paste, Undo, Redo.
+    matchStandardShortcut(key, modifiers) match {
+    | Some(ShortcutSelectAll()) ->
+      return Reduced(
+        st with {caret => len, anchor => 0, caretVisible => true},
+        true,
+      )
+    | Some(ShortcutCopy()) ->
+      clipStr = if (hasSel) {
+        String::fromChars(chars.slice(selStart, selEnd))
+      } else {
+        curText
+      };
+      return Reduced(
+        st,
+        true,
+        false,
+        false,
+        Array[(CopyToClipboard(ClipboardContent::plain(clipStr)) : Effect)],
+      )
+    | Some(ShortcutCut()) ->
+      if (readOnly) return Reduced::ignored(st);
+      clipStr = if (hasSel) {
+        String::fromChars(chars.slice(selStart, selEnd))
+      } else {
+        curText
+      };
+      (nextTxt, nextPos) = if (hasSel) {
+        (
+          String::fromChars(chars.slice(0, selStart)) +
+            String::fromChars(chars.slice(selEnd, len)),
+          selStart,
+        )
+      } else {
+        ("", 0)
+      };
+      return commitTextWith(
+        nextTxt,
+        nextPos,
+        nextPos,
+        true,
+        Array[(CopyToClipboard(ClipboardContent::plain(clipStr)) : Effect)],
+      )
+    | Some(ShortcutPaste()) ->
+      if (readOnly) return Reduced::ignored(st);
+      return Reduced(
+        st,
+        true,
+        false,
+        false,
+        Array[(RequestPaste(ClipboardPlain(), id) : Effect)],
+      )
+    | Some(ShortcutUndo()) ->
+      if (readOnly || st.historyIndex <= 0) return Reduced(st, true);
+      prevIdx = st.historyIndex - 1;
+      snap = st.history[prevIdx];
+      effects = mutable Vector<Effect>[];
+      inp.textProp.each(wp -> {
+        if (wp.isWritable()) {
+          effects.push(WriteProp(ctx ~> wp.set(ctx, snap.text)))
+        }
+      });
+      inp.onChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, snap.text))));
+      return Reduced(
+        st with {
+          text => snap.text,
+          caret => snap.caret,
+          anchor => snap.anchor,
+          historyIndex => prevIdx,
+          caretVisible => true,
+        },
+        true,
+        false,
+        false,
+        effects.toArray(),
+      )
+    | Some(ShortcutRedo()) ->
+      if (readOnly || st.historyIndex + 1 >= st.history.size()) {
+        return Reduced(st, true)
+      };
+      nextIdx = st.historyIndex + 1;
+      snap = st.history[nextIdx];
+      effects = mutable Vector<Effect>[];
+      inp.textProp.each(wp -> {
+        if (wp.isWritable()) {
+          effects.push(WriteProp(ctx ~> wp.set(ctx, snap.text)))
+        }
+      });
+      inp.onChange.each(cb -> effects.push(Notify(ctx ~> cb(ctx, snap.text))));
+      return Reduced(
+        st with {
+          text => snap.text,
+          caret => snap.caret,
+          anchor => snap.anchor,
+          historyIndex => nextIdx,
+          caretVisible => true,
+        },
+        true,
+        false,
+        false,
+        effects.toArray(),
+      )
+    | _ -> void
+    };
+
+    ctrl = modifiers.ctrl || modifiers.meta;
     key match {
-    | KeyChar(ch) if (!modifiers.ctrl && !modifiers.meta && !modifiers.alt) ->
+    | KeyChar(ch) if (!ctrl && !modifiers.alt) ->
       insertText(String::fromChars(Array[ch]))
-    | KeySpace() if (!modifiers.ctrl && !modifiers.meta && !modifiers.alt) ->
-      insertText(" ")
+    | KeyChar(ch) ->
+      resolveAltGrChar(ch, modifiers) match {
+      | Some(altCh) -> insertText(String::fromChars(Array[altCh]))
+      | None() -> Reduced::ignored(st)
+      }
+    | KeySpace() if (!ctrl && !modifiers.alt) -> insertText(" ")
     | KeyBackspace() ->
       if (readOnly) {
         Reduced::ignored(st)
@@ -845,6 +1399,16 @@ private fun reduceInput(
         before = String::fromChars(chars.slice(0, selStart));
         after = String::fromChars(chars.slice(selEnd, len));
         commitText(before + after, selStart, selStart)
+      } else if (ctrl && modifiers.shift) {
+        // Delete to start of line.
+        after = String::fromChars(chars.slice(st.caret, len));
+        commitText(after, 0, 0)
+      } else if (ctrl) {
+        // Delete previous word/group.
+        ws = prevWordBoundary(chars, st.caret);
+        before = String::fromChars(chars.slice(0, ws));
+        after = String::fromChars(chars.slice(st.caret, len));
+        commitText(before + after, ws, ws)
       } else if (st.caret > 0) {
         before = String::fromChars(chars.slice(0, st.caret - 1));
         after = String::fromChars(chars.slice(st.caret, len));
@@ -859,6 +1423,16 @@ private fun reduceInput(
         before = String::fromChars(chars.slice(0, selStart));
         after = String::fromChars(chars.slice(selEnd, len));
         commitText(before + after, selStart, selStart)
+      } else if (ctrl && modifiers.shift) {
+        // Delete to end of line.
+        before = String::fromChars(chars.slice(0, st.caret));
+        commitText(before, st.caret, st.caret)
+      } else if (ctrl) {
+        // Delete next word/group.
+        we = nextWordBoundary(chars, st.caret);
+        before = String::fromChars(chars.slice(0, st.caret));
+        after = String::fromChars(chars.slice(we, len));
+        commitText(before + after, st.caret, st.caret)
       } else if (st.caret < len) {
         before = String::fromChars(chars.slice(0, st.caret));
         after = String::fromChars(chars.slice(st.caret + 1, len));
@@ -867,7 +1441,9 @@ private fun reduceInput(
         Reduced(st, true)
       }
     | KeyArrowLeft() ->
-      next = if (modifiers.shift) {
+      next = if (ctrl) {
+        prevWordBoundary(chars, st.caret)
+      } else if (modifiers.shift) {
         Math.max(0, st.caret - 1)
       } else if (hasSel) {
         selStart
@@ -875,9 +1451,19 @@ private fun reduceInput(
         Math.max(0, st.caret - 1)
       };
       nextAnchor = if (modifiers.shift) st.anchor else next;
-      Reduced(InputState(curText, next, nextAnchor), true)
+      Reduced(
+        st with {
+          caret => next,
+          anchor => nextAnchor,
+          scrollChars => ensureVisibleScroll(next, len),
+          caretVisible => true,
+        },
+        true,
+      )
     | KeyArrowRight() ->
-      next = if (modifiers.shift) {
+      next = if (ctrl) {
+        nextWordBoundary(chars, st.caret)
+      } else if (modifiers.shift) {
         Math.min(len, st.caret + 1)
       } else if (hasSel) {
         selEnd
@@ -885,26 +1471,57 @@ private fun reduceInput(
         Math.min(len, st.caret + 1)
       };
       nextAnchor = if (modifiers.shift) st.anchor else next;
-      Reduced(InputState(curText, next, nextAnchor), true)
+      Reduced(
+        st with {
+          caret => next,
+          anchor => nextAnchor,
+          scrollChars => ensureVisibleScroll(next, len),
+          caretVisible => true,
+        },
+        true,
+      )
     | KeyHome() ->
       nextAnchor = if (modifiers.shift) st.anchor else 0;
-      Reduced(InputState(curText, 0, nextAnchor), true)
+      Reduced(
+        st with {
+          caret => 0,
+          anchor => nextAnchor,
+          scrollChars => ensureVisibleScroll(0, len),
+          caretVisible => true,
+        },
+        true,
+      )
     | KeyEnd() ->
       nextAnchor = if (modifiers.shift) st.anchor else len;
-      Reduced(InputState(curText, len, nextAnchor), true)
-    | KeyEnter() ->
-      effects: Array<Effect> = inp.onSubmit match {
-      | Some(cb) -> Array[(Notify(ctx ~> cb(ctx, curText)) : Effect)]
-      | None() -> Array[]
-      };
-      Reduced(st, true, false, false, effects)
+      Reduced(
+        st with {
+          caret => len,
+          anchor => nextAnchor,
+          scrollChars => ensureVisibleScroll(len, len),
+          caretVisible => true,
+        },
+        true,
+      )
+    | KeyEnter() -> fireSubmit()
     | _ -> Reduced::ignored(st)
     }
   | SemanticsEvent{action} ->
     action match {
-    | ActionSetValue(v) if (!readOnly) -> commitText(v, v.length(), v.length())
+    | ActionSetValue(v) if (!readOnly) ->
+      filtered = kind.filterString(v);
+      fLen = filtered.chars().collect(Array).size();
+      commitText(filtered, fLen, fLen)
     | ActionFocus() ->
-      Reduced(st, true, false, false, Array[(SetFocus(Some(id)) : Effect)])
+      Reduced(
+        st with {caretVisible => true},
+        true,
+        false,
+        false,
+        Array[
+          (SetFocus(Some(id)) : Effect),
+          ScheduleTimer(blinkTimerId, caretBlinkIntervalMs),
+        ],
+      )
     | _ -> Reduced::ignored(st)
     }
   | _ -> Reduced::ignored(st)

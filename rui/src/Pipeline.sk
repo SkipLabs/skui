@@ -1190,8 +1190,32 @@ class Pipeline private (
         eff match {
         | SetFocus(target) ->
           if (curFocus != target) {
+            prevFocus = curFocus;
             !curFocus = target;
-            !focusChanged = true
+            !focusChanged = true;
+            prevFocus.each(pf -> {
+              this.elementsHdl.unsafeMaybeGet(context, pf).each(pel -> {
+                pel.node match {
+                | inp @ Input _ ->
+                  curTxt = unsafeResolveInputText(
+                    context,
+                    inp.text,
+                    readState(pf, pel.node),
+                  );
+                  effSt = effectiveInputStatus(
+                    inp.kind.unsafeGet(context),
+                    curTxt,
+                    inp.status.unsafeGet(context),
+                  );
+                  if (effSt.allowsSubmit()) {
+                    inp.onFocusLost.each(cb ->
+                      postNotify.push(ctx ~> cb(ctx, curTxt))
+                    )
+                  }
+                | _ -> void
+                }
+              })
+            })
           }
         | WriteProp(fn) ->
           // Apply immediately to the input dir (no context.update yet) so
@@ -1493,8 +1517,10 @@ class Pipeline private (
             }
           };
           if (curFocus != Some(nextFocus)) {
+            prevFocus = curFocus;
             !curFocus = Some(nextFocus);
-            !focusChanged = true
+            !focusChanged = true;
+            prevFocus.each(pf -> runRoute(Array[pf], FocusLostEvent{}))
           }
         };
         continue
@@ -1550,8 +1576,17 @@ class Pipeline private (
         | Some(d) -> Array[d.sourceId]
         | None() -> Array[]
         }
+      | FocusLostEvent _ ->
+        curFocus match {
+        | Some(fid) -> Array[fid]
+        | None() -> Array[]
+        }
       | SemanticsEvent{target} -> Array[target]
-      | TimerEvent _ -> Array[]
+      | TimerEvent _ ->
+        curFocus match {
+        | Some(fid) -> Array[fid]
+        | None() -> Array[]
+        }
       };
 
       runRoute(route, event)

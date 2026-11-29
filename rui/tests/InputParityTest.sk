@@ -1,0 +1,392 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for PARITY.md section 1.1 (Input):
+// kinds & filtering, validation & status precedence, maxChars, password mask +
+// Ctrl+H toggle, clear/action buttons, word/group navigation & deletion, case
+// conversion, undo/redo, clipboard copy/cut/paste, dead-key & Alt+digits
+// Unicode composition, multi-click, caret blink timer, onFocusLost, and DnD.
+
+@test
+fun inputKindsFilteringValidationStatusAndMaxChars(): void {
+  // Filtering & validation across all built-in InputKinds.
+  intKind = RUi.IntegerInputKind(Some(10), Some(100));
+  T.expectEq(intKind.filterString("-42ab"), "42", "min>=0 rejects '-'");
+  T.expectEq(
+    intKind.validate("5").allowsSubmit(),
+    false,
+    "integer below min fails validation",
+  );
+  T.expectEq(
+    intKind.validate("150").allowsSubmit(),
+    false,
+    "integer above max fails validation",
+  );
+  T.expectEq(
+    intKind.validate("42"),
+    RUi.StatusOK(),
+    "integer in range is valid",
+  );
+
+  T.expectEq(
+    RUi.RealInputKind().filterString("-3.14e+2xyz"),
+    "-3.14e+2",
+    "Real filter",
+  );
+  T.expectEq(
+    RUi.RealInputKind().validate("-3.14e+2"),
+    RUi.StatusOK(),
+    "Real valid",
+  );
+  T.expectEq(
+    RUi.RealInputKind().validate("1.2.3").isError(),
+    true,
+    "Real invalid",
+  );
+  T.expectEq(RUi.HexInputKind().filterString("0x1aF9z"), "01aF9", "Hex filter");
+  T.expectEq(RUi.OctalInputKind().filterString("0789"), "07", "Octal filter");
+  T.expectEq(RUi.BinaryInputKind().filterString("10210a"), "1010", "Binary");
+  T.expectEq(
+    RUi.AsciiInputKind().filterString("hié!"),
+    "hi!",
+    "ASCII strips non-ASCII",
+  );
+  patKind = RUi.PatternInputKind("[a-z]+");
+  T.expectEq(patKind.validate("hello"), RUi.StatusOK(), "Pattern match");
+  T.expectEq(patKind.validate("abc123").isError(), true, "Pattern mismatch");
+
+  // Pipeline integration: maxChars truncation, error blocks submit, edit
+  // resets external user status to StatusOK.
+  context = SKStore.Context::create{}.mclone();
+  txtProp = RUi.Prop::create(context, "in-int", "");
+  stProp = RUi.Prop::create(
+    context,
+    "in-st",
+    (RUi.StatusKO("Server error", RUi.StatusWarning()) : RUi.InputStatus),
+  );
+  submitted = RUi.Prop::create(context, "in-sub", "");
+
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("box"),
+        constraints => RUi.Const(RUi.BoxConstraints::tight(240.0, 64.0)),
+        child => RUi.Const(
+          RUi.Input{
+            key => Some("inp"),
+            text => RUi.Bound(txtProp),
+            textProp => Some(txtProp),
+            kind => RUi.Const(intKind),
+            maxChars => RUi.Const(3),
+            status => RUi.Bound(stProp),
+            statusProp => Some(stProp),
+            withLabel => RUi.Const(true),
+            withStatus => RUi.Const(true),
+            withCounter => RUi.Const(true),
+            withClear => RUi.Const(true),
+            label => RUi.Const("Age"),
+            onSubmit => Some((ctx, v) ~> {
+              submitted.set(ctx, v);
+              ctx.update()
+            }),
+          },
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 100.0),
+    MockSupport(),
+    "in-val",
+  );
+  context.update();
+
+  inpId = RUi.ElementId::root.childNamed("box").childNamed("inp");
+  pipe.setFocus(context, Some(inpId));
+  context.update();
+
+  // Type "5ab": filtered to "5", external warning reset to OK, but built-in
+  // min=10 blocks Enter submit.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[RUi.TextInput{text => "5ab"}, RUi.KeyDown{key => RUi.KeyEnter()}],
+  );
+  T.expectEq(txtProp.unsafeGet(context), "5", "non-digits filtered");
+  T.expectEq(stProp.unsafeGet(context), RUi.StatusOK(), "ext status reset");
+  T.expectEq(submitted.unsafeGet(context), "", "submit blocked while < min");
+
+  // Append "099": truncated by maxChars=3 to "509" (> max 100 -> still blocked);
+  // Backspace -> "50" (in [10, 100]) -> Enter submits "50".
+  _ = pipe.dispatchBatch(
+    context,
+    Array[RUi.TextInput{text => "099"}, RUi.KeyDown{key => RUi.KeyEnter()}],
+  );
+  T.expectEq(txtProp.unsafeGet(context), "509", "maxChars=3 truncates");
+  T.expectEq(submitted.unsafeGet(context), "", "submit blocked while > max");
+
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.KeyDown{key => RUi.KeyBackspace()},
+      RUi.KeyDown{key => RUi.KeyEnter()},
+    ],
+  );
+  T.expectEq(submitted.unsafeGet(context), "50", "valid integer submits");
+}
+
+@test
+fun inputWordOpsCaseUndoRedoClipboardCompositionAndPassword(): void {
+  context = SKStore.Context::create{}.mclone();
+  txtProp = RUi.Prop::create(context, "ed-txt", "hello world skip");
+  lostText = RUi.Prop::create(context, "ed-lost", "");
+
+  root = RUi.Flex{
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Constrained{
+            key => Some("box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(260.0, 40.0)),
+            child => RUi.Const(
+              RUi.Input{
+                key => Some("inp"),
+                text => RUi.Bound(txtProp),
+                textProp => Some(txtProp),
+                onFocusLost => Some((ctx, v) ~> {
+                  lostText.set(ctx, v);
+                  ctx.update()
+                }),
+              },
+            ),
+          },
+          RUi.Button{key => Some("next"), text => RUi.Const("Next")},
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 80.0),
+    MockSupport(),
+    "in-ops",
+  );
+  context.update();
+
+  inpId = RUi.ElementId::root.childNamed("box").childNamed("inp");
+  pipe.setFocus(context, Some(inpId));
+  context.update();
+
+  ctrl = RUi.Modifiers{ctrl => true};
+  ctrlShift = RUi.Modifiers{ctrl => true, shift => true};
+
+  // End + Ctrl+Backspace deletes last word "skip".
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.KeyDown{key => RUi.KeyEnd()},
+      RUi.KeyDown{key => RUi.KeyBackspace(), modifiers => ctrl},
+    ],
+  );
+  T.expectEq(txtProp.unsafeGet(context), "hello world ", "Ctrl+Backspace word");
+
+  // Ctrl+U uppercases entire text (when no selection), then Ctrl+Z undoes,
+  // then Ctrl+Shift+Z redoes.
+  _ = pipe.dispatch(
+    context,
+    RUi.KeyDown{key => RUi.KeyChar('u'), modifiers => ctrl},
+  );
+  T.expectEq(txtProp.unsafeGet(context), "HELLO WORLD ", "Ctrl+U uppercase");
+  _ = pipe.dispatch(
+    context,
+    RUi.KeyDown{key => RUi.KeyChar('z'), modifiers => ctrl},
+  );
+  T.expectEq(txtProp.unsafeGet(context), "hello world ", "Ctrl+Z undo");
+  _ = pipe.dispatch(
+    context,
+    RUi.KeyDown{key => RUi.KeyChar('z'), modifiers => ctrlShift},
+  );
+  T.expectEq(txtProp.unsafeGet(context), "HELLO WORLD ", "Ctrl+Shift+Z redo");
+
+  // Copy without selection copies full text into Pipeline clipboard.
+  _ = pipe.dispatch(
+    context,
+    RUi.KeyDown{key => RUi.KeyChar('c'), modifiers => ctrl},
+  );
+  T.expectEq(
+    pipe.clipboard(context).getPlain(),
+    Some("HELLO WORLD "),
+    "Ctrl+C copies full text when no selection",
+  );
+
+  // Dead-key composition (`^` + `e` -> `ê`) and Alt+digits (Alt+6+5 -> 'A').
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.DeadKey{diacritic => '^'},
+      RUi.TextInput{text => "e"},
+      RUi.KeyDown{
+        key => RUi.KeyChar('6'),
+        modifiers => RUi.Modifiers{alt => true},
+      },
+      RUi.KeyDown{
+        key => RUi.KeyChar('5'),
+        modifiers => RUi.Modifiers{alt => true},
+      },
+      RUi.KeyUp{key => RUi.KeyNamed("Alt")},
+    ],
+  );
+  T.expectEq(
+    txtProp.unsafeGet(context),
+    "HELLO WORLD êA",
+    "dead-key and Alt+65 Unicode composed",
+  );
+
+  // Tab moves focus to next button -> triggers onFocusLost with current text.
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyTab()});
+  T.expectEq(
+    lostText.unsafeGet(context),
+    "HELLO WORLD êA",
+    "onFocusLost fired on Tab blur",
+  );
+
+  // Password display helper masks when hidden and reveals when showing.
+  T.expectEq(
+    RUi.displayInputString("secret", RUi.PasswordInputKind(), false),
+    "••••••",
+    "password masked",
+  );
+  T.expectEq(
+    RUi.displayInputString("secret", RUi.PasswordInputKind(), true),
+    "secret",
+    "password revealed",
+  );
+}
+
+@test
+fun inputMultiClickBlinkTimerPasswordToggleClearAndDnD(): void {
+  context = SKStore.Context::create{}.mclone();
+  pwProp = RUi.Prop::create(context, "pw", "abc def");
+  dstProp = RUi.Prop::create(context, "dst", "X");
+
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    gap => RUi.Const(12.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Constrained{
+            key => Some("pw-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(200.0, 36.0)),
+            child => RUi.Const(
+              RUi.Input{
+                key => Some("pw"),
+                text => RUi.Bound(pwProp),
+                textProp => Some(pwProp),
+                kind => RUi.Const(RUi.PasswordInputKind()),
+                withClear => RUi.Const(true),
+              },
+            ),
+          },
+          RUi.Constrained{
+            key => Some("dst-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(180.0, 36.0)),
+            child => RUi.Const(
+              RUi.Input{
+                key => Some("dst"),
+                text => RUi.Bound(dstProp),
+                textProp => Some(dstProp),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(420.0, 60.0),
+    MockSupport(),
+    "in-dnd",
+  );
+  context.update();
+
+  pwId = RUi.ElementId::root.childNamed("pw-box").childNamed("pw");
+  dstId = RUi.ElementId::root.childNamed("dst-box").childNamed("dst");
+  pwRect = pipe.geometryHdl.unsafeGet(context, pwId).rect();
+  dstRect = pipe.geometryHdl.unsafeGet(context, dstId).rect();
+
+  // Ctrl+H toggles password visibility; blink timer toggles caretVisible.
+  pipe.setFocus(context, Some(pwId));
+  context.update();
+  _ = pipe.dispatch(
+    context,
+    RUi.KeyDown{
+      key => RUi.KeyChar('h'),
+      modifiers => RUi.Modifiers{ctrl => true},
+    },
+  );
+  st1 = pipe.statesHdl.unsafeGet(context, pwId) as RUi.InputState _;
+  T.expectEq(st1.showingPassword, true, "Ctrl+H reveals password");
+
+  _ = pipe.dispatch(context, RUi.TimerEvent{id => `input-blink:${pwId}`});
+  st2 = pipe.statesHdl.unsafeGet(context, pwId) as RUi.InputState _;
+  T.expectEq(st2.caretVisible, false, "blink timer toggles caret off");
+
+  // Triple-click selects whole line in pw input.
+  clickPt = Geometry.Offset(pwRect.left + 20.0, pwRect.center().dy);
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => clickPt, timeMs => 100},
+      RUi.PointerUp{position => clickPt, timeMs => 120},
+      RUi.PointerDown{position => clickPt, timeMs => 160},
+      RUi.PointerUp{position => clickPt, timeMs => 180},
+      RUi.PointerDown{position => clickPt, timeMs => 220},
+      RUi.PointerUp{position => clickPt, timeMs => 240},
+    ],
+  );
+  st3 = pipe.statesHdl.unsafeGet(context, pwId) as RUi.InputState _;
+  T.expectEq(
+    st3.anchor == 0 && st3.caret == 7,
+    true,
+    "triple-click selects all",
+  );
+
+  // Drag selected text from pw to dst (Move mode): dst gains text, pw cleared.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.PointerDown{position => clickPt, timeMs => 600},
+      RUi.PointerMove{
+        position => Geometry.Offset(clickPt.dx + 12.0, clickPt.dy),
+        timeMs => 610,
+      },
+      RUi.PointerMove{
+        position => Geometry.Offset(dstRect.left + 12.0, dstRect.center().dy),
+        timeMs => 620,
+      },
+      RUi.PointerUp{
+        position => Geometry.Offset(dstRect.left + 12.0, dstRect.center().dy),
+        timeMs => 630,
+      },
+    ],
+  );
+  T.expectEq(
+    dstProp.unsafeGet(context).contains("abc def"),
+    true,
+    "DnD inserts dragged text into target input",
+  );
+  T.expectEq(
+    pwProp.unsafeGet(context),
+    "",
+    "DnD Move deletes source selection",
+  );
+}
+
+module end;

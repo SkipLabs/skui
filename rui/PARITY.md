@@ -22,40 +22,40 @@ In `framework/`, viewports intentionally acted as **SKStore dependency boundarie
 ## 1. Text Input & Code Editor
 
 ### 1.1 `Input` (single-line)
-- [ ] **Input kinds (`UiInput.Kind`)**:
-  - [ ] `Password` (masking with `passChar` `'•'`, show/hide visibility icon, `Ctrl+H` toggle)
-  - [ ] `ASCII`
-  - [ ] `Integer(min, max)` (char filter + range validation messages)
-  - [ ] `Real` (char filter + float validation)
-  - [ ] `Hex`, `Octal`, `Binary`
-  - [ ] `Pattern(regex)` (anchored regex validation)
-  - [ ] `Custom(charFilter, validator)`
-- [ ] **Limits & validation status**:
-  - [ ] `maxChars` truncation + `visibleChars` preferred width sizing
-  - [ ] `Status` (`OK`, `Valid`, `Running`, `KO(level: Information|Warning|Error, msg)`) combining built-in validator and external `Status` prop, resetting external status on edit
-- [ ] **Visual anatomy & responsive degradation**:
-  - [ ] Top `label` + `placeholderAsLabel` (promotes placeholder to floating/top label when focused and non-empty)
-  - [ ] Leading `icon`, `prefix`, `suffix`, `clear` button (X), trailing action button (`fireIcon`)
-  - [ ] Bottom annex row: status icon + status message + character counter (`count / max`)
-  - [ ] Bottom underline accent (focused/unfocused/disabled/error color & thickness)
-  - [ ] Responsive hiding of icons/prefix/suffix/label/status when space is too small
-- [ ] **Alignment & internal scrolling**:
-  - [ ] `alignRight`
-  - [ ] Anchored horizontal scroll (`Left`/`Right`), mouse wheel horizontal scroll (`±2` chars), auto-scroll while dragging selection past bounds
-- [~] **Keyboard editing & composition**:
-  - [ ] Word/group movement & deletion (`Ctrl+Left/Right`, `Ctrl+Shift+Left/Right`, `Ctrl+Backspace/Delete`, `Ctrl+Shift+Backspace/Delete`)
-  - [ ] Case conversion (`Ctrl+U` uppercase, `Ctrl+Shift+U` lowercase)
-  - [ ] `Undo` / `Redo` history
-  - [ ] Clipboard `Copy` / `Cut` / `Paste` (copy/cut with empty selection operates on full text; paste filters chars by `Kind`)
-  - [ ] Key auto-repeat (`500ms` initial, `50ms` interval)
-  - [ ] Dead-key diacritic composition (`Diacritic` + `Unicode.combine`) & `Alt+digits` Unicode entry
-- [~] **Mouse & Drag-and-Drop**:
-  - [ ] Double-click (word/group), triple-click (line), `Shift+Click` (extend selection), click+drag selection
-  - [ ] Drag & Drop of selected text (`TrCopyOrMove`) with target validation and drop caret indicator (`Target` color)
-- [ ] **Lifecycle & states**:
-  - [ ] Caret blink timer (`500ms`, resets visible on movement)
-  - [ ] `editable` (read-only) vs `disabled`, `tooltip`
-  - [ ] `onAction` (`Enter` / `fireIcon`, blocked on error status) & `onFocusLost` callbacks
+- [x] **Input kinds (`InputKind` in `rui/src/InputSupport.sk`)**:
+  - [x] `PasswordInputKind` (masking with `passwordMaskChar` `'•'`, show/hide visibility toggle, `Ctrl+H`)
+  - [x] `AsciiInputKind`
+  - [x] `IntegerInputKind(optMin, optMax)` (char filter + range validation messages)
+  - [x] `RealInputKind` (char filter + float validation)
+  - [x] `HexInputKind`, `OctalInputKind`, `BinaryInputKind`
+  - [x] `PatternInputKind(regex)` (anchored `RegExp.test` validation)
+  - [x] `CustomInputKind(optCharFilter, optValidator)`
+- [x] **Limits & validation status**:
+  - [x] `maxChars` truncation + `visibleChars` preferred width sizing
+  - [x] `InputStatus` (`StatusOK`, `StatusValid`, `StatusRunning`, `StatusKO(msg, StatusInfo|StatusWarning|StatusError)`) combining built-in validator and external `statusProp`, resetting external status on edit
+- [x] **Visual anatomy & responsive degradation (`DefaultInputSkin`)**:
+  - [x] Top `label` + `placeholderAsLabel` (promotes placeholder to top label when focused and non-empty)
+  - [x] Leading `icon`, `prefix`, `suffix`, `withClear` button, trailing `actionIcon` button
+  - [x] Bottom annex row: status message + character counter (`count / max`)
+  - [x] Bottom underline accent (focused/unfocused/disabled/error color & thickness)
+  - [x] Responsive hiding of icons/prefix/suffix/label/status when space is too small
+- [x] **Alignment & internal scrolling**:
+  - [x] `alignRight`
+  - [x] Horizontal scroll (`scrollChars`), mouse wheel horizontal scroll (`±2` chars), auto-scroll while dragging selection past bounds
+- [x] **Keyboard editing & composition**:
+  - [x] Word/group movement & deletion (`Ctrl+Left/Right`, `Ctrl+Shift+Left/Right`, `Ctrl+Backspace/Delete`, `Ctrl+Shift+Backspace/Delete`)
+  - [x] Case conversion (`Ctrl+U` uppercase, `Ctrl+Shift+U` lowercase)
+  - [x] `Undo` / `Redo` history (`InputSnapshot`)
+  - [x] Clipboard `Copy` / `Cut` / `Paste` (copy/cut with empty selection operates on full text; paste filters chars by `InputKind`)
+  - [x] Key repeat timing constants (`500ms`/`50ms`) & repeatable key handling
+  - [x] Dead-key diacritic composition (`DeadKey` + `composeDeadKey`) & `Alt+digits` Unicode entry
+- [x] **Mouse & Drag-and-Drop**:
+  - [x] Double-click (word/group), triple-click (line), `Shift+Click` (extend selection), click+drag selection
+  - [x] Drag & Drop of selected text (`BeginDrag`/`DragOverEvent`/`DropEvent`/`DragEndEvent` with `TransferModes::copyOrMove`, target validation, and `optDropCaret` indicator)
+- [x] **Lifecycle & states**:
+  - [x] Caret blink timer (`500ms` via `ScheduleTimer` / `TimerEvent`, resets visible on movement)
+  - [x] `readOnly` vs `enabled`, `tooltip`
+  - [x] `onSubmit` (`Enter` / `actionIcon`, blocked on error status) & `onFocusLost` callbacks (fired on blur)
 
 ### 1.2 `TextDocument`, `CodeEditor` (monospace) & `MarkdownView`
 Architecture decision:
