@@ -82,6 +82,56 @@ export interface RUiWasmExports {
     title: Nullable<ptr<Internal.String>>,
   ): ptr<any>;
   SKIP_RUiWasm_dialog(app: ptr<any>, dialogJson: ptr<Internal.String>): ptr<any>;
+  SKIP_RUiWasm_createDocument(
+    app: ptr<any>,
+    id: ptr<Internal.String>,
+    initialText: ptr<Internal.String>,
+    language: ptr<Internal.String>,
+  ): ptr<any>;
+  SKIP_RUiWasm_setDocumentText(
+    app: ptr<any>,
+    id: ptr<Internal.String>,
+    text: ptr<Internal.String>,
+  ): ptr<any>;
+  SKIP_RUiWasm_getDocumentText(
+    app: ptr<any>,
+    id: ptr<Internal.String>,
+  ): ptr<Internal.String>;
+  SKIP_RUiWasm_addDocumentAnnotation(
+    app: ptr<any>,
+    id: ptr<Internal.String>,
+    lineIndex: int,
+    kind: ptr<Internal.String>,
+    message: ptr<Internal.String>,
+  ): ptr<any>;
+  SKIP_RUiWasm_createTabs(
+    app: ptr<any>,
+    id: ptr<Internal.String>,
+    idsJson: ptr<Internal.String>,
+    activeId: ptr<Internal.String>,
+    pinnedJson: ptr<Internal.String>,
+  ): ptr<any>;
+  SKIP_RUiWasm_activateTab(
+    app: ptr<any>,
+    id: ptr<Internal.String>,
+    tabId: ptr<Internal.String>,
+  ): ptr<any>;
+  SKIP_RUiWasm_createTree(
+    app: ptr<any>,
+    id: ptr<Internal.String>,
+    expandedJson: ptr<Internal.String>,
+    allowMultiple: boolean,
+  ): ptr<any>;
+  SKIP_RUiWasm_createTable(
+    app: ptr<any>,
+    id: ptr<Internal.String>,
+    optSelected: Nullable<ptr<Internal.String>>,
+  ): ptr<any>;
+  SKIP_RUiWasm_createDropdown(
+    app: ptr<any>,
+    id: ptr<Internal.String>,
+    initialSelected: ptr<Internal.String>,
+  ): ptr<any>;
   SKIP_RUiWasm_resize(app: ptr<any>, width: int, height: int): ptr<any>;
   SKIP_RUiWasm_frame(
     app: ptr<any>,
@@ -368,6 +418,104 @@ export class RUiWasmBridge implements Links, ToWasmImports {
       },
       registerPicture: (img: HTMLImageElement) => this.registerPicture(img),
       unregisterPicture: (id: number) => this.unregisterPicture(id),
+      createDocument: (
+        id: string,
+        initialText: string,
+        language: "plain" | "skip" | "markdown" = "plain",
+      ) => {
+        if (this.appPtr == null) return;
+        this.appPtr = this.exports.SKIP_RUiWasm_createDocument(
+          this.appPtr,
+          this.utils.exportString(id),
+          this.utils.exportString(initialText),
+          this.utils.exportString(language),
+        );
+      },
+      setDocumentText: (id: string, text: string) => {
+        if (this.appPtr == null) return;
+        this.appPtr = this.exports.SKIP_RUiWasm_setDocumentText(
+          this.appPtr,
+          this.utils.exportString(id),
+          this.utils.exportString(text),
+        );
+      },
+      getDocumentText: (id: string): string => {
+        if (this.appPtr == null) return "";
+        const ptrStr = this.exports.SKIP_RUiWasm_getDocumentText(
+          this.appPtr,
+          this.utils.exportString(id),
+        );
+        return this.utils.importString(ptrStr);
+      },
+      addDocumentAnnotation: (
+        id: string,
+        lineIndex: number,
+        kind: string,
+        message: string = "",
+      ) => {
+        if (this.appPtr == null) return;
+        this.appPtr = this.exports.SKIP_RUiWasm_addDocumentAnnotation(
+          this.appPtr,
+          this.utils.exportString(id),
+          lineIndex,
+          this.utils.exportString(kind),
+          this.utils.exportString(message),
+        );
+      },
+      createTabs: (
+        id: string,
+        tabIds: string[],
+        activeId: string,
+        pinnedIds: string[] = [],
+      ) => {
+        if (this.appPtr == null) return;
+        this.appPtr = this.exports.SKIP_RUiWasm_createTabs(
+          this.appPtr,
+          this.utils.exportString(id),
+          this.utils.exportString(JSON.stringify(tabIds)),
+          this.utils.exportString(activeId),
+          this.utils.exportString(JSON.stringify(pinnedIds)),
+        );
+      },
+      activateTab: (id: string, tabId: string) => {
+        if (this.appPtr == null) return;
+        this.appPtr = this.exports.SKIP_RUiWasm_activateTab(
+          this.appPtr,
+          this.utils.exportString(id),
+          this.utils.exportString(tabId),
+        );
+      },
+      createTree: (
+        id: string,
+        initiallyExpanded: string[] = [],
+        allowMultiple: boolean = false,
+      ) => {
+        if (this.appPtr == null) return;
+        this.appPtr = this.exports.SKIP_RUiWasm_createTree(
+          this.appPtr,
+          this.utils.exportString(id),
+          this.utils.exportString(JSON.stringify(initiallyExpanded)),
+          allowMultiple,
+        );
+      },
+      createTable: (id: string, initialSelected: string | null = null) => {
+        if (this.appPtr == null) return;
+        this.appPtr = this.exports.SKIP_RUiWasm_createTable(
+          this.appPtr,
+          this.utils.exportString(id),
+          initialSelected != null
+            ? this.utils.exportString(initialSelected)
+            : null,
+        );
+      },
+      createDropdown: (id: string, initialSelected: string = "") => {
+        if (this.appPtr == null) return;
+        this.appPtr = this.exports.SKIP_RUiWasm_createDropdown(
+          this.appPtr,
+          this.utils.exportString(id),
+          this.utils.exportString(initialSelected),
+        );
+      },
     };
   }
 

@@ -45,6 +45,15 @@ export interface Scope {
   dialog(spec: DialogDesc): void;
   registerPicture(image: HTMLImageElement): number;
   unregisterPicture(id: number): void;
+  createDocument(id: string, initialText: string, language?: "plain" | "skip" | "markdown"): void;
+  setDocumentText(id: string, text: string): void;
+  getDocumentText(id: string): string;
+  addDocumentAnnotation(id: string, lineIndex: number, kind: string, message?: string): void;
+  createTabs(id: string, tabIds: string[], activeId: string, pinnedIds?: string[]): void;
+  activateTab(id: string, tabId: string): void;
+  createTree(id: string, initiallyExpanded?: string[], allowMultiple?: boolean): void;
+  createTable(id: string, initialSelected?: string | null): void;
+  createDropdown(id: string, initialSelected?: string): void;
 }
 
 export interface LayoutConfig {
@@ -125,4 +134,10 @@ export const rui = {
   input: (fields: Record<string, any>): NodeDesc => ({ type: "input", fields }),
   indicator: (fields: Record<string, any>): NodeDesc => ({ type: "indicator", fields }),
   image: (fields: Record<string, any>): NodeDesc => ({ type: "image", fields }),
+  tabs: (fields: Record<string, any>): NodeDesc => ({ type: "tabs", fields }),
+  dropdown: (fields: Record<string, any>): NodeDesc => ({ type: "dropdown", fields }),
+  tree: (fields: Record<string, any>): NodeDesc => ({ type: "tree", fields }),
+  table: (fields: Record<string, any>): NodeDesc => ({ type: "table", fields }),
+  codeEditor: (fields: Record<string, any>): NodeDesc => ({ type: "code-editor", fields }),
+  markdownView: (fields: Record<string, any>): NodeDesc => ({ type: "markdown-view", fields }),
 };
