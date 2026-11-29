@@ -127,9 +127,13 @@ fun nodeKeyedChildren(
   | Slider _
   | Input _
   | TextEditor _
-  | CodeEditor _
+  | CodeLine _
   | Indicator _
   | ImageView _ ->
+    Array[]
+  | CodeEditor _ ->
+    // Expanded dynamically in `collectSegment` using editor state & document
+    // folding projection so each visible line has its own `CodeLine` SKStore key.
     Array[]
   | Component _ ->
     invariant_violation(
@@ -156,6 +160,7 @@ private fun isExpansionBoundary(node: Node): Bool {
   | Component _
   | Scroll _
   | Split _
+  | CodeEditor _
   | Overlay _
   | Boundary _ ->
     true
@@ -259,7 +264,11 @@ private fun collectSegment(
   | _ -> None()
   };
 
-  keyedChildren = nodeKeyedChildren(context, node, optVisible);
+  keyedChildren = node match {
+  | ce @ CodeEditor _ ->
+    buildCodeEditorLineChildren(context, id, ce, statesHdl, windowSizeHdl)
+  | _ -> nodeKeyedChildren(context, node, optVisible)
+  };
   seenKeys = mutable Set<ChildKey>[];
   childIds = mutable Vector<ElementId>[];
   for (pair in keyedChildren) {

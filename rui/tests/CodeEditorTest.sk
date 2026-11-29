@@ -283,12 +283,19 @@ fun codeEditorOpsIndentF2FocusSaveAndOverviewPaint(): void {
   _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyF2()});
   T.expectEq(pipe.focused(context), Some(otherId), "F2 leaves CodeEditor");
 
-  // Verify CodeEditor paints background, gutter, ruler, annotation dot, overview bar.
+  // Verify CodeEditor chrome paints background, gutter, overview track/thumb/
+  // annotation tick, and each visible line is its own `CodeLine` child element!
   paint = pipe.paintHdl.unsafeGet(context, ceId);
   T.expectEq(
-    paint.drawables.size() >= 6,
+    paint.drawables.size() >= 5,
     true,
-    "CodeEditor painted gutter, ruler, annotations & overview bar",
+    "CodeEditor chrome painted background, gutter & overview bar/markers",
+  );
+  ceEl = pipe.elementsHdl.unsafeGet(context, ceId);
+  T.expectEq(
+    ceEl.childIds.size(),
+    4,
+    "CodeEditor materialized 4 separate per-line CodeLine children",
   );
 
   // Go-to-line helper centers target row.
@@ -386,6 +393,245 @@ fun markdownViewParsesBlocksInlinesFoldsAndSharesLiveTextDocument(): void {
   | _ -> T.fail("expected H1 heading")
   };
   _ = pipe
+}
+
+// Strict SKStore incrementality proofs (no monolithic bypasses):
+// 1. Editing line 1 in `CodeEditor` (without changing fold markers) leaves:
+//    - `doc.foldingProjectionHdl` UNTOUCHED,
+//    - `paintHdl[ceId]` (editor chrome) UNTOUCHED,
+//    - `paintHdl[line-0]` and `paintHdl[line-2]` UNTOUCHED — ONLY `line-1` repaints!
+// 2. Editing line 1 in a live `MarkdownView` updates ONLY `md-line-1`, leaving
+//    `md-line-0` and `md-line-2` UNTOUCHED in `elementsHdl` and `paintHdl`!
+// 3. Changing selection in `TreeView` from row A to row B wakes ONLY rows A
+//    and B in `elementsHdl` / `paintHdl`, leaving row C UNTOUCHED!
+@test
+fun incrementalSKStoreIsolationAcrossCodeEditorMarkdownAndTree(): void {
+  context = SKStore.Context::create{}.mclone();
+  fonts = RUi.FontStore::create(context, "inc-all");
+  fonts.registerBytes(
+    context,
+    "monospace",
+    SKIP_SKUIFontTestsRes.liberationBin(),
+  );
+  fonts.registerBytes(context, "sans", SKIP_SKUIFontTestsRes.liberationBin());
+  doc = RUi.TextDocument::create(
+    context,
+    "inc-doc",
+    "fun a(): Int {\n  x = 1;\n  y = 2;\n}",
+    RUi.SkipLanguage(),
+  );
+  mdDoc = RUi.TextDocument::create(
+    context,
+    "inc-md",
+    "# Heading\nFirst paragraph\nSecond paragraph",
+    RUi.MarkdownLanguage(),
+  );
+  treeState = RUi.TreeState::create(context, "inc-tree", Array["r"], false);
+  treeRoots = Array[
+    RUi.TreeItem{
+      id => "r",
+      label => "Root",
+      nodes => Array[
+        RUi.TreeItem{id => "a", label => "Alpha"},
+        RUi.TreeItem{id => "b", label => "Beta"},
+        RUi.TreeItem{id => "c", label => "Gamma"},
+      ],
+    },
+  ];
+
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Constrained{
+            key => Some("ce-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(300.0, 200.0)),
+            child => RUi.Const(
+              RUi.CodeEditor{key => Some("ce"), document => doc},
+            ),
+          },
+          RUi.Constrained{
+            key => Some("md-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(300.0, 200.0)),
+            child => RUi.Const(
+              RUi.markdownView{key => Some("md"), document => mdDoc},
+            ),
+          },
+          RUi.Constrained{
+            key => Some("tv-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(200.0, 200.0)),
+            child => RUi.Const(
+              RUi.treeView{
+                key => Some("tv"),
+                roots => RUi.Const(treeRoots),
+                state => treeState,
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(800.0, 200.0),
+    MockSupport(),
+    "inc-all",
+    None(),
+    Some(fonts),
+  );
+  paintTick = pipe.paintHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("inc-all", "paint-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  elemTick = pipe.elementsHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("inc-all", "elem-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  foldTick = doc.foldingProjectionHdl.map(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("inc-all", "fold-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  context.update();
+
+  // ---- 1. CodeEditor per-line isolation ----
+  ceId = RUi.ElementId::root.childNamed("ce-box").childNamed("ce");
+  ids = doc.unsafeLineIds(context);
+  line0Id = ceId.childNamed(`line-${ids[0]}`);
+  line1Id = ceId.childNamed(`line-${ids[1]}`);
+  line2Id = ceId.childNamed(`line-${ids[2]}`);
+
+  foldBefore = foldTick.unsafeGet(context, SKStore.UnitID::singleton).value;
+  chromeBefore = paintTick.unsafeGet(context, ceId).value;
+  l0PaintBefore = paintTick.unsafeGet(context, line0Id).value;
+  l1PaintBefore = paintTick.unsafeGet(context, line1Id).value;
+  l2PaintBefore = paintTick.unsafeGet(context, line2Id).value;
+
+  // Edit line 1 text without adding/removing braces -> ONLY line-1 repaints!
+  _ = doc.replaceRange(
+    context,
+    RUi.DocRange(RUi.DocPosition(1, 0), RUi.DocPosition(1, 8)),
+    "  x = 99;",
+    RUi.DocPosition(1, 0),
+  );
+  context.update();
+
+  T.expectEq(
+    foldTick.unsafeGet(context, SKStore.UnitID::singleton).value,
+    foldBefore,
+    "foldingProjectionHdl untouched on non-structural line edit",
+  );
+  T.expectEq(
+    paintTick.unsafeGet(context, ceId).value,
+    chromeBefore,
+    "CodeEditor chrome paint untouched on single-line edit",
+  );
+  T.expectEq(
+    paintTick.unsafeGet(context, line1Id).value > l1PaintBefore,
+    true,
+    "edited CodeLine line-1 repainted",
+  );
+  T.expectEq(
+    paintTick.unsafeGet(context, line0Id).value,
+    l0PaintBefore,
+    "untouched sibling CodeLine line-0 NOT repainted",
+  );
+  T.expectEq(
+    paintTick.unsafeGet(context, line2Id).value,
+    l2PaintBefore,
+    "untouched sibling CodeLine line-2 NOT repainted",
+  );
+
+  // ---- 2. MarkdownView per-line isolation ----
+  mdBodyId = RUi.ElementId::root.childNamed("md-box")
+    .childNamed("md")
+    .childNamed("md-pad")
+    .childNamed("md-body");
+  mdIds = mdDoc.unsafeLineIds(context);
+  md0Id = mdBodyId.childNamed(`md-line-${mdIds[0]}`);
+  md1Id = mdBodyId.childNamed(`md-line-${mdIds[1]}`);
+  md2Id = mdBodyId.childNamed(`md-line-${mdIds[2]}`);
+
+  md0ElemBefore = elemTick.unsafeGet(context, md0Id).value;
+  md1ElemBefore = elemTick.unsafeGet(context, md1Id).value;
+  md2ElemBefore = elemTick.unsafeGet(context, md2Id).value;
+
+  _ = mdDoc.replaceRange(
+    context,
+    RUi.DocRange(RUi.DocPosition(1, 0), RUi.DocPosition(1, 15)),
+    "Updated paragraph",
+    RUi.DocPosition(1, 0),
+  );
+  context.update();
+
+  T.expectEq(
+    elemTick.unsafeGet(context, md1Id).value > md1ElemBefore,
+    true,
+    "edited Markdown line-1 re-expanded",
+  );
+  T.expectEq(
+    elemTick.unsafeGet(context, md0Id).value,
+    md0ElemBefore,
+    "untouched Markdown heading line-0 NOT re-expanded",
+  );
+  T.expectEq(
+    elemTick.unsafeGet(context, md2Id).value,
+    md2ElemBefore,
+    "untouched Markdown paragraph line-2 NOT re-expanded",
+  );
+
+  // ---- 3. TreeView sparse per-node selection isolation ----
+  tvListId = RUi.ElementId::root.childNamed("tv-box")
+    .childNamed("tv")
+    .childNamed("tree-list");
+  rowA = tvListId.childNamed("item-a");
+  rowB = tvListId.childNamed("item-b");
+  rowC = tvListId.childNamed("item-c");
+
+  treeState.select(context, Some("a"));
+  context.update();
+  cElemBefore = elemTick.unsafeGet(context, rowC).value;
+  aElemBefore = elemTick.unsafeGet(context, rowA).value;
+  bElemBefore = elemTick.unsafeGet(context, rowB).value;
+
+  // Move selection from "a" to "b": rows A and B update; row C is UNTOUCHED!
+  treeState.select(context, Some("b"));
+  context.update();
+
+  T.expectEq(
+    elemTick.unsafeGet(context, rowA).value > aElemBefore,
+    true,
+    "deselected tree row A updated",
+  );
+  T.expectEq(
+    elemTick.unsafeGet(context, rowB).value > bElemBefore,
+    true,
+    "selected tree row B updated",
+  );
+  T.expectEq(
+    elemTick.unsafeGet(context, rowC).value,
+    cElemBefore,
+    "unrelated tree row C untouched on selection change",
+  );
 }
 
 module end;

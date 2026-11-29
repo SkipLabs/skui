@@ -822,11 +822,116 @@ fun reduceCodeEditor(
   }
 }
 
-// Default Skin for `CodeEditor`: O(1) virtualized monospace grid rendering only
-// visible rows with line numbers, annotation gutter, fold chevrons & collapsed
-// pill, column limit ruler, active/hovered line highlight, visible whitespace,
-// per-token syntax coloring, selection, caret, DnD target, and overview
-// scrollbar markers.
+// Expands a `CodeEditor`'s visible lines into per-line `CodeLine` child nodes
+// keyed by `NamedKey("line-<lineId>")` so editing line k invalidates and
+// repaints ONLY `CodeLine` k (and its GL handles) while leaving every other
+// visible line untouched in SKStore!
+fun buildCodeEditorLineChildren(
+  context: mutable SKStore.Context,
+  editorId: ElementId,
+  ce: CodeEditor,
+  statesHdl: SKStore.EHandle<ElementId, ElementState>,
+  windowSizeHdl: SKStore.EHandle<SKStore.UnitID, WindowSizeFile>,
+): Array<(ChildKey, Node)> {
+  if (ce.fontLoading.get(context)) return Array[];
+  doc = ce.document;
+  ids = doc.lineIds(context);
+  if (ids.isEmpty()) return Array[];
+  proj = doc.foldingProjection(context);
+  visTotal = proj.visibleCount();
+  if (visTotal == 0) return Array[];
+
+  edState = statesHdl.maybeGet(context, editorId) match {
+  | Some(s @ EditorState _) -> s
+  | _ -> EditorState()
+  };
+  lineH = Math.max(12.0, ce.lineHeight.get(context));
+  winH = windowSizeHdl.get(context, SKStore.UnitID::singleton).size.height;
+  maxVisRows = Math.ceil(Math.max(lineH, winH) / lineH).toInt() + 2;
+  scrollRow = Math.clamp(edState.scrollLine, 0, Math.max(0, visTotal - 1));
+  scrollCol = Math.max(0, edState.scrollCol);
+  endRow = Math.min(visTotal, scrollRow + maxVisRows);
+
+  showNums = ce.showLineNumbers.get(context);
+  showAnnots = ce.showAnnotationGutter.get(context);
+  showFold = ce.showFoldGutter.get(context);
+  showOverview = ce.showOverviewScrollbar.get(context);
+  (annotW, numW, _foldW, gutterW) = codeEditorGutterWidths(
+    ids.size(),
+    8.4,
+    showNums,
+    showAnnots,
+    showFold,
+  );
+  overviewW = if (showOverview) 10.0 else 0.0;
+
+  selRange = DocRange::normalized(
+    DocPosition(edState.line, edState.col),
+    DocPosition(edState.anchorLine, edState.anchorCol),
+  );
+  hasSel = !selRange.isEmpty();
+
+  out = mutable Vector<(ChildKey, Node)>[];
+  for (vRow in Range(scrollRow, endRow)) {
+    logIdx = proj.visibleLines[vRow];
+    lid = ids[logIdx];
+    optSelCols: ?(Int, Int) = if (
+      hasSel &&
+      logIdx >= selRange.start.line &&
+      logIdx <= selRange.end.line
+    ) {
+      sCol = if (logIdx == selRange.start.line) selRange.start.col else 0;
+      eCol = if (logIdx == selRange.end.line) selRange.end.col else -1;
+      Some((sCol, eCol))
+    } else {
+      None()
+    };
+    optCaretCol: ?Int = if (edState.caretVisible && logIdx == edState.line) {
+      Some(edState.col)
+    } else {
+      None()
+    };
+    optDropCol: ?Int = edState.optDropPos match {
+    | Some(dp) if (dp.line == logIdx) -> Some(dp.col)
+    | _ -> None()
+    };
+    lineNode: Node = CodeLine{
+      key => Some(`line-${lid}`),
+      document => doc,
+      lineId => lid,
+      logicalIndex => logIdx,
+      editorId,
+      lineHeight => ce.lineHeight,
+      showLineNumbers => ce.showLineNumbers,
+      showAnnotationGutter => ce.showAnnotationGutter,
+      showFoldGutter => ce.showFoldGutter,
+      showWhitespace => ce.showWhitespace,
+      readOnly => ce.readOnly,
+      enabled => ce.enabled,
+      isFoldable => proj.isFoldable(logIdx),
+      isCollapsed => proj.isCollapsed(logIdx),
+      hiddenCount => proj.collapsedHiddenCount(logIdx),
+      gutterWidth => gutterW,
+      annotWidth => annotW,
+      numWidth => numW,
+      overviewWidth => overviewW,
+      scrollCol => scrollCol,
+      optSelCols => optSelCols,
+      optCaretCol => optCaretCol,
+      optDropCol => optDropCol,
+      isActiveLine => logIdx == edState.line,
+      isHoveredLine => logIdx == edState.hoverLine,
+      variant => ce.variant,
+    };
+    out.push((NamedKey(`line-${lid}`), lineNode))
+  };
+  out.toArray()
+}
+
+// Default Skin for `CodeEditor` chrome ONLY (background, border, gutter strip,
+// column limit ruler, overview scrollbar + annotation ticks, fontLoading
+// spinner). Never reads any individual line's text, so typing inside a line
+// does NOT repaint the editor chrome!
 class DefaultCodeEditorSkin() extends Skin {
   fun resolveStyle(
     _context: mutable SKStore.Context,
@@ -858,7 +963,6 @@ class DefaultCodeEditorSkin() extends Skin {
     doc = ce.document;
     out = mutable Vector<Ui.Drawable>[];
 
-    // Background + border.
     border = if (interaction.focused && !interaction.disabled) {
       Some(Ui.Border(theme.color(ThemeTokens::focusRingColor), 2.0))
     } else {
@@ -875,7 +979,6 @@ class DefaultCodeEditorSkin() extends Skin {
       ),
     );
 
-    // Loading indicator while monospace font is loading.
     if (ce.fontLoading.get(pctx.context)) {
       indSz = Math.min(48.0, Math.min(size.width, size.height) * 0.5);
       out.push(
@@ -903,12 +1006,9 @@ class DefaultCodeEditorSkin() extends Skin {
     showAnnots = ce.showAnnotationGutter.get(pctx.context);
     showFold = ce.showFoldGutter.get(pctx.context);
     showOverview = ce.showOverviewScrollbar.get(pctx.context);
-    showWs = ce.showWhitespace.get(pctx.context);
     optColLimit = ce.columnsLimit.get(pctx.context);
-    tabW = doc.indentation(pctx.context).tabWidth();
 
-    ids = doc.lineIds(pctx.context);
-    lineCount = Math.max(1, ids.size());
+    lineCount = Math.max(1, doc.lineCount(pctx.context));
     proj = doc.foldingProjection(pctx.context);
     visTotal = proj.visibleCount();
 
@@ -918,13 +1018,8 @@ class DefaultCodeEditorSkin() extends Skin {
     };
     scrollRow = Math.clamp(edState.scrollLine, 0, Math.max(0, visTotal - 1));
     scrollCol = Math.max(0, edState.scrollCol);
-    selRange = DocRange::normalized(
-      DocPosition(edState.line, edState.col),
-      DocPosition(edState.anchorLine, edState.anchorCol),
-    );
-    hasSel = !selRange.isEmpty();
 
-    (annotW, numW, _foldW, gutterW) = codeEditorGutterWidths(
+    (_annotW, _numW, _foldW, gutterW) = codeEditorGutterWidths(
       lineCount,
       charW,
       showNums,
@@ -938,11 +1033,9 @@ class DefaultCodeEditorSkin() extends Skin {
       contentLeft + 10.0,
       size.width - pad.right - overviewW,
     );
-    contentWidth = contentRight - contentLeft;
     viewH = Math.max(lineH, size.height - pad.vertical());
     maxVisRows = Math.ceil(viewH / lineH).toInt() + 1;
 
-    // Gutter background strip.
     if (gutterW > 0.0) {
       out.push(
         pctx.support.rectangle(
@@ -953,7 +1046,6 @@ class DefaultCodeEditorSkin() extends Skin {
       )
     };
 
-    // Column limit vertical ruler (e.g. 80 cols).
     optColLimit.each(colLimit -> {
       rulerX = contentLeft + (colLimit - scrollCol).toFloat() * charW;
       if (rulerX > contentLeft && rulerX < contentRight) {
@@ -967,242 +1059,6 @@ class DefaultCodeEditorSkin() extends Skin {
       }
     });
 
-    // O(1) virtualized loop: paint ONLY the rows intersecting the viewport!
-    endRow = Math.min(visTotal, scrollRow + maxVisRows);
-    for (vRow in Range(scrollRow, endRow)) {
-      logIdx = proj.visibleLines[vRow];
-      lid = ids[logIdx];
-      y = pad.top + (vRow - scrollRow).toFloat() * lineH;
-      if (y > size.height - pad.bottom) break void;
-
-      // Active line highlight & hovered line highlight.
-      if (logIdx == edState.line) {
-        out.push(
-          pctx.support.rectangle(
-            Geometry.Offset(contentLeft, y),
-            Geometry.Size(contentWidth, lineH),
-            theme.color(ThemeTokens::accentColor).withAlpha(0.08),
-          ),
-        )
-      } else if (logIdx == edState.hoverLine) {
-        out.push(
-          pctx.support.rectangle(
-            Geometry.Offset(contentLeft, y),
-            Geometry.Size(contentWidth, lineH),
-            theme.color(ThemeTokens::hoverOverlayColor),
-          ),
-        )
-      };
-
-      // Dedicated annotation gutter (error/warning/breakpoint/git markers).
-      if (showAnnots) {
-        annots = doc.annotationsForLineId(pctx.context, lid);
-        if (!annots.isEmpty()) {
-          a = annots[0];
-          a.kind match {
-          | AnnotGitAdd()
-          | AnnotGitModified()
-          | AnnotGitDelete() ->
-            out.push(
-              pctx.support.rectangle(
-                Geometry.Offset(pad.left + 2.0, y + 1.0),
-                Geometry.Size(3.0, Math.max(4.0, lineH - 2.0)),
-                a.color(),
-              ),
-            )
-          | _ ->
-            dotSz = Math.min(8.0, lineH - 4.0);
-            out.push(
-              pctx.support.ellipse(
-                Geometry.Offset(pad.left + 3.0, y + (lineH - dotSz) * 0.5),
-                Geometry.Size(dotSz, dotSz),
-                a.color(),
-              ),
-            )
-          }
-        }
-      };
-
-      // Line number (active line accented).
-      if (showNums) {
-        numStr = `${logIdx + 1}`;
-        numCol = if (logIdx == edState.line) {
-          theme.color(ThemeTokens::accentColor)
-        } else {
-          theme.color(ThemeTokens::mutedTextColor)
-        };
-        numX =
-          pad.left +
-          annotW +
-          numW -
-          6.0 -
-          numStr.length().toFloat() * charW;
-        for (d in pctx.fonts.paintText(
-          pctx.context,
-          pctx.support,
-          numStr,
-          spec,
-          numCol,
-          Geometry.Offset(Math.max(pad.left + annotW, numX), y + 2.0),
-        )) {
-          out.push(d)
-        }
-      };
-
-      // Fold chevron in fold gutter.
-      if (showFold && proj.isFoldable(logIdx)) {
-        chev = if (proj.isCollapsed(logIdx)) ">" else "v";
-        for (d in pctx.fonts.paintText(
-          pctx.context,
-          pctx.support,
-          chev,
-          spec,
-          theme.color(ThemeTokens::mutedTextColor),
-          Geometry.Offset(pad.left + annotW + numW + 2.0, y + 2.0),
-        )) {
-          out.push(d)
-        }
-      };
-
-      lineStr = doc.lineById(pctx.context, lid);
-      lineChars = lineStr.chars().collect(Array);
-
-      // Multi-line selection highlight on this line.
-      if (
-        hasSel &&
-        logIdx >= selRange.start.line &&
-        logIdx <= selRange.end.line
-      ) {
-        sCol = if (logIdx == selRange.start.line) selRange.start.col else 0;
-        eCol = if (logIdx == selRange.end.line) selRange.end.col else {
-          lineChars.size() + 1
-        };
-        d0 = textColToDisplay(lineStr, sCol, tabW);
-        d1 = if (eCol > lineChars.size()) {
-          textColToDisplay(lineStr, lineChars.size(), tabW) + 1
-        } else {
-          textColToDisplay(lineStr, eCol, tabW)
-        };
-        sx0 = contentLeft + Math.max(0, d0 - scrollCol).toFloat() * charW;
-        sx1 = contentLeft + Math.max(0, d1 - scrollCol).toFloat() * charW;
-        if (sx1 > sx0) {
-          hlCol = if (interaction.focused) {
-            theme.color(ThemeTokens::highlightFocusedColor)
-          } else {
-            theme.color(ThemeTokens::highlightUnfocusedColor)
-          };
-          out.push(
-            pctx.support.rectangle(
-              Geometry.Offset(sx0, y),
-              Geometry.Size(Math.min(contentRight - sx0, sx1 - sx0), lineH),
-              hlCol,
-            ),
-          )
-        }
-      };
-
-      // Syntax-highlighted tokens (with tab expansion & optional visible whitespace).
-      syn = doc.syntaxForLineId(pctx.context, lid);
-      if (syn.tokens.isEmpty()) {
-        disp = renderMonospaceLine(lineStr, tabW, showWs);
-        if (!disp.isEmpty()) {
-          for (d in pctx.fonts.paintText(
-            pctx.context,
-            pctx.support,
-            disp,
-            spec,
-            style.color,
-            Geometry.Offset(contentLeft - scrollCol.toFloat() * charW, y + 2.0),
-          )) {
-            out.push(d)
-          }
-        }
-      } else {
-        for (tok in syn.tokens) {
-          t0 = Math.clamp(tok.start, 0, lineChars.size());
-          t1 = Math.clamp(tok.end, t0, lineChars.size());
-          if (t1 <= t0) continue;
-          rawSeg = String::fromChars(lineChars.slice(t0, t1));
-          dispSeg = renderMonospaceLine(rawSeg, tabW, showWs);
-          dispStart = textColToDisplay(lineStr, t0, tabW);
-          tx = contentLeft + (dispStart - scrollCol).toFloat() * charW;
-          tokColor = syntaxTokenColor(tok.kind, theme);
-          for (d in pctx.fonts.paintText(
-            pctx.context,
-            pctx.support,
-            dispSeg,
-            spec,
-            tokColor,
-            Geometry.Offset(tx, y + 2.0),
-          )) {
-            out.push(d)
-          }
-        }
-      };
-
-      // Collapsed fold placeholder pill (`… +N`) after folded header line.
-      if (proj.isCollapsed(logIdx)) {
-        hidden = proj.collapsedHiddenCount(logIdx);
-        endDisp = textColToDisplay(lineStr, lineChars.size(), tabW);
-        pillX = contentLeft + (endDisp - scrollCol + 1).toFloat() * charW;
-        out.push(
-          pctx.support.roundedRectangle(
-            Geometry.Offset(pillX, y + 2.0),
-            Geometry.Size(42.0, Math.max(12.0, lineH - 4.0)),
-            theme.color(ThemeTokens::borderColor).withAlpha(0.55),
-            4.0,
-            1.0,
-          ),
-        );
-        for (d in pctx.fonts.paintText(
-          pctx.context,
-          pctx.support,
-          `…+${hidden}`,
-          spec,
-          theme.color(ThemeTokens::mutedTextColor),
-          Geometry.Offset(pillX + 4.0, y + 2.0),
-        )) {
-          out.push(d)
-        }
-      };
-
-      // Caret or DnD drop caret on this line.
-      edState.optDropPos match {
-      | Some(dp) if (dp.line == logIdx) ->
-        dDisp = textColToDisplay(lineStr, dp.col, tabW);
-        dx = contentLeft + (dDisp - scrollCol).toFloat() * charW;
-        out.push(
-          pctx.support.rectangle(
-            Geometry.Offset(dx, y + 1.0),
-            Geometry.Size(2.0, Math.max(12.0, lineH - 2.0)),
-            theme.color(ThemeTokens::targetColor),
-          ),
-        )
-      | _ ->
-        if (
-          interaction.focused &&
-          !interaction.disabled &&
-          edState.caretVisible &&
-          logIdx == edState.line
-        ) {
-          cDisp = textColToDisplay(lineStr, edState.col, tabW);
-          cx = contentLeft + (cDisp - scrollCol).toFloat() * charW;
-          out.push(
-            pctx.support.rectangle(
-              Geometry.Offset(cx, y + 1.0),
-              Geometry.Size(2.0, Math.max(12.0, lineH - 2.0)),
-              if (ce.readOnly.get(pctx.context)) {
-                theme.color(ThemeTokens::mutedTextColor)
-              } else {
-                theme.color(ThemeTokens::accentColor)
-              },
-            ),
-          )
-        }
-      }
-    };
-
-    // Overview scrollbar track + colored annotation markers + scroll thumb.
     if (showOverview) {
       ovX = size.width - pad.right - overviewW + 2.0;
       ovW = Math.max(4.0, overviewW - 2.0);
@@ -1213,7 +1069,6 @@ class DefaultCodeEditorSkin() extends Skin {
           theme.color(ThemeTokens::borderColor).withAlpha(0.2),
         ),
       );
-      // Viewport thumb on overview bar.
       if (visTotal > 0) {
         thumbH = Math.max(
           16.0,
@@ -1233,7 +1088,6 @@ class DefaultCodeEditorSkin() extends Skin {
           ),
         )
       };
-      // Annotation ticks mapped along the overview scrollbar track.
       for (marker in doc.overviewMarkers(pctx.context, proj)) {
         my = pad.top + marker.ratioY * Math.max(1.0, viewH - 3.0);
         out.push(
@@ -1244,6 +1098,257 @@ class DefaultCodeEditorSkin() extends Skin {
           ),
         )
       }
+    };
+
+    out.toArray()
+  }
+}
+
+// Per-line SKStore Skin for `CodeLine`: reads ONLY `lineById(lineId)`,
+// `syntaxForLineId(lineId)`, and `annotationsForLineId(lineId)`.
+// Editing line k invalidates ONLY `paintHdl[line-k]` (0 repaint on siblings).
+class DefaultCodeLineSkin() extends Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: Node,
+    theme: Theme,
+  ): ResolvedStyle {
+    ResolvedStyle{
+      color => theme.color(ThemeTokens::textColor),
+      font => Some(theme.font(ThemeTokens::monospaceFont)),
+      lineHeightFactor => 1.2,
+    }
+  }
+
+  fun paint(
+    pctx: mutable PaintContext,
+    node: Node,
+    style: ResolvedStyle,
+    _state: ElementState,
+    _interaction: InteractionState,
+    theme: Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    cl = node as CodeLine _;
+    doc = cl.document;
+    lid = cl.lineId;
+    logIdx = cl.logicalIndex;
+    spec = style.font.default(FontSpec{family => "monospace", size => 13.0});
+    charW = Math.max(
+      6.0,
+      pctx.fonts.measureText(pctx.context, "W", spec, 1.0).width,
+    );
+    lineH = size.height;
+    tabW = doc.indentation(pctx.context).tabWidth();
+    showNums = cl.showLineNumbers.get(pctx.context);
+    showAnnots = cl.showAnnotationGutter.get(pctx.context);
+    showFold = cl.showFoldGutter.get(pctx.context);
+    showWs = cl.showWhitespace.get(pctx.context);
+    contentLeft = cl.gutterWidth;
+    contentRight = Math.max(contentLeft + 10.0, size.width - cl.overviewWidth);
+    contentWidth = contentRight - contentLeft;
+
+    out = mutable Vector<Ui.Drawable>[];
+
+    if (cl.isActiveLine) {
+      out.push(
+        pctx.support.rectangle(
+          Geometry.Offset(contentLeft, 0.0),
+          Geometry.Size(contentWidth, lineH),
+          theme.color(ThemeTokens::accentColor).withAlpha(0.08),
+        ),
+      )
+    } else if (cl.isHoveredLine) {
+      out.push(
+        pctx.support.rectangle(
+          Geometry.Offset(contentLeft, 0.0),
+          Geometry.Size(contentWidth, lineH),
+          theme.color(ThemeTokens::hoverOverlayColor),
+        ),
+      )
+    };
+
+    if (showAnnots) {
+      annots = doc.annotationsForLineId(pctx.context, lid);
+      if (!annots.isEmpty()) {
+        a = annots[0];
+        a.kind match {
+        | AnnotGitAdd()
+        | AnnotGitModified()
+        | AnnotGitDelete() ->
+          out.push(
+            pctx.support.rectangle(
+              Geometry.Offset(2.0, 1.0),
+              Geometry.Size(3.0, Math.max(4.0, lineH - 2.0)),
+              a.color(),
+            ),
+          )
+        | _ ->
+          dotSz = Math.min(8.0, lineH - 4.0);
+          out.push(
+            pctx.support.ellipse(
+              Geometry.Offset(3.0, (lineH - dotSz) * 0.5),
+              Geometry.Size(dotSz, dotSz),
+              a.color(),
+            ),
+          )
+        }
+      }
+    };
+
+    if (showNums) {
+      numStr = `${logIdx + 1}`;
+      numCol = if (cl.isActiveLine) {
+        theme.color(ThemeTokens::accentColor)
+      } else {
+        theme.color(ThemeTokens::mutedTextColor)
+      };
+      numX =
+        cl.annotWidth +
+        cl.numWidth -
+        6.0 -
+        numStr.length().toFloat() * charW;
+      for (d in pctx.fonts.paintText(
+        pctx.context,
+        pctx.support,
+        numStr,
+        spec,
+        numCol,
+        Geometry.Offset(Math.max(cl.annotWidth, numX), 2.0),
+      )) {
+        out.push(d)
+      }
+    };
+
+    if (showFold && cl.isFoldable) {
+      chev = if (cl.isCollapsed) ">" else "v";
+      for (d in pctx.fonts.paintText(
+        pctx.context,
+        pctx.support,
+        chev,
+        spec,
+        theme.color(ThemeTokens::mutedTextColor),
+        Geometry.Offset(cl.annotWidth + cl.numWidth + 2.0, 2.0),
+      )) {
+        out.push(d)
+      }
+    };
+
+    lineStr = doc.lineById(pctx.context, lid);
+    lineChars = lineStr.chars().collect(Array);
+
+    cl.optSelCols.each(sc -> {
+      (sCol, rawEnd) = sc;
+      d0 = textColToDisplay(lineStr, sCol, tabW);
+      d1 = if (rawEnd < 0) {
+        textColToDisplay(lineStr, lineChars.size(), tabW) + 1
+      } else {
+        textColToDisplay(lineStr, rawEnd, tabW)
+      };
+      sx0 = contentLeft + Math.max(0, d0 - cl.scrollCol).toFloat() * charW;
+      sx1 = contentLeft + Math.max(0, d1 - cl.scrollCol).toFloat() * charW;
+      if (sx1 > sx0) {
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(sx0, 0.0),
+            Geometry.Size(Math.min(contentRight - sx0, sx1 - sx0), lineH),
+            theme.color(ThemeTokens::highlightFocusedColor),
+          ),
+        )
+      }
+    });
+
+    syn = doc.syntaxForLineId(pctx.context, lid);
+    if (syn.tokens.isEmpty()) {
+      disp = renderMonospaceLine(lineStr, tabW, showWs);
+      if (!disp.isEmpty()) {
+        for (d in pctx.fonts.paintText(
+          pctx.context,
+          pctx.support,
+          disp,
+          spec,
+          style.color,
+          Geometry.Offset(contentLeft - cl.scrollCol.toFloat() * charW, 2.0),
+        )) {
+          out.push(d)
+        }
+      }
+    } else {
+      for (tok in syn.tokens) {
+        t0 = Math.clamp(tok.start, 0, lineChars.size());
+        t1 = Math.clamp(tok.end, t0, lineChars.size());
+        if (t1 <= t0) continue;
+        rawSeg = String::fromChars(lineChars.slice(t0, t1));
+        dispSeg = renderMonospaceLine(rawSeg, tabW, showWs);
+        dispStart = textColToDisplay(lineStr, t0, tabW);
+        tx = contentLeft + (dispStart - cl.scrollCol).toFloat() * charW;
+        tokColor = syntaxTokenColor(tok.kind, theme);
+        for (d in pctx.fonts.paintText(
+          pctx.context,
+          pctx.support,
+          dispSeg,
+          spec,
+          tokColor,
+          Geometry.Offset(tx, 2.0),
+        )) {
+          out.push(d)
+        }
+      }
+    };
+
+    if (cl.isCollapsed && cl.hiddenCount > 0) {
+      endDisp = textColToDisplay(lineStr, lineChars.size(), tabW);
+      pillX = contentLeft + (endDisp - cl.scrollCol + 1).toFloat() * charW;
+      out.push(
+        pctx.support.roundedRectangle(
+          Geometry.Offset(pillX, 2.0),
+          Geometry.Size(42.0, Math.max(12.0, lineH - 4.0)),
+          theme.color(ThemeTokens::borderColor).withAlpha(0.55),
+          4.0,
+          1.0,
+        ),
+      );
+      for (d in pctx.fonts.paintText(
+        pctx.context,
+        pctx.support,
+        `…+${cl.hiddenCount}`,
+        spec,
+        theme.color(ThemeTokens::mutedTextColor),
+        Geometry.Offset(pillX + 4.0, 2.0),
+      )) {
+        out.push(d)
+      }
+    };
+
+    cl.optDropCol match {
+    | Some(dpCol) ->
+      dDisp = textColToDisplay(lineStr, dpCol, tabW);
+      dx = contentLeft + (dDisp - cl.scrollCol).toFloat() * charW;
+      out.push(
+        pctx.support.rectangle(
+          Geometry.Offset(dx, 1.0),
+          Geometry.Size(2.0, Math.max(12.0, lineH - 2.0)),
+          theme.color(ThemeTokens::targetColor),
+        ),
+      )
+    | None() ->
+      cl.optCaretCol.each(cCol -> {
+        if (cl.enabled.get(pctx.context)) {
+          cDisp = textColToDisplay(lineStr, cCol, tabW);
+          cx = contentLeft + (cDisp - cl.scrollCol).toFloat() * charW;
+          out.push(
+            pctx.support.rectangle(
+              Geometry.Offset(cx, 1.0),
+              Geometry.Size(2.0, Math.max(12.0, lineH - 2.0)),
+              if (cl.readOnly.get(pctx.context)) {
+                theme.color(ThemeTokens::mutedTextColor)
+              } else {
+                theme.color(ThemeTokens::accentColor)
+              },
+            ),
+          )
+        }
+      })
     };
 
     out.toArray()

@@ -316,92 +316,161 @@ private fun renderInlineNode(
   }
 }
 
-// Proportional Markdown reader bound directly to a live `TextDocument`:
-// - Headings H1-H6 with interactive fold/unfold toggle button on foldable sections
-// - Word-wrapped paragraphs with inline bold/italic/code/link spans
-// - Bullet & numbered lists, blockquotes, horizontal rules
-// - Syntax-highlighted fenced code blocks (Skip & Markdown)
-// Can sit side-by-side with `CodeEditor` in a `Split` sharing the exact same
-// `TextDocument` for live preview.
-fun markdownView{
-  key: ?String = None(),
-  parentData: ?ParentData = None(),
+// Incremental per-line Markdown row renderer (keyed by stable lineId inside
+// its own `Component` boundary) so editing line k in the shared `TextDocument`
+// re-expands and repaints ONLY that line's Markdown block without touching any
+// other block in `MarkdownView`!
+private fun renderMarkdownSectionLines(
   document: TextDocument,
-  onLinkClick: ?((mutable SKStore.Context, String) ~> void) = None(),
-}: Node {
-  Component{
-    key,
-    parentData,
-    render => context ~> {
-      (proj, blocks) = parseMarkdownBlocks(context, document);
-      blockNodes = mutable Vector<Node>[];
-      for (bi in Range(0, blocks.size())) {
-        blk = blocks[bi];
-        blk match {
-        | MdHeading(level, title, lineIdx, lineId) ->
-          fontSize = level match {
-          | 1 -> 24.0
-          | 2 -> 20.0
-          | 3 -> 17.0
-          | 4 -> 15.0
-          | _ -> 14.0
+  proj: FoldingProjection,
+  ids: Array<Int>,
+  startVis: Int,
+  endVis: Int,
+  onLinkClick: ?((mutable SKStore.Context, String) ~> void),
+): Array<Node> {
+  out = mutable Vector<Node>[];
+  for (v in Range(startVis, endVis)) {
+    li = proj.visibleLines[v];
+    lid = ids[li];
+    isFoldable = proj.isFoldable(li);
+    isCollapsed = proj.isCollapsed(li);
+    hiddenCount = proj.collapsedHiddenCount(li);
+    // Each visible line has its own `Component` keyed by `md-line-<lineId>`,
+    // reading ONLY `document.lineById(ctx, lid)` and `document.syntaxForLineId(ctx, lid)`.
+    out.push(
+      Component{
+        key => Some(`md-line-${lid}`),
+        render => lctx ~> {
+          raw = document.lineById(lctx, lid);
+          trimmed = raw.trim();
+          syn = document.syntaxForLineId(lctx, lid);
+          if (trimmed.isEmpty()) {
+            return Shape{
+              color => Const(Colors.transparent()),
+              preferredSize => Const(Geometry.Size(0.0, 6.0)),
+            }
           };
-          isFoldable = proj.isFoldable(lineIdx);
-          isCollapsed = proj.isCollapsed(lineIdx);
-          rowItems = mutable Vector<Node>[];
-          if (isFoldable) {
-            rowItems.push(
-              Button{
-                key => Some(`fold-${lineId}`),
-                text => Const(if (isCollapsed) ">" else "v"),
-                kind => Const(SubtleButton()),
-                mode => Const(IconButtonMode(true)),
-                onPress => Some(ctx ~> {
-                  document.toggleFold(ctx, lineId);
-                  ctx.update()
-                }),
-              },
-            )
-          };
-          rowItems.push(
-            Text{
-              key => Some("title"),
-              text => Const(title),
-              font => Const(Some(FontSpec{family => "bold", size => fontSize})),
-              color => Const(Some(.Color::rgbaInt(15, 23, 42, 255))),
-              wrapping => Const(TextWordWrap()),
-            },
-          );
-          if (isCollapsed) {
-            hidden = proj.collapsedHiddenCount(lineIdx);
-            rowItems.push(
-              badgeView(
-                BadgePill(
-                  `+${hidden} lines`,
-                  Some(.Color::rgbaInt(226, 232, 240, 255)),
-                  Some(.Color::rgbaInt(71, 85, 105, 255)),
-                ),
-                Some("fold-pill"),
+          // Inside a fenced code block (carried by SKStore `syntaxHdl`).
+          if (syn.entryState is LexFencedCode _ || trimmed.startsWith("```")) {
+            if (trimmed.startsWith("```")) {
+              return Shape{
+                color => Const(Colors.transparent()),
+                preferredSize => Const(Geometry.Size(0.0, 2.0)),
+              }
+            };
+            lineChars = raw.chars().collect(Array);
+            theme = Theme::default();
+            tokNodes = if (syn.tokens.isEmpty()) {
+              Array[
+                (Text{
+                  key => Some("raw"),
+                  text => Const(raw),
+                  font => Const(
+                    Some(FontSpec{family => "monospace", size => 13.0}),
+                  ),
+                } : Node),
+              ]
+            } else {
+              syn.tokens.mapWithIndex((ti, tok) -> {
+                seg = String::fromChars(lineChars.slice(tok.start, tok.end));
+                (Text{
+                  key => Some(`t-${ti}`),
+                  text => Const(seg),
+                  font => Const(
+                    Some(FontSpec{family => "monospace", size => 13.0}),
+                  ),
+                  color => Const(Some(syntaxTokenColor(tok.kind, theme))),
+                } : Node)
+              })
+            };
+            return Decorated{
+              decoration => Const(
+                BackgroundDec{
+                  color => .Color::rgbaInt(241, 245, 249, 255),
+                  padding => Geometry.Insets::fromLTRB(10.0, 2.0, 10.0, 2.0),
+                },
               ),
-            )
+              child => Const(
+                Flex{
+                  direction => Const(Ui.HorizontalAxis()),
+                  items => Const(NodeList::fromArray(tokNodes)),
+                },
+              ),
+            }
           };
-          blockNodes.push(
-            Flex{
-              key => Some(`md-h-${bi}`),
+          // Horizontal rule.
+          if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
+            return Constrained{
+              constraints => Const(BoxConstraints(0.0, Float::inf, 1.0, 1.0)),
+              child => Const(
+                Shape{color => Const(.Color::rgbaInt(203, 213, 225, 255))},
+              ),
+            }
+          };
+          // Heading with fold toggle button & collapsed pill.
+          if (trimmed.startsWith("#")) {
+            lvl = 0;
+            tChars = trimmed.chars().collect(Array);
+            while (lvl < tChars.size() && lvl < 6 && tChars[lvl] == '#') {
+              !lvl = lvl + 1
+            };
+            title = String::fromChars(tChars.slice(lvl, tChars.size())).trim();
+            fontSize = lvl match {
+            | 1 -> 24.0
+            | 2 -> 20.0
+            | 3 -> 17.0
+            | 4 -> 15.0
+            | _ -> 14.0
+            };
+            rowItems = mutable Vector<Node>[];
+            if (isFoldable) {
+              rowItems.push(
+                Button{
+                  key => Some(`fold-${lid}`),
+                  text => Const(if (isCollapsed) ">" else "v"),
+                  kind => Const(SubtleButton()),
+                  mode => Const(IconButtonMode(true)),
+                  onPress => Some(ctx ~> {
+                    document.toggleFold(ctx, lid);
+                    ctx.update()
+                  }),
+                },
+              )
+            };
+            rowItems.push(
+              Text{
+                key => Some("title"),
+                text => Const(title),
+                font => Const(
+                  Some(FontSpec{family => "bold", size => fontSize}),
+                ),
+                color => Const(Some(.Color::rgbaInt(15, 23, 42, 255))),
+                wrapping => Const(TextWordWrap()),
+              },
+            );
+            if (isCollapsed && hiddenCount > 0) {
+              rowItems.push(
+                badgeView(
+                  BadgePill(
+                    `+${hiddenCount} lines`,
+                    Some(.Color::rgbaInt(226, 232, 240, 255)),
+                    Some(.Color::rgbaInt(71, 85, 105, 255)),
+                  ),
+                  Some("fold-pill"),
+                ),
+              )
+            };
+            return Flex{
               direction => Const(Ui.HorizontalAxis()),
               crossAxisAlignment => Const(CrossCenter()),
               gap => Const(6.0),
               items => Const(NodeList::fromArray(rowItems.toArray())),
-            },
-          )
-        | MdParagraph(txt) ->
-          blockNodes.push(
-            renderInlineNode(`md-p-${bi}`, txt, 14.0, onLinkClick),
-          )
-        | MdBlockQuote(txt) ->
-          blockNodes.push(
-            Decorated{
-              key => Some(`md-q-${bi}`),
+            }
+          };
+          // Blockquote.
+          if (trimmed.startsWith(">")) {
+            qBody = trimmed.stripPrefix(">").trim();
+            return Decorated{
               decoration => Const(
                 NestedDec(
                   Array[
@@ -413,23 +482,26 @@ fun markdownView{
                       color => .Color::rgbaInt(248, 250, 252, 255),
                       padding => Geometry.Insets::fromLTRB(
                         10.0,
-                        6.0,
+                        5.0,
                         10.0,
-                        6.0,
+                        5.0,
                       ),
                     },
                   ],
                 ),
               ),
-              child => Const(
-                renderInlineNode(`md-qt-${bi}`, txt, 13.5, onLinkClick),
-              ),
-            },
-          )
-        | MdListItem(_, marker, txt) ->
-          blockNodes.push(
-            Flex{
-              key => Some(`md-li-${bi}`),
+              child => Const(renderInlineNode("qt", qBody, 13.5, onLinkClick)),
+            }
+          };
+          // Unordered list item.
+          if (
+            trimmed.startsWith("- ") ||
+            trimmed.startsWith("* ") ||
+            trimmed.startsWith("+ ")
+          ) {
+            tChars = trimmed.chars().collect(Array);
+            body = String::fromChars(tChars.slice(2, tChars.size())).trim();
+            return Flex{
               direction => Const(Ui.HorizontalAxis()),
               crossAxisAlignment => Const(CrossStart()),
               gap => Const(8.0),
@@ -440,92 +512,54 @@ fun markdownView{
                       insets => Const(Geometry.Insets::only{left => 10.0}),
                       child => Const(
                         Text{
-                          text => Const(marker),
+                          text => Const("•"),
                           color => Const(
                             Some(.Color::rgbaInt(37, 99, 235, 255)),
                           ),
                         },
                       ),
                     },
-                    renderInlineNode(`md-lit-${bi}`, txt, 14.0, onLinkClick),
+                    renderInlineNode("lit", body, 14.0, onLinkClick),
                   ],
                 ),
               ),
-            },
-          )
-        | MdCodeBlock(lang, codeLines) ->
-          lexState: LexState = LexNormal();
-          codeRows = mutable Vector<Node>[];
-          for (ci in Range(0, codeLines.size())) {
-            lineStr = codeLines[ci];
-            syn = tokenizeLine(lineStr, lang, lexState);
-            !lexState = syn.exitState;
-            lineChars = lineStr.chars().collect(Array);
-            if (syn.tokens.isEmpty()) {
-              codeRows.push(
-                Text{
-                  key => Some(`cl-${ci}`),
-                  text => Const(" "),
-                  font => Const(
-                    Some(FontSpec{family => "monospace", size => 13.0}),
-                  ),
-                },
-              )
-            } else {
-              theme = Theme::default();
-              tokNodes = syn.tokens.mapWithIndex((ti, tok) -> {
-                seg = String::fromChars(lineChars.slice(tok.start, tok.end));
-                (Text{
-                  key => Some(`t-${ti}`),
-                  text => Const(seg),
-                  font => Const(
-                    Some(FontSpec{family => "monospace", size => 13.0}),
-                  ),
-                  color => Const(Some(syntaxTokenColor(tok.kind, theme))),
-                } : Node)
-              });
-              codeRows.push(
-                Flex{
-                  key => Some(`cl-${ci}`),
-                  direction => Const(Ui.HorizontalAxis()),
-                  items => Const(NodeList::fromArray(tokNodes)),
-                },
-              )
             }
           };
-          blockNodes.push(
-            Decorated{
-              key => Some(`md-code-${bi}`),
-              decoration => Const(
-                BackgroundDec{
-                  color => .Color::rgbaInt(241, 245, 249, 255),
-                  padding => Geometry.Insets::all(10.0),
-                  optRadius => Some(Px(6.0)),
-                },
-              ),
-              child => Const(
-                Flex{
-                  direction => Const(Ui.VerticalAxis()),
-                  crossAxisAlignment => Const(CrossStart()),
-                  gap => Const(2.0),
-                  items => Const(NodeList::fromArray(codeRows.toArray())),
-                },
-              ),
-            },
-          )
-        | MdRule() ->
-          blockNodes.push(
-            Constrained{
-              key => Some(`md-hr-${bi}`),
-              constraints => Const(BoxConstraints(0.0, Float::inf, 1.0, 1.0)),
-              child => Const(
-                Shape{color => Const(.Color::rgbaInt(203, 213, 225, 255))},
-              ),
-            },
-          )
-        }
-      };
+          // Paragraph line with inline spans.
+          renderInlineNode("p", trimmed, 14.0, onLinkClick)
+        },
+      },
+    )
+  };
+  out.toArray()
+}
 
+// Proportional Markdown reader bound incrementally to a live `TextDocument`:
+// - Outer `Component` reads ONLY `document.lineIds` and
+//   `document.foldingProjection` (never raw line text!).
+// - Each visible line is its own `Component` keyed by `md-line-<lineId>`,
+//   reading ONLY `document.lineById(ctx, lid)` and `syntaxForLineId(ctx, lid)`.
+// - Editing line k in the shared `TextDocument` updates ONLY `md-line-<k>`!
+fun markdownView{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  document: TextDocument,
+  onLinkClick: ?((mutable SKStore.Context, String) ~> void) = None(),
+}: Node {
+  Component{
+    key,
+    parentData,
+    render => context ~> {
+      ids = document.lineIds(context);
+      proj = document.foldingProjection(context);
+      blockNodes = renderMarkdownSectionLines(
+        document,
+        proj,
+        ids,
+        0,
+        proj.visibleCount(),
+        onLinkClick,
+      );
       Scroll{
         key => Some("md-scroll"),
         axis => Const(Ui.VerticalAxis()),
@@ -539,8 +573,8 @@ fun markdownView{
                 direction => Const(Ui.VerticalAxis()),
                 crossAxisAlignment => Const(CrossStretch()),
                 mainAxisSize => Const(MainMin()),
-                gap => Const(10.0),
-                items => Const(NodeList::fromArray(blockNodes.toArray())),
+                gap => Const(6.0),
+                items => Const(NodeList::fromArray(blockNodes)),
               },
             ),
           },
