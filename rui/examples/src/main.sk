@@ -17,6 +17,7 @@ const demoShowcase: Int = 0;
 const demoList: Int = 1;
 const demoSurfaces: Int = 2;
 const demoControls: Int = 3;
+const demoEditor: Int = 4;
 
 fun main(): void {
   command = Cli.Command("ruidemo")
@@ -55,6 +56,11 @@ fun main(): void {
         "Slider, Input, TextEditor, Tabs, Dropdown, Tree, and Table",
       ),
     )
+    .subcommand(
+      Cli.Command("editor").about(
+        "Live CodeEditor + MarkdownView split, tabs with discriminants, folding & annotations",
+      ),
+    )
     .help();
   args = command.parseArgs();
   w = args.getInt("width");
@@ -64,6 +70,7 @@ fun main(): void {
   | Some("list") -> run(demoList, w, h, "RUi — Virtualized LazyList")
   | Some("surfaces") -> run(demoSurfaces, w, h, "RUi — Lit Surfaces")
   | Some("controls") -> run(demoControls, w, h, "RUi — Controls")
+  | Some("editor") -> run(demoEditor, w, h, "RUi — CodeEditor & Markdown")
   | _ -> print_string(Cli.usage(args.cmd, true))
   }
 }
@@ -119,6 +126,11 @@ fun makeFonts(context: mutable SKStore.Context, prefix: String): RUi.FontStore {
   fonts = RUi.FontStore::create(context, prefix);
   fonts.registerBytes(context, "sans", Base64.decode(Roboto.regularB64()));
   fonts.registerBytes(context, "bold", Base64.decode(Roboto.boldB64()));
+  fonts.registerBytes(
+    context,
+    "monospace",
+    Base64.decode(RobotoMono.regularB64()),
+  );
   fonts
 }
 
@@ -1068,6 +1080,395 @@ fun buildControlsDemo(
   )
 }
 
+fun buildEditorDemo(
+  context: mutable SKStore.Context,
+  width: Int,
+  height: Int,
+): RUi.Pipeline {
+  darkProp = RUi.Prop::create(context, "ed-dark", false);
+  wsProp = RUi.Prop::create(context, "ed-ws", false);
+  splitProp = RUi.Prop::create(
+    context,
+    "ed-split",
+    (RUi.Percent(0.5) : RUi.Separation),
+  );
+  statusProp = RUi.Prop::create(
+    context,
+    "ed-status",
+    "Click fold chevrons (v/>), edit Markdown live on the left, or press Ctrl+S / Ctrl+Z / Ctrl+D",
+  );
+
+  themeProp = darkProp.map(context, "ed-theme", isDark ~>
+    if (isDark) darkTheme() else lightTheme()
+  );
+  bgColorProp = darkProp.map(context, "ed-bg", isDark ~>
+    if (isDark) .Color::rgbaInt(20, 24, 33) else .Color::rgbaInt(241, 245, 249)
+  );
+  panelColorProp = darkProp.map(context, "ed-panel", isDark ~>
+    if (isDark) .Color::rgbaInt(30, 35, 48) else Colors.white()
+  );
+
+  // 1. Live Markdown document shared between CodeEditor (left) and MarkdownView (right).
+  mdDoc = RUi.TextDocument::create(
+    context,
+    "demo-readme",
+    Array[
+      "# RUi Reactive Editor",
+      "",
+      "Edit this **Markdown** on the left and watch the *live preview* update **incrementally** on the right.",
+      "",
+      "## Strict SKStore Incrementality",
+      "- One `IID` key per line in `TextDocument`",
+      "- `CodeLine` elements keyed by `line-<id>`: editing line k repaints **only** line k",
+      "- `LineFoldSummary` cuts off fold recalculation on normal edits",
+      "- Click the `v` chevron in the gutter or heading to fold a section",
+      "",
+      "## Embedded Skip Example",
+      "```skip",
+      "module Demo;",
+      "",
+      "fun fibonacci(n: Int): Int {",
+      "  if (n <= 1) n else fibonacci(n - 1) + fibonacci(n - 2)",
+      "}",
+      "```",
+      "",
+      "## Keyboard Shortcuts",
+      "> Try `Ctrl+D` (duplicate), `Ctrl+Z`/`Ctrl+Y` (undo/redo), `Tab`/`Shift+Tab` (indent), `F2` (leave editor).",
+      "",
+      "---",
+      "See [RUi Architecture](rui/DESIGN.md) for the full reactive graph.",
+    ].join("\n"),
+    RUi.MarkdownLanguage(),
+    RUi.IndentSpaces(2),
+  );
+  mdIds = mdDoc.unsafeLineIds(context);
+  if (mdIds.size() > 6) {
+    mdDoc.addAnnotation(
+      context,
+      mdIds[5],
+      RUi.LineAnnotation(RUi.AnnotGitAdd(), "Added incremental CodeLine"),
+    );
+    mdDoc.addAnnotation(
+      context,
+      mdIds[14],
+      RUi.LineAnnotation(RUi.AnnotInfo(), "Embedded Skip syntax highlighting"),
+    );
+  };
+
+  // 2. Skip source file #1 (src/app/Main.sk) with errors, warnings, breakpoints, git markers & foldable blocks.
+  appMainDoc = RUi.TextDocument::create(
+    context,
+    "demo-app-main",
+    Array[
+      "module App;",
+      "",
+      "// Reactive counter pipeline with foldable blocks & gutter annotations.",
+      "class CounterState(value: Int, label: String) extends SKStore.File",
+      "",
+      "fun formatSummary(state: CounterState): String {",
+      "  // Warning: consider using LocaleStore for localized formatting",
+      "  if (state.value == 0) {",
+      "    `${state.label}: empty`",
+      "  } else {",
+      "    `${state.label}: ${state.value} items`",
+      "  }",
+      "}",
+      "",
+      "fun computeScore(items: Array<Int>): Int {",
+      "  total = 0;",
+      "  for (x in items) {",
+      "    if (x < 0) {",
+      "      // Error example: negative weight not allowed",
+      "      invariant_violation(\"Negative weight\")",
+      "    };",
+      "    !total = total + x * 2",
+      "  };",
+      "  total",
+      "}",
+      "",
+      "/* Multi-line block comment",
+      " * Fold this comment or any { ... } block",
+      " * using the fold gutter chevron on the left.",
+      " */",
+      "fun main(): void {",
+      "  st = CounterState(42, \"Tasks\");",
+      "  print_string(formatSummary(st))",
+      "}",
+    ].join("\n"),
+    RUi.SkipLanguage(),
+    RUi.IndentSpaces(2),
+  );
+  appIds = appMainDoc.unsafeLineIds(context);
+  if (appIds.size() > 30) {
+    appMainDoc.addAnnotation(
+      context,
+      appIds[3],
+      RUi.LineAnnotation(RUi.AnnotGitAdd(), "New SKStore.File state"),
+    );
+    appMainDoc.addAnnotation(
+      context,
+      appIds[6],
+      RUi.LineAnnotation(RUi.AnnotWarning(), "Hardcoded English string"),
+    );
+    appMainDoc.addAnnotation(
+      context,
+      appIds[15],
+      RUi.LineAnnotation(RUi.AnnotBreakpoint(), "Breakpoint"),
+    );
+    appMainDoc.addAnnotation(
+      context,
+      appIds[19],
+      RUi.LineAnnotation(RUi.AnnotError(), "Unhandled invariant_violation"),
+    );
+    appMainDoc.addAnnotation(
+      context,
+      appIds[21],
+      RUi.LineAnnotation(RUi.AnnotGitModified(), "Modified weight factor"),
+    );
+  };
+
+  // 3. Skip source file #2 (tests/Main.sk) — shares the "Main.sk" label to showcase automatic tab discriminants!
+  testMainDoc = RUi.TextDocument::create(
+    context,
+    "demo-test-main",
+    Array[
+      "module AppTests;",
+      "",
+      "// Notice the tab strip above: both Main.sk tabs automatically display",
+      "// their folder discriminants (`src/app` vs `tests`).",
+      "@test",
+      "fun testComputeScore(): void {",
+      "  score = App.computeScore(Array[1, 2, 3]);",
+      "  T.expectEq(score, 12)",
+      "}",
+      "",
+      "@test",
+      "fun testFormatSummary(): void {",
+      "  msg = App.formatSummary(App.CounterState(3, \"Items\"));",
+      "  T.expectEq(msg, \"Items: 3 items\")",
+      "}",
+    ].join("\n"),
+    RUi.SkipLanguage(),
+    RUi.IndentSpaces(2),
+  );
+  testIds = testMainDoc.unsafeLineIds(context);
+  if (testIds.size() > 7) {
+    testMainDoc.addAnnotation(
+      context,
+      testIds[6],
+      RUi.LineAnnotation(RUi.AnnotGitAdd(), "Added unit test"),
+    );
+  };
+
+  tabsState = RUi.TabsState::create(
+    context,
+    "editor-tabs",
+    Array["readme", "app-main", "test-main"],
+    "readme",
+    Array["readme"],
+  );
+
+  // Split view for README.md: CodeEditor (left) <-> live MarkdownView (right)
+  mdSplitPane = RUi.Split{
+    key => Some("md-split"),
+    axis => RUi.Const(Ui.HorizontalAxis()),
+    separation => RUi.Bound(splitProp),
+    separationProp => Some(splitProp),
+    dividerThickness => RUi.Const(8.0),
+    minPaneSize => RUi.Const(220.0),
+    first => RUi.Const(
+      RUi.CodeEditor{
+        key => Some("md-code"),
+        document => mdDoc,
+        showWhitespace => RUi.Bound(wsProp),
+        columnsLimit => RUi.Const(Some(80)),
+        storePolicies => Array[RUi.StoreOnChange(), RUi.StoreOnSave()],
+        onSave => Some((ctx, txt) ~> {
+          statusProp.set(ctx, `Saved README.md (${txt.length()} bytes)`)
+        }),
+      },
+    ),
+    second => RUi.Const(
+      RUi.Decorated{
+        key => Some("md-preview-card"),
+        decoration => RUi.Bound(
+          panelColorProp.map(context, "ed-md-dec", col ~>
+            (RUi.NestedDec(
+              Array[
+                RUi.Decoration::borderAll(
+                  1.0,
+                  .Color::rgbaInt(148, 163, 184, 110),
+                ),
+                RUi.BackgroundDec{color => col, optRadius => Some(RUi.Px(8.0))},
+              ],
+            ) : RUi.Decoration)
+          ),
+        ),
+        child => RUi.Const(
+          RUi.markdownView{
+            key => Some("md-preview"),
+            document => mdDoc,
+            onLinkClick => Some((ctx, url) ~> {
+              statusProp.set(ctx, `Clicked Markdown link: ${url}`);
+              ctx.update()
+            }),
+          },
+        ),
+      },
+    ),
+  };
+
+  appEditorPane = RUi.CodeEditor{
+    key => Some("app-code"),
+    document => appMainDoc,
+    showWhitespace => RUi.Bound(wsProp),
+    columnsLimit => RUi.Const(Some(80)),
+    storePolicies => Array[RUi.StoreOnChange(), RUi.StoreOnSave()],
+    onSave => Some((ctx, txt) ~> {
+      statusProp.set(ctx, `Saved src/app/Main.sk (${txt.length()} bytes)`)
+    }),
+  };
+
+  testEditorPane = RUi.CodeEditor{
+    key => Some("test-code"),
+    document => testMainDoc,
+    showWhitespace => RUi.Bound(wsProp),
+    columnsLimit => RUi.Const(Some(80)),
+    storePolicies => Array[RUi.StoreOnChange(), RUi.StoreOnSave()],
+    onSave => Some((ctx, txt) ~> {
+      statusProp.set(ctx, `Saved tests/Main.sk (${txt.length()} bytes)`)
+    }),
+  };
+
+  headerBar = RUi.Flex{
+    key => Some("ed-header"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+    gap => RUi.Const(14.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Text{
+            key => Some("ed-title"),
+            text => RUi.Const("RUi CodeEditor & Live Markdown"),
+            font => RUi.Const(
+              Some(
+                RUi.FontSpec{family => "bold", size => 18.0, msdfSize => 32.0},
+              ),
+            ),
+          },
+          RUi.Toggle{
+            key => Some("ed-ws-toggle"),
+            label => RUi.Const("Whitespace"),
+            kind => RUi.Const(RUi.CheckboxToggle()),
+            checked => RUi.Bound(wsProp),
+            checkedProp => Some(wsProp),
+          },
+          RUi.Toggle{
+            key => Some("ed-dark-toggle"),
+            label => RUi.Const("Dark"),
+            kind => RUi.Const(RUi.SwitchToggle()),
+            checked => RUi.Bound(darkProp),
+            checkedProp => Some(darkProp),
+          },
+        ],
+      ),
+    ),
+  };
+
+  editorTabs = RUi.tabs{
+    key => Some("ed-tabs"),
+    parentData => Some(RUi.FlexData{flex => 1}),
+    activeProp => tabsState.activeProp,
+    state => Some(tabsState),
+    tabs => Array[
+      RUi.TabSpec{
+        id => "readme",
+        label => "README.md",
+        pinned => true,
+        badge => Some(
+          RUi.BadgePill("LIVE", Some(.Color::rgbaInt(22, 163, 74, 255))),
+        ),
+        content => RUi.Const(mdSplitPane),
+      },
+      RUi.TabSpec{
+        id => "app-main",
+        label => "Main.sk",
+        discriminant => Some("src/app"),
+        closable => true,
+        badge => Some(
+          RUi.BadgePill("1 err", Some(.Color::rgbaInt(220, 38, 38, 255))),
+        ),
+        content => RUi.Const(appEditorPane),
+      },
+      RUi.TabSpec{
+        id => "test-main",
+        label => "Main.sk",
+        discriminant => Some("tests"),
+        closable => true,
+        badge => Some(RUi.BadgeDot(Some(.Color::rgbaInt(37, 99, 235, 255)))),
+        content => RUi.Const(testEditorPane),
+      },
+    ],
+  };
+
+  statusBar = RUi.Text{
+    key => Some("ed-status"),
+    text => RUi.Bound(statusProp),
+    font => RUi.Const(
+      Some(RUi.FontSpec{family => "sans", size => 12.0, msdfSize => 32.0}),
+    ),
+    color => RUi.Const(Some(.Color::rgbaInt(100, 116, 139))),
+  };
+
+  root = RUi.ThemeScope{
+    theme => RUi.Bound(themeProp),
+    child => RUi.Const(
+      RUi.Stack{
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Shape{
+                key => Some("ed-bg-shape"),
+                color => RUi.Bound(bgColorProp),
+              },
+              RUi.Padding{
+                key => Some("ed-pad"),
+                insets => RUi.Const(Geometry.Insets::all(14.0)),
+                child => RUi.Const(
+                  RUi.Flex{
+                    key => Some("ed-col"),
+                    direction => RUi.Const(Ui.VerticalAxis()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+                    gap => RUi.Const(10.0),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[headerBar, editorTabs, statusBar],
+                      ),
+                    ),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  fonts = makeFonts(context, "editor");
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+    makeSupport(),
+    "editor",
+    Some(lightTheme()),
+    Some(fonts),
+  )
+}
+
 @cpp_export("SKIP_RUiDemo_init")
 fun initApp(demoId: Int, width: Int, height: Int): App {
   pos = SKStore.newSkuiObstack();
@@ -1078,6 +1479,8 @@ fun initApp(demoId: Int, width: Int, height: Int): App {
     buildSurfacesDemo(context, width, height)
   } else if (demoId == demoControls) {
     buildControlsDemo(context, width, height)
+  } else if (demoId == demoEditor) {
+    buildEditorDemo(context, width, height)
   } else {
     buildShowcase(context, width, height)
   };
@@ -1233,13 +1636,23 @@ fun onKeyDown(
   | "Escape" -> RUi.KeyEscape()
   | "Backspace" -> RUi.KeyBackspace()
   | "Delete" -> RUi.KeyDelete()
+  | "Insert" -> RUi.KeyInsert()
+  | "PageUp" -> RUi.KeyPageUp()
+  | "PageDown" -> RUi.KeyPageDown()
   | "ArrowUp" -> RUi.KeyArrowUp()
   | "ArrowDown" -> RUi.KeyArrowDown()
   | "ArrowLeft" -> RUi.KeyArrowLeft()
   | "ArrowRight" -> RUi.KeyArrowRight()
   | "Home" -> RUi.KeyHome()
   | "End" -> RUi.KeyEnd()
-  | "KeyA" -> RUi.KeyChar('a')
+  | "F2" -> RUi.KeyF2()
+  | "F4" -> RUi.KeyF4()
+  | other if (other.startsWith("Key") && other.length() == 4) ->
+    c = other.chars().collect(Array)[3].uncapitalize();
+    RUi.KeyChar(c)
+  | other if (other.startsWith("Digit") && other.length() == 6) ->
+    c = other.chars().collect(Array)[5];
+    RUi.KeyChar(c)
   | other -> RUi.KeyNamed(other)
   };
   dispatchOne(

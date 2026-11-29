@@ -243,6 +243,23 @@ fun buildSubtreeGeometryDir(
             | _ -> Geometry.Offset::zero
             };
             (intersectClip(radius.get(context)), scrollDelta)
+          | CodeEditor{showOverviewScrollbar} ->
+            // Clip CodeLine children strictly to the editor's inner text area
+            // (excluding border and right overview scrollbar track).
+            ovW = if (showOverviewScrollbar.get(context)) 12.0 else 0.0;
+            ceRect = Geometry.Rect::fromOffsetSize(
+              Geometry.Offset(inp.absOffset.dx + 4.0, inp.absOffset.dy + 4.0),
+              Geometry.Size(
+                Math.max(0.0, res.size.width - 8.0 - ovW),
+                Math.max(0.0, res.size.height - 8.0),
+              ),
+            );
+            ceClip = ClipShape(ceRect, 4.0);
+            mergedClip = inp.optClip match {
+            | Some(parentClip) -> Some(parentClip.intersect(ceClip))
+            | None() -> Some(ceClip)
+            };
+            (mergedClip, Geometry.Offset::zero)
           | _ -> (inp.optClip, Geometry.Offset::zero)
           };
           childInputs = mutable Map<ElementId, ChildGeomInput>[];
