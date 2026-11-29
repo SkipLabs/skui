@@ -1,0 +1,1204 @@
+module RUiWasm;
+
+// ============================================================================
+// RUi JS / WASM Bridge — Typed JSON Codec (`Codec.sk`)
+//
+// Decodes declarative JS/JSON UI descriptions directly into native strongly-
+// typed `RUi.Node` trees with per-field `Const` / `Bound` reactivity,
+// per-child `ParentData` (`FlexData`, `StackData`), composable `Decoration`,
+// `Dim`, `TextLayout`, `Icons`, `Dialogs`, `Tabs`, `Tree`, `Table`, `Input`,
+// `CodeEditor`, `MarkdownView`, and JS `RenderableFn` components.
+// ============================================================================
+
+// Frozen handle to the bridge's reactive SKStore registries (safe to capture
+// inside `RUi.Component.render` lambdas).
+class DecodeContext(
+  scopes: ScopeStore,
+  handles: HandleStore,
+  pictures: PictureStore,
+  dialogs: RUi.DialogStore,
+)
+
+// ---- Low-level JSON helpers ----
+
+fun jsonAsString(v: JSON.Value, fallback: String = ""): String {
+  v match {
+  | JSON.String(s) -> s
+  | JSON.IntNumber(i) -> `${i}`
+  | JSON.FloatNumber(f) -> `${f}`
+  | JSON.Bool(b) -> if (b) "true" else "false"
+  | _ -> fallback
+  }
+}
+
+fun jsonAsBool(v: JSON.Value, fallback: Bool = false): Bool {
+  v match {
+  | JSON.Bool(b) -> b
+  | JSON.IntNumber(i) -> i != 0
+  | JSON.FloatNumber(f) -> f != 0.0
+  | _ -> fallback
+  }
+}
+
+fun jsonAsInt(v: JSON.Value, fallback: Int = 0): Int {
+  v match {
+  | JSON.IntNumber(i) -> i
+  | JSON.FloatNumber(f) -> f.toInt()
+  | JSON.String(s) -> s.toIntOption().default(fallback)
+  | _ -> fallback
+  }
+}
+
+fun jsonAsFloat(v: JSON.Value, fallback: Float = 0.0): Float {
+  v match {
+  | JSON.FloatNumber(f) -> f
+  | JSON.IntNumber(i) -> i.toFloat()
+  | JSON.String(s) -> s.toFloatOption().default(fallback)
+  | _ -> fallback
+  }
+}
+
+fun jsonAsOptObject(v: JSON.Value): ?JSON.Object {
+  v match {
+  | o @ JSON.Object _ -> Some(o)
+  | _ -> None()
+  }
+}
+
+fun jsonAsArray(v: JSON.Value): Array<JSON.Value> {
+  v match {
+  | JSON.Array(vec) -> vec.toArray()
+  | _ -> Array[]
+  }
+}
+
+fun optOr<T>(a: ?T, b: () -> ?T): ?T {
+  a match {
+  | Some _ -> a
+  | None() -> b()
+  }
+}
+
+fun objGet(o: JSON.Object, key: String): ?JSON.Value {
+  o.maybeGet(key) match {
+  | Some(JSON.Null()) -> None()
+  | other -> other
+  }
+}
+
+// Extracts `{type: "prop", fields: {scope/path, name}}` if `v` is a prop ref.
+fun decodePropRef(v: JSON.Value): ?PropKey {
+  v match {
+  | o @ JSON.Object _ ->
+    o.maybeGetString("type") match {
+    | Some("prop") ->
+      objGet(o, "fields").flatMap(jsonAsOptObject).flatMap(f -> {
+        name = f.maybeGetString("name");
+        scope = optOr(f.maybeGetString("scope"), () ->
+          f.maybeGetString("path")
+        ).default("root");
+        name.map(n -> PropKey(scope, n))
+      })
+    | _ -> None()
+    }
+  | _ -> None()
+  }
+}
+
+// Extracts `{type: "function", fields: {scope/path, id}}` if `v` is a JS fn ref.
+fun decodeFnRef(v: JSON.Value): ?(String, Int) {
+  v match {
+  | o @ JSON.Object _ ->
+    o.maybeGetString("type") match {
+    | Some("function") ->
+      objGet(o, "fields").flatMap(jsonAsOptObject).flatMap(f -> {
+        scope = optOr(f.maybeGetString("scope"), () ->
+          f.maybeGetString("path")
+        ).default("root");
+        objGet(f, "id").map(idv -> (scope, jsonAsInt(idv)))
+      })
+    | _ -> None()
+    }
+  | _ -> None()
+  }
+}
+
+// Extracts `{type: "renderable", fields: {scope/path, id}}` if `v` is a JS
+// component function ref.
+fun decodeRenderableRef(v: JSON.Value): ?(String, Int) {
+  v match {
+  | o @ JSON.Object _ ->
+    o.maybeGetString("type") match {
+    | Some("renderable") ->
+      objGet(o, "fields").flatMap(jsonAsOptObject).flatMap(f -> {
+        scope = optOr(f.maybeGetString("scope"), () ->
+          f.maybeGetString("path")
+        ).default("root");
+        objGet(f, "id").map(idv -> (scope, jsonAsInt(idv)))
+      })
+    | _ -> None()
+    }
+  | _ -> None()
+  }
+}
+
+// Decodes a field that may be either a constant JSON value or a reactive
+// `{type: "prop", ...}` reference into `RUi.Value<T>`.
+fun decodeValue<T: frozen>(
+  dctx: DecodeContext,
+  optRaw: ?JSON.Value,
+  defaultVal: T,
+  decode: JSON.Value ~> T,
+): RUi.Value<T> {
+  optRaw match {
+  | None() -> RUi.Const(defaultVal)
+  | Some(raw) ->
+    decodePropRef(raw) match {
+    | Some(pk) ->
+      RUi.Bound(dctx.scopes.typedReadProp(pk.scope, pk.name, decode))
+    | None() -> RUi.Const(decode(raw))
+    }
+  }
+}
+
+// ---- Value decoders (Color, Insets, Dim, Decoration, Font, Alignment, etc.) ----
+
+fun decodeColor(v: JSON.Value): .Color {
+  v match {
+  | JSON.String(s) -> RUi.parseColor(s).default(Colors.black())
+  | o @ JSON.Object _ ->
+    r = jsonAsFloat(objGet(o, "r").default(JSON.FloatNumber(0.0)));
+    g = jsonAsFloat(objGet(o, "g").default(JSON.FloatNumber(0.0)));
+    b = jsonAsFloat(objGet(o, "b").default(JSON.FloatNumber(0.0)));
+    a = jsonAsFloat(objGet(o, "a").default(JSON.FloatNumber(1.0)));
+    if (r > 1.0 || g > 1.0 || b > 1.0 || a > 1.0) {
+      .Color::rgbaInt(
+        r.toInt(),
+        g.toInt(),
+        b.toInt(),
+        if (a <= 1.0) (a * 255.0).toInt() else a.toInt(),
+      )
+    } else {
+      .Color::rgbaInt(
+        (r * 255.0).toInt(),
+        (g * 255.0).toInt(),
+        (b * 255.0).toInt(),
+        (a * 255.0).toInt(),
+      )
+    }
+  | _ -> Colors.black()
+  }
+}
+
+fun decodeOptColor(v: JSON.Value): ?.Color {
+  v match {
+  | JSON.Null() -> None()
+  | _ -> Some(decodeColor(v))
+  }
+}
+
+fun decodeDim(v: JSON.Value): RUi.Dim {
+  v match {
+  | JSON.IntNumber(i) -> RUi.Px(i.toFloat())
+  | JSON.FloatNumber(f) -> RUi.Px(f)
+  | JSON.String(s) -> RUi.Dim::parse(s).default(RUi.Px(0.0))
+  | _ -> RUi.Px(0.0)
+  }
+}
+
+fun decodeInsets(v: JSON.Value): Geometry.Insets {
+  v match {
+  | JSON.IntNumber(i) -> Geometry.Insets::all(i.toFloat())
+  | JSON.FloatNumber(f) -> Geometry.Insets::all(f)
+  | o @ JSON.Object _ ->
+    if (objGet(o, "all").isSome()) {
+      Geometry.Insets::all(jsonAsFloat(objGet(o, "all").fromSome()))
+    } else {
+      h = objGet(o, "horizontal").map(x -> jsonAsFloat(x));
+      vv = objGet(o, "vertical").map(x -> jsonAsFloat(x));
+      l = optOr(objGet(o, "left").map(x -> jsonAsFloat(x)), () -> h).default(
+        0.0,
+      );
+      r = optOr(objGet(o, "right").map(x -> jsonAsFloat(x)), () -> h).default(
+        0.0,
+      );
+      t = optOr(objGet(o, "top").map(x -> jsonAsFloat(x)), () -> vv).default(
+        0.0,
+      );
+      b = optOr(objGet(o, "bottom").map(x -> jsonAsFloat(x)), () -> vv).default(
+        0.0,
+      );
+      Geometry.Insets::fromLTRB(l, t, r, b)
+    }
+  | _ -> Geometry.Insets::zero()
+  }
+}
+
+fun decodeFontSpec(v: JSON.Value): ?RUi.FontSpec {
+  v match {
+  | o @ JSON.Object _ ->
+    family = o.maybeGetString("family").default("sans");
+    size = objGet(o, "size").map(x -> jsonAsFloat(x, 14.0)).default(14.0);
+    msdfSize = objGet(o, "msdfSize")
+      .map(x -> jsonAsFloat(x, 32.0))
+      .default(32.0);
+    Some(RUi.FontSpec{family, size, msdfSize})
+  | _ -> None()
+  }
+}
+
+fun decodeMainAlign(v: JSON.Value): RUi.MainAxisAlignment {
+  v match {
+  | JSON.String("end")
+  | JSON.IntNumber(1) ->
+    RUi.MainEnd()
+  | JSON.String("center")
+  | JSON.IntNumber(2) ->
+    RUi.MainCenter()
+  | JSON.String("space-between")
+  | JSON.IntNumber(3) ->
+    RUi.MainSpaceBetween()
+  | JSON.String("space-around")
+  | JSON.IntNumber(4) ->
+    RUi.MainSpaceAround()
+  | JSON.String("space-evenly")
+  | JSON.IntNumber(5) ->
+    RUi.MainSpaceEvenly()
+  | _ -> RUi.MainStart()
+  }
+}
+
+fun decodeCrossAlign(v: JSON.Value): RUi.CrossAxisAlignment {
+  v match {
+  | JSON.String("end")
+  | JSON.IntNumber(1) ->
+    RUi.CrossEnd()
+  | JSON.String("center")
+  | JSON.IntNumber(2) ->
+    RUi.CrossCenter()
+  | JSON.String("stretch")
+  | JSON.IntNumber(3) ->
+    RUi.CrossStretch()
+  | _ -> RUi.CrossStart()
+  }
+}
+
+fun decodeStackFit(v: JSON.Value): RUi.StackFit {
+  v match {
+  | JSON.String("expand")
+  | JSON.IntNumber(1) ->
+    RUi.StackExpand()
+  | JSON.String("passthrough")
+  | JSON.IntNumber(2) ->
+    RUi.StackPassthrough()
+  | _ -> RUi.StackLoose()
+  }
+}
+
+fun decodeButtonKind(v: JSON.Value): RUi.ButtonKind {
+  v match {
+  | JSON.String("primary")
+  | JSON.IntNumber(1) ->
+    RUi.PrimaryButton()
+  | JSON.String("accent")
+  | JSON.IntNumber(2) ->
+    RUi.AccentButton()
+  | JSON.String("warn")
+  | JSON.IntNumber(3) ->
+    RUi.WarnButton()
+  | JSON.String("subtle")
+  | JSON.IntNumber(4) ->
+    RUi.SubtleButton()
+  | _ -> RUi.StandardButton()
+  }
+}
+
+fun decodeButtonMode(v: JSON.Value): RUi.ButtonMode {
+  v match {
+  | JSON.String("stroked")
+  | JSON.IntNumber(1) ->
+    RUi.StrokedButtonMode()
+  | JSON.String("raised")
+  | JSON.IntNumber(2) ->
+    RUi.RaisedButtonMode()
+  | JSON.String("flat")
+  | JSON.IntNumber(3) ->
+    RUi.FlatButtonMode()
+  | JSON.String("icon")
+  | JSON.IntNumber(4) ->
+    RUi.IconButtonMode(false)
+  | JSON.String("mini-icon")
+  | JSON.IntNumber(5) ->
+    RUi.IconButtonMode(true)
+  | JSON.String("fab")
+  | JSON.IntNumber(6) ->
+    RUi.FabButtonMode(false)
+  | JSON.String("mini-fab")
+  | JSON.IntNumber(7) ->
+    RUi.FabButtonMode(true)
+  | _ -> RUi.BasicButtonMode()
+  }
+}
+
+fun decodeToggleKind(v: JSON.Value): RUi.ToggleKind {
+  v match {
+  | JSON.String("checkbox")
+  | JSON.IntNumber(1) ->
+    RUi.CheckboxToggle()
+  | JSON.String("radio")
+  | JSON.IntNumber(2) ->
+    RUi.RadioToggle()
+  | _ -> RUi.SwitchToggle()
+  }
+}
+
+fun decodeInputKind(v: JSON.Value): RUi.InputKind {
+  v match {
+  | JSON.String("password") -> RUi.PasswordInputKind()
+  | JSON.String("ascii") -> RUi.AsciiInputKind()
+  | JSON.String("integer") -> RUi.IntegerInputKind()
+  | JSON.String("real") -> RUi.RealInputKind()
+  | JSON.String("hex") -> RUi.HexInputKind()
+  | JSON.String("octal") -> RUi.OctalInputKind()
+  | JSON.String("binary") -> RUi.BinaryInputKind()
+  | o @ JSON.Object _ ->
+    o.maybeGetString("kind").default("text") match {
+    | "integer" ->
+      RUi.IntegerInputKind(
+        objGet(o, "min").map(x -> jsonAsInt(x)),
+        objGet(o, "max").map(x -> jsonAsInt(x)),
+      )
+    | "real" -> RUi.RealInputKind()
+    | "pattern" ->
+      RUi.PatternInputKind(o.maybeGetString("pattern").default(".*"))
+    | "password" -> RUi.PasswordInputKind()
+    | _ -> RUi.TextInputKind()
+    }
+  | _ -> RUi.TextInputKind()
+  }
+}
+
+fun decodeSeparation(v: JSON.Value): RUi.Separation {
+  v match {
+  | JSON.FloatNumber(r) -> RUi.Percent(r)
+  | JSON.IntNumber(px) -> RUi.FromStart(px.toFloat())
+  | o @ JSON.Object _ ->
+    val = objGet(o, "value").map(x -> jsonAsFloat(x, 0.5)).default(0.5);
+    o.maybeGetString("type").default("percent") match {
+    | "from-start" | "start" -> RUi.FromStart(val)
+    | "from-end" | "end" -> RUi.FromEnd(val)
+    | _ -> RUi.Percent(val)
+    }
+  | _ -> RUi.Percent(0.5)
+  }
+}
+
+fun decodeDecoration(v: JSON.Value): RUi.Decoration {
+  v match {
+  | o @ JSON.Object _ ->
+    t = o.maybeGetString("type").default("background");
+    fields = objGet(o, "fields").flatMap(jsonAsOptObject).default(o);
+    t match {
+    | "padding" ->
+      RUi.PaddingDec(
+        decodeInsets(objGet(fields, "insets").default(JSON.Null())),
+      )
+    | "border" | "border-line" ->
+      RUi.BorderLineDec{
+        insets => decodeInsets(
+          objGet(fields, "insets").default(JSON.IntNumber(1)),
+        ),
+        color => decodeColor(
+          objGet(fields, "color").default(JSON.String("#cbd5e1")),
+        ),
+      }
+    | "shadow" ->
+      RUi.ShadowDec{
+        blurRadius => objGet(fields, "blur")
+          .map(x -> jsonAsFloat(x, 8.0))
+          .default(8.0),
+        color => decodeColor(
+          objGet(fields, "color").default(JSON.String("rgba(0,0,0,0.2)")),
+        ),
+        padding => decodeInsets(objGet(fields, "padding").default(JSON.Null())),
+        optFill => objGet(fields, "fill").map(decodeColor),
+        optCornerRadius => objGet(fields, "radius").map(decodeDim),
+        spread => objGet(fields, "spread")
+          .map(x -> jsonAsFloat(x, 0.0))
+          .default(0.0),
+        clip => objGet(fields, "clip").map(x -> jsonAsBool(x)).default(false),
+      }
+    | "nested" ->
+      items = jsonAsArray(
+        objGet(fields, "decorations").default(JSON.Null()),
+      ).map(decodeDecoration);
+      RUi.NestedDec(items)
+    | _ ->
+      RUi.BackgroundDec{
+        color => decodeColor(
+          objGet(fields, "color").default(JSON.String("#ffffff")),
+        ),
+        padding => decodeInsets(objGet(fields, "padding").default(JSON.Null())),
+        optRadius => objGet(fields, "radius").map(decodeDim),
+      }
+    }
+  | _ -> RUi.PaddingDec(Geometry.Insets::zero())
+  }
+}
+
+fun decodeParentData(optRaw: ?JSON.Value): ?RUi.ParentData {
+  optRaw.flatMap(jsonAsOptObject).flatMap(o -> {
+    if (objGet(o, "flex").isSome() || objGet(o, "fitloose").isSome()) {
+      flex = objGet(o, "flex").map(x -> jsonAsInt(x, 0)).default(0);
+      loose = objGet(o, "fitloose")
+        .map(x -> jsonAsBool(x, false))
+        .default(false);
+      Some(
+        (RUi.FlexData{
+          flex,
+          fit => if (loose) RUi.FlexLoose() else RUi.FlexTight(),
+        } : RUi.ParentData),
+      )
+    } else if (
+      objGet(o, "left").isSome() ||
+      objGet(o, "top").isSome() ||
+      objGet(o, "right").isSome() ||
+      objGet(o, "bottom").isSome() ||
+      objGet(o, "opaque").isSome()
+    ) {
+      Some(
+        (RUi.StackData{
+          left => objGet(o, "left").map(x -> jsonAsFloat(x)),
+          top => objGet(o, "top").map(x -> jsonAsFloat(x)),
+          right => objGet(o, "right").map(x -> jsonAsFloat(x)),
+          bottom => objGet(o, "bottom").map(x -> jsonAsFloat(x)),
+          opaque => objGet(o, "opaque").map(x -> jsonAsBool(x)).default(false),
+        } : RUi.ParentData),
+      )
+    } else {
+      None()
+    }
+  })
+}
+
+fun decodeBadge(optRaw: ?JSON.Value): ?RUi.BadgeSpec {
+  optRaw.flatMap(jsonAsOptObject).map(o -> {
+    objGet(o, "text") match {
+    | Some(tv) ->
+      RUi.BadgePill(
+        jsonAsString(tv),
+        objGet(o, "color").map(decodeColor),
+        objGet(o, "textColor").map(decodeColor),
+        objGet(o, "maxChars").map(x -> jsonAsInt(x)),
+      )
+    | None() -> RUi.BadgeDot(objGet(o, "color").map(decodeColor))
+    }
+  })
+}
+
+// ---- Dialog decoder ----
+
+fun decodeDialogSpec(dctx: DecodeContext, raw: JSON.Value): ?RUi.DialogSpec {
+  jsonAsOptObject(raw).map(o -> {
+    fields = objGet(o, "fields").flatMap(jsonAsOptObject).default(o);
+    kind = o.maybeGetString("type").default("alert");
+    id = fields.maybeGetString("id").default("js-dialog");
+    title = fields.maybeGetString("title").default("");
+    kind match {
+    | "question" ->
+      msg = fields.maybeGetString("message").default("");
+      onAnswer = objGet(fields, "onAnswer").flatMap(decodeFnRef).map(ref -> {
+        (s, fid) = ref;
+        (ctx: mutable SKStore.Context, ans: RUi.DialogAnswer) ~> {
+          ansStr = ans match {
+          | RUi.DialogConfirmed() -> "confirmed"
+          | RUi.DialogDismissed() -> "dismissed"
+          | RUi.DialogNeutral() -> "neutral"
+          };
+          _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.String(ansStr)])
+        }
+      });
+      RUi.QuestionDialog{id, title, message => msg, onAnswer}
+    | "input" ->
+      label = fields.maybeGetString("label").default("");
+      initialText = fields.maybeGetString("initialText").default("");
+      placeholder = fields.maybeGetString("placeholder").default("");
+      onSubmit = objGet(fields, "onSubmit").flatMap(decodeFnRef).map(ref -> {
+        (s, fid) = ref;
+        (ctx: mutable SKStore.Context, txt: String) ~> {
+          _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.String(txt)])
+        }
+      });
+      RUi.InputDialogSpec{id, title, label, initialText, placeholder, onSubmit}
+    | _ ->
+      msg = fields.maybeGetString("message").default("");
+      okLabel = fields.maybeGetString("okLabel").default("OK");
+      onDismiss = objGet(fields, "onDismiss").flatMap(decodeFnRef).map(ref -> {
+        (s, fid) = ref;
+        (ctx: mutable SKStore.Context) ~> {
+          _ = dctx.handles.invoke(ctx, s, fid, Array[])
+        }
+      });
+      RUi.AlertDialog{id, title, message => msg, okLabel, onDismiss}
+    }
+  })
+}
+
+// ---- Node & RenderableFn decoder ----
+
+// Empty placeholder node (zero-size transparent shape).
+fun emptyNode(): RUi.Node {
+  RUi.Shape{color => RUi.Const(Colors.transparent())}
+}
+
+// Builds a reactive `RUi.Component` around a JS component function
+// (`{type: "renderable", fields: {scope, id}}`). Each component instance gets
+// a deterministic child scope derived from its key/handle so its local props
+// live in SKStore and only re-render when the props it reads change!
+fun decodeRenderableComponent(
+  dctx: DecodeContext,
+  scope: String,
+  handleId: Int,
+  key: ?String,
+  parentData: ?RUi.ParentData,
+  instanceTag: String,
+): RUi.Node {
+  childScope = `${scope}/${instanceTag}#${handleId}`;
+  RUi.Component{
+    key => Some(key.default(`rf-${instanceTag}-${handleId}`)),
+    parentData,
+    render => ctx ~> {
+      res = dctx.handles.get(ctx, scope, handleId).flatMap(h ->
+        h.apply(Array[JSON.String(childScope)])
+      );
+      res match {
+      | Some(json) -> decodeNode(dctx, json, childScope)
+      | None() -> emptyNode()
+      }
+    },
+  }
+}
+
+fun decodeChildrenList(
+  dctx: DecodeContext,
+  optRaw: ?JSON.Value,
+  defaultScope: String,
+): RUi.Value<RUi.NodeList> {
+  optRaw match {
+  | None() -> RUi.Const(RUi.NodeList::fromArray(Array[]))
+  | Some(raw) ->
+    decodePropRef(raw) match {
+    | Some(pk) ->
+      RUi.Bound(
+        dctx.scopes.typedReadProp(pk.scope, pk.name, v ~>
+          RUi.NodeList::fromArray(
+            jsonAsArray(v).mapWithIndex((idx, item) ->
+              decodeNode(dctx, item, `${defaultScope}[${idx}]`)
+            ),
+          )
+        ),
+      )
+    | None() ->
+      items = jsonAsArray(raw).mapWithIndex((idx, item) ->
+        decodeNode(dctx, item, `${defaultScope}[${idx}]`)
+      );
+      RUi.Const(RUi.NodeList::fromArray(items))
+    }
+  }
+}
+
+fun decodeChildNode(
+  dctx: DecodeContext,
+  optRaw: ?JSON.Value,
+  defaultScope: String,
+): RUi.Value<RUi.Node> {
+  optRaw match {
+  | None() -> RUi.Const(emptyNode())
+  | Some(raw) ->
+    decodePropRef(raw) match {
+    | Some(pk) ->
+      RUi.Bound(
+        dctx.scopes.typedReadProp(pk.scope, pk.name, v ~>
+          decodeNode(dctx, v, defaultScope)
+        ),
+      )
+    | None() -> RUi.Const(decodeNode(dctx, raw, defaultScope))
+    }
+  }
+}
+
+// Decodes a declarative JSON description into a strongly-typed `RUi.Node`.
+fun decodeNode(
+  dctx: DecodeContext,
+  raw: JSON.Value,
+  scopeHint: String = "root",
+): RUi.Node {
+  // Support reactive prop holding a node directly.
+  decodePropRef(raw) match {
+  | Some(pk) ->
+    return RUi.Component{
+      key => Some(`prop-node-${pk.scope}-${pk.name}`),
+      render => ctx ~> {
+        v = dctx.scopes.get(ctx, pk.scope, pk.name);
+        decodeNode(dctx, v, `${scopeHint}/${pk.name}`)
+      },
+    }
+  | None() -> void
+  };
+  // Support JS component (`RenderableElement`) directly.
+  decodeRenderableRef(raw) match {
+  | Some((s, id)) ->
+    return decodeRenderableComponent(dctx, s, id, None(), None(), scopeHint)
+  | None() -> void
+  };
+
+  jsonAsOptObject(raw) match {
+  | None() ->
+    raw match {
+    | JSON.String(s) -> RUi.Text{text => RUi.Const(s)}
+    | _ -> emptyNode()
+    }
+  | Some(o) ->
+    kind = o.maybeGetString("type").default("empty");
+    fields = objGet(o, "fields").flatMap(jsonAsOptObject).default(o);
+    key = fields.maybeGetString("key");
+    parentData = decodeParentData(objGet(fields, "configuration"));
+
+    kind match {
+    | "renderable" ->
+      scope = optOr(fields.maybeGetString("scope"), () ->
+        fields.maybeGetString("path")
+      ).default(scopeHint);
+      id = objGet(fields, "id").map(x -> jsonAsInt(x)).default(0);
+      decodeRenderableComponent(dctx, scope, id, key, parentData, scopeHint)
+
+    | "text" ->
+      RUi.Text{
+        key,
+        parentData,
+        text => decodeValue(dctx, objGet(fields, "text"), "", x ~>
+          jsonAsString(x)
+        ),
+        font => decodeValue(
+          dctx,
+          objGet(fields, "font"),
+          None(),
+          decodeFontSpec,
+        ),
+        color => decodeValue(
+          dctx,
+          objGet(fields, "color"),
+          None(),
+          decodeOptColor,
+        ),
+      }
+
+    | "label" ->
+      RUi.Label{
+        key,
+        parentData,
+        text => decodeValue(dctx, objGet(fields, "text"), "", x ~>
+          jsonAsString(x)
+        ),
+        font => decodeValue(
+          dctx,
+          objGet(fields, "font"),
+          None(),
+          decodeFontSpec,
+        ),
+        color => decodeValue(
+          dctx,
+          objGet(fields, "color"),
+          None(),
+          decodeOptColor,
+        ),
+      }
+
+    | "shape" ->
+      radius = objGet(fields, "radius")
+        .map(x -> jsonAsFloat(x, 0.0))
+        .default(0.0);
+      sk: RUi.ShapeKind = if (radius > 0.0) {
+        RUi.RoundedRectShape(radius)
+      } else {
+        RUi.RectShape()
+      };
+      w = objGet(fields, "width").map(x -> jsonAsFloat(x, 0.0)).default(0.0);
+      h = objGet(fields, "height").map(x -> jsonAsFloat(x, 0.0)).default(0.0);
+      RUi.Shape{
+        key,
+        parentData,
+        kind => RUi.Const(sk),
+        color => decodeValue(
+          dctx,
+          objGet(fields, "color"),
+          Colors.transparent(),
+          decodeColor,
+        ),
+        preferredSize => RUi.Const(Geometry.Size(w, h)),
+      }
+
+    | "padding" ->
+      RUi.Padding{
+        key,
+        parentData,
+        insets => decodeValue(
+          dctx,
+          objGet(fields, "insets"),
+          Geometry.Insets::zero(),
+          decodeInsets,
+        ),
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/pad`,
+        ),
+      }
+
+    | "decorated" ->
+      RUi.Decorated{
+        key,
+        parentData,
+        decoration => decodeValue(
+          dctx,
+          objGet(fields, "decoration"),
+          RUi.PaddingDec(Geometry.Insets::zero()),
+          decodeDecoration,
+        ),
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/dec`,
+        ),
+      }
+
+    | "constrained" ->
+      minW = objGet(fields, "minWidth")
+        .map(x -> jsonAsFloat(x, 0.0))
+        .default(0.0);
+      maxW = objGet(fields, "maxWidth")
+        .map(x -> jsonAsFloat(x, Float::inf))
+        .default(Float::inf);
+      minH = objGet(fields, "minHeight")
+        .map(x -> jsonAsFloat(x, 0.0))
+        .default(0.0);
+      maxH = objGet(fields, "maxHeight")
+        .map(x -> jsonAsFloat(x, Float::inf))
+        .default(Float::inf);
+      enforced = objGet(fields, "enforced")
+        .map(x -> jsonAsBool(x))
+        .default(false);
+      RUi.Constrained{
+        key,
+        parentData,
+        constraints => RUi.Const(RUi.BoxConstraints(minW, maxW, minH, maxH)),
+        enforced => RUi.Const(enforced),
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/con`,
+        ),
+      }
+
+    | "center" ->
+      RUi.Align{
+        key,
+        parentData,
+        alignment => RUi.Const(RUi.Alignment::center),
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/ctr`,
+        ),
+      }
+
+    | "aspect-ratio" ->
+      RUi.AspectRatio{
+        key,
+        parentData,
+        ratio => decodeValue(dctx, objGet(fields, "ratio"), 1.0, x ~>
+          jsonAsFloat(x, 1.0)
+        ),
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/ar`,
+        ),
+      }
+
+    | "flex" ->
+      vert = objGet(fields, "vertical").map(x -> jsonAsBool(x)).default(false);
+      axis: Ui.Axis = if (vert) Ui.VerticalAxis() else Ui.HorizontalAxis();
+      RUi.Flex{
+        key,
+        parentData,
+        direction => RUi.Const(axis),
+        mainAxisAlignment => decodeValue(
+          dctx,
+          optOr(objGet(fields, "main-alignment"), () ->
+            objGet(fields, "mainAlignment")
+          ),
+          RUi.MainStart(),
+          decodeMainAlign,
+        ),
+        crossAxisAlignment => decodeValue(
+          dctx,
+          optOr(objGet(fields, "cross-alignment"), () ->
+            objGet(fields, "crossAlignment")
+          ),
+          RUi.CrossStart(),
+          decodeCrossAlign,
+        ),
+        gap => decodeValue(dctx, objGet(fields, "gap"), 0.0, x ~>
+          jsonAsFloat(x, 0.0)
+        ),
+        items => decodeChildrenList(
+          dctx,
+          objGet(fields, "children"),
+          `${scopeHint}/flex`,
+        ),
+      }
+
+    | "wrap" ->
+      vert = objGet(fields, "vertical").map(x -> jsonAsBool(x)).default(false);
+      axis: Ui.Axis = if (vert) Ui.VerticalAxis() else Ui.HorizontalAxis();
+      RUi.Wrap{
+        key,
+        parentData,
+        direction => RUi.Const(axis),
+        spacing => decodeValue(dctx, objGet(fields, "spacing"), 0.0, x ~>
+          jsonAsFloat(x, 0.0)
+        ),
+        runSpacing => decodeValue(dctx, objGet(fields, "runSpacing"), 0.0, x ~>
+          jsonAsFloat(x, 0.0)
+        ),
+        items => decodeChildrenList(
+          dctx,
+          objGet(fields, "children"),
+          `${scopeHint}/wrap`,
+        ),
+      }
+
+    | "stack" ->
+      RUi.Stack{
+        key,
+        parentData,
+        fit => decodeValue(
+          dctx,
+          objGet(fields, "fit"),
+          RUi.StackLoose(),
+          decodeStackFit,
+        ),
+        items => decodeChildrenList(
+          dctx,
+          objGet(fields, "children"),
+          `${scopeHint}/stack`,
+        ),
+      }
+
+    | "scroll" ->
+      vert = objGet(fields, "vertical")
+        .map(x -> jsonAsBool(x, true))
+        .default(true);
+      axis: Ui.Axis = if (vert) Ui.VerticalAxis() else Ui.HorizontalAxis();
+      RUi.Scroll{
+        key,
+        parentData,
+        axis => RUi.Const(axis),
+        radius => decodeValue(dctx, objGet(fields, "radius"), 0.0, x ~>
+          jsonAsFloat(x, 0.0)
+        ),
+        negative => decodeValue(dctx, objGet(fields, "negative"), false, x ~>
+          jsonAsBool(x, false)
+        ),
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/scr`,
+        ),
+      }
+
+    | "clip" ->
+      RUi.Clip{
+        key,
+        parentData,
+        radius => decodeValue(dctx, objGet(fields, "radius"), 0.0, x ~>
+          jsonAsFloat(x, 0.0)
+        ),
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/clip`,
+        ),
+      }
+
+    | "boundary" ->
+      RUi.Boundary{
+        key,
+        parentData,
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/bnd`,
+        ),
+      }
+
+    | "split" ->
+      vert = objGet(fields, "vertical").map(x -> jsonAsBool(x)).default(false);
+      axis: Ui.Axis = if (vert) Ui.VerticalAxis() else Ui.HorizontalAxis();
+      onSepChange = objGet(fields, "onChange").flatMap(decodeFnRef).map(ref -> {
+        (s, fid) = ref;
+        (ctx: mutable SKStore.Context, sep: RUi.Separation) ~> {
+          v: JSON.Value = sep match {
+          | RUi.Percent(r) -> JSON.FloatNumber(r)
+          | RUi.FromStart(px) -> JSON.FloatNumber(px)
+          | RUi.FromEnd(px) -> JSON.FloatNumber(px)
+          };
+          _ = dctx.handles.invoke(ctx, s, fid, Array[v])
+        }
+      });
+      RUi.Split{
+        key,
+        parentData,
+        axis => RUi.Const(axis),
+        separation => decodeValue(
+          dctx,
+          objGet(fields, "separation"),
+          RUi.Percent(0.5),
+          decodeSeparation,
+        ),
+        onSeparationChange => onSepChange,
+        first => decodeChildNode(
+          dctx,
+          objGet(fields, "first"),
+          `${scopeHint}/sp1`,
+        ),
+        second => decodeChildNode(
+          dctx,
+          objGet(fields, "second"),
+          `${scopeHint}/sp2`,
+        ),
+      }
+
+    | "button" ->
+      onPress = optOr(objGet(fields, "onPress"), () -> objGet(fields, "onfire"))
+        .flatMap(decodeFnRef)
+        .map(ref -> {
+          (s, fid) = ref;
+          (ctx: mutable SKStore.Context) ~> {
+            _ = dctx.handles.invoke(ctx, s, fid, Array[])
+          }
+        });
+      onClickCount = objGet(fields, "onClickCount")
+        .flatMap(decodeFnRef)
+        .map(ref -> {
+          (s, fid) = ref;
+          (ctx: mutable SKStore.Context, count: Int) ~> {
+            _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.IntNumber(count)])
+          }
+        });
+      RUi.Button{
+        key,
+        parentData,
+        text => decodeValue(dctx, objGet(fields, "text"), "", x ~>
+          jsonAsString(x)
+        ),
+        kind => decodeValue(
+          dctx,
+          objGet(fields, "kind"),
+          RUi.StandardButton(),
+          decodeButtonKind,
+        ),
+        mode => decodeValue(
+          dctx,
+          objGet(fields, "mode"),
+          RUi.BasicButtonMode(),
+          decodeButtonMode,
+        ),
+        enabled => decodeValue(dctx, objGet(fields, "enabled"), true, x ~>
+          jsonAsBool(x, true)
+        ),
+        onPress,
+        onClickCount,
+      }
+
+    | "toggle" ->
+      checkedRaw = objGet(fields, "checked");
+      checkedPropRef = checkedRaw.flatMap(decodePropRef);
+      onChangeFn = objGet(fields, "onChange").flatMap(decodeFnRef);
+      onChange: ?((mutable SKStore.Context, Bool) ~> void) = (
+        checkedPropRef,
+        onChangeFn,
+      ) match {
+      | (None(), None()) -> None()
+      | _ ->
+        Some((ctx, next) ~> {
+          checkedPropRef.each(pk ->
+            dctx.scopes.set(ctx, pk.scope, pk.name, JSON.Bool(next))
+          );
+          onChangeFn.each(ref -> {
+            (s, fid) = ref;
+            _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.Bool(next)])
+          })
+        })
+      };
+      RUi.Toggle{
+        key,
+        parentData,
+        label => decodeValue(dctx, objGet(fields, "label"), "", x ~>
+          jsonAsString(x)
+        ),
+        kind => decodeValue(
+          dctx,
+          objGet(fields, "kind"),
+          RUi.SwitchToggle(),
+          decodeToggleKind,
+        ),
+        checked => decodeValue(dctx, checkedRaw, false, x ~>
+          jsonAsBool(x, false)
+        ),
+        enabled => decodeValue(dctx, objGet(fields, "enabled"), true, x ~>
+          jsonAsBool(x, true)
+        ),
+        onChange,
+      }
+
+    | "slider" ->
+      valRaw = objGet(fields, "value");
+      valPropRef = valRaw.flatMap(decodePropRef);
+      onChangeFn = objGet(fields, "onChange").flatMap(decodeFnRef);
+      onChange: ?((mutable SKStore.Context, Float) ~> void) = (
+        valPropRef,
+        onChangeFn,
+      ) match {
+      | (None(), None()) -> None()
+      | _ ->
+        Some((ctx, next) ~> {
+          valPropRef.each(pk ->
+            dctx.scopes.set(ctx, pk.scope, pk.name, JSON.FloatNumber(next))
+          );
+          onChangeFn.each(ref -> {
+            (s, fid) = ref;
+            _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.FloatNumber(next)])
+          })
+        })
+      };
+      RUi.Slider{
+        key,
+        parentData,
+        value => decodeValue(dctx, valRaw, 0.0, x ~> jsonAsFloat(x, 0.0)),
+        min => decodeValue(dctx, objGet(fields, "min"), 0.0, x ~>
+          jsonAsFloat(x, 0.0)
+        ),
+        max => decodeValue(dctx, objGet(fields, "max"), 100.0, x ~>
+          jsonAsFloat(x, 100.0)
+        ),
+        labeled => decodeValue(dctx, objGet(fields, "labeled"), false, x ~>
+          jsonAsBool(x, false)
+        ),
+        enabled => decodeValue(dctx, objGet(fields, "enabled"), true, x ~>
+          jsonAsBool(x, true)
+        ),
+        onChange,
+      }
+
+    | "input" ->
+      valRaw = optOr(objGet(fields, "text"), () -> objGet(fields, "value"));
+      valPropRef = valRaw.flatMap(decodePropRef);
+      onChangeFn = objGet(fields, "onChange").flatMap(decodeFnRef);
+      onChange: ?((mutable SKStore.Context, String) ~> void) = (
+        valPropRef,
+        onChangeFn,
+      ) match {
+      | (None(), None()) -> None()
+      | _ ->
+        Some((ctx, next) ~> {
+          valPropRef.each(pk ->
+            dctx.scopes.set(ctx, pk.scope, pk.name, JSON.String(next))
+          );
+          onChangeFn.each(ref -> {
+            (s, fid) = ref;
+            _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.String(next)])
+          })
+        })
+      };
+      onSubmit = objGet(fields, "onSubmit").flatMap(decodeFnRef).map(ref -> {
+        (s, fid) = ref;
+        (ctx: mutable SKStore.Context, txt: String) ~> {
+          _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.String(txt)])
+        }
+      });
+      RUi.Input{
+        key,
+        parentData,
+        text => decodeValue(dctx, valRaw, "", x ~> jsonAsString(x)),
+        placeholder => decodeValue(
+          dctx,
+          objGet(fields, "placeholder"),
+          "",
+          x ~> jsonAsString(x),
+        ),
+        label => decodeValue(dctx, objGet(fields, "label"), "", x ~>
+          jsonAsString(x)
+        ),
+        kind => decodeValue(
+          dctx,
+          objGet(fields, "kind"),
+          RUi.TextInputKind(),
+          decodeInputKind,
+        ),
+        enabled => decodeValue(dctx, objGet(fields, "enabled"), true, x ~>
+          jsonAsBool(x, true)
+        ),
+        readOnly => decodeValue(dctx, objGet(fields, "readOnly"), false, x ~>
+          jsonAsBool(x, false)
+        ),
+        onChange,
+        onSubmit,
+      }
+
+    | "indicator" ->
+      RUi.Indicator{
+        key,
+        parentData,
+        progress => decodeValue(
+          dctx,
+          objGet(fields, "progress"),
+          (None() : ?Float),
+          v ~>
+            v match {
+            | JSON.Null() -> None()
+            | _ -> Some(jsonAsFloat(v, 0.0))
+            }
+          ,
+        ),
+      }
+
+    | "image" ->
+      picIdRaw = objGet(fields, "pictureId");
+      reqW = objGet(fields, "width").map(x -> jsonAsInt(x, 0)).default(0);
+      reqH = objGet(fields, "height").map(x -> jsonAsInt(x, 0)).default(0);
+      RUi.Component{
+        key => Some(key.default(`img-${scopeHint}`)),
+        parentData,
+        render => ctx ~> {
+          picId = decodeValue(dctx, picIdRaw, 0, x ~> jsonAsInt(x, 0)).get(ctx);
+          optPic = if (reqW > 0 && reqH > 0) {
+            dctx.pictures.getForSize(ctx, picId, reqW, reqH)
+          } else {
+            dctx.pictures.get(ctx, picId)
+          };
+          optPic match {
+          | Some(pic) ->
+            RUi.ImageView{key => Some("view"), picture => RUi.Const(Some(pic))}
+          | None() -> emptyNode()
+          }
+        },
+      }
+
+    | _ -> emptyNode()
+    }
+  }
+}
+
+module end;

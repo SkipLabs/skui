@@ -1,0 +1,404 @@
+module RUiWasm;
+
+// ============================================================================
+// RUi JS / WASM Bridge — Runtime Session (`Bridge.sk`)
+//
+// Owns a live `SKStore.Context`, `ScopeStore`, `HandleStore`, `PictureStore`,
+// `RUi.DialogStore`, `RUi.Pipeline`, and `GLRender.ReactiveRenderer`.
+// All state changes happen in explicit transactions (`context.update()`),
+// and all UI rendering stays incremental inside SKStore.
+// ============================================================================
+
+// Host effect returned to the browser/JS host after event dispatch.
+class HostEffectInfo(kind: String, payload: JSON.Value)
+
+class WasmApp(
+  context: SKStore.Context,
+  handles: HandleStore,
+  scopes: ScopeStore,
+  pictures: PictureStore,
+  dialogs: RUi.DialogStore,
+  pipeline: RUi.Pipeline,
+  renderer: GLRender.ReactiveRenderer<RUi.ElementId>,
+  lastTick: Int,
+  slots: Array<GLRender.RenderSlot<RUi.ElementId>>,
+) {
+  static fun create(
+    rootJson: JSON.Value,
+    width: Int,
+    height: Int,
+    fontsInit: (mutable SKStore.Context, RUi.FontStore) ~> void,
+    support: Ui.DrawableSupport,
+    prefix: String = "wasm",
+    onRequestResize: ?((Int, Int, Int) ~> void) = None(),
+    optTheme: ?RUi.Theme = None(),
+  ): WasmApp {
+    ctx = SKStore.Context::create{}.mclone();
+    handles = HandleStore::create(ctx, prefix);
+    scopes = ScopeStore::create(ctx, handles, prefix);
+    pictures = PictureStore::create(ctx, prefix, onRequestResize);
+    dialogs = RUi.DialogStore::create(ctx, prefix);
+    dctx = DecodeContext(scopes, handles, pictures, dialogs);
+    // Root tree stored in a reactive prop so JS can replace or update the
+    // root description cleanly without recreating the pipeline.
+    _ = scopes.createProp(ctx, "root", rootJson, Some("root"));
+    rootNode = RUi.dialogHost{
+      key => Some("wasm-dialog-host"),
+      store => dialogs,
+      child => RUi.Const(
+        RUi.Component{
+          key => Some("wasm-root"),
+          render => rctx ~> {
+            v = scopes.get(rctx, "root", "root");
+            decodeNode(dctx, v, "root")
+          },
+        },
+      ),
+    };
+    fonts = RUi.FontStore::create(ctx, prefix);
+    fontsInit(ctx, fonts);
+    pipeline = RUi.Pipeline::create(
+      ctx,
+      rootNode,
+      Geometry.Size(width.toFloat(), height.toFloat()),
+      support,
+      prefix,
+      optTheme,
+      Some(fonts),
+    );
+    renderer = GLRender.ReactiveRenderer::create(
+      RUi.ElementId::keyType,
+      ctx,
+      pipeline.paintHdl,
+      p ~> p.drawables,
+      RUi.stageDir(prefix, "gl"),
+    );
+    ctx.update();
+    WasmApp(
+      ctx.clone(),
+      handles,
+      scopes,
+      pictures,
+      dialogs,
+      pipeline,
+      renderer,
+      -1,
+      Array[],
+    )
+  }
+
+  // ---- Property & Combine API ----
+
+  fun createProp(
+    scope: String,
+    initial: JSON.Value = JSON.Null(),
+    optName: ?String = None(),
+  ): (WasmApp, String) {
+    ctx = this.context.mclone();
+    name = this.scopes.createProp(ctx, scope, initial, optName);
+    ctx.update();
+    (this with {context => ctx.clone()}, name)
+  }
+
+  fun createCombine(
+    scope: String,
+    deps: Array<PropKey>,
+    combineScope: String,
+    combineHandleId: Int,
+    optWriteScope: ?String = None(),
+    optWriteHandleId: ?Int = None(),
+    optName: ?String = None(),
+  ): (WasmApp, String) {
+    ctx = this.context.mclone();
+    name = this.scopes.createCombine(
+      ctx,
+      scope,
+      deps,
+      combineScope,
+      combineHandleId,
+      optWriteScope,
+      optWriteHandleId,
+      optName,
+    );
+    ctx.update();
+    (this with {context => ctx.clone()}, name)
+  }
+
+  fun getProp(scope: String, name: String): (WasmApp, JSON.Value) {
+    ctx = this.context.mclone();
+    val = this.scopes.unsafeGet(ctx, scope, name);
+    (this with {context => ctx.clone()}, val)
+  }
+
+  fun setProp(scope: String, name: String, value: JSON.Value): WasmApp {
+    ctx = this.context.mclone();
+    this.scopes.set(ctx, scope, name, value);
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  // ---- Handle registration ----
+
+  fun registerHandle(scope: String, id: Int, handle: CallbackHandle): WasmApp {
+    ctx = this.context.mclone();
+    this.handles.register(ctx, scope, id, handle);
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun unregisterHandle(scope: String, id: Int): WasmApp {
+    ctx = this.context.mclone();
+    this.handles.unregister(ctx, scope, id);
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  // ---- Picture registration ----
+
+  fun registerPicture(
+    id: Int,
+    width: Int,
+    height: Int,
+    picture: Ui.Picture,
+  ): WasmApp {
+    ctx = this.context.mclone();
+    this.pictures.register(ctx, id, width, height, picture);
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun unregisterPicture(id: Int): WasmApp {
+    ctx = this.context.mclone();
+    this.pictures.unregister(ctx, id);
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun completePictureResize(
+    pictureId: Int,
+    width: Int,
+    height: Int,
+    optResizedId: ?Int,
+    optError: ?String = None(),
+  ): WasmApp {
+    ctx = this.context.mclone();
+    this.pictures.completeResize(
+      ctx,
+      pictureId,
+      width,
+      height,
+      optResizedId,
+      optError,
+    );
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  // ---- Dialog API ----
+
+  fun openAlert(message: String, optTitle: ?String = None()): WasmApp {
+    ctx = this.context.mclone();
+    saved = this.pipeline.focused(ctx);
+    this.dialogs.open(
+      ctx,
+      RUi.AlertDialog{
+        id => `alert-${ctx.getTick().value}`,
+        title => optTitle.default("Alert"),
+        message,
+      },
+      saved,
+    );
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun openDialogJson(raw: JSON.Value): WasmApp {
+    dctx = DecodeContext(
+      this.scopes,
+      this.handles,
+      this.pictures,
+      this.dialogs,
+    );
+    decodeDialogSpec(dctx, raw) match {
+    | Some(spec) ->
+      ctx = this.context.mclone();
+      saved = this.pipeline.focused(ctx);
+      this.dialogs.open(ctx, spec, saved);
+      ctx.update();
+      this with {context => ctx.clone()}
+    | None() -> this
+    }
+  }
+
+  // ---- Window & Input Event Dispatch ----
+
+  fun resize(width: Int, height: Int): WasmApp {
+    ctx = this.context.mclone();
+    this.pipeline.setWindowSize(
+      ctx,
+      Geometry.Size(width.toFloat(), height.toFloat()),
+    );
+    ctx.update();
+    this with {context => ctx.clone(), lastTick => -1, slots => Array[]}
+  }
+
+  fun dispatch(event: RUi.Event): (WasmApp, Array<RUi.Effect>) {
+    ctx = this.context.mclone();
+    effects = this.pipeline.dispatch(ctx, event);
+    (this with {context => ctx.clone()}, effects)
+  }
+
+  // ---- Frame Rendering (WebGL / OpenGL) ----
+
+  fun renderFrame(
+    cid: UInt32,
+    width: Int,
+    height: Int,
+    ratio: UInt32,
+    frames: UInt32,
+  ): WasmApp {
+    fRatio = ratio.toFloat() / 100.0;
+    gl = GL.Ctx(cid);
+
+    ctxObj = this.context;
+    if (!this.renderer.hasContext(ctxObj, gl)) {
+      mctx = ctxObj.mclone();
+      _ = this.renderer.ensureContext(mctx, gl);
+      mctx.update();
+      !ctxObj = mctx.clone()
+    };
+
+    curTick = ctxObj.getTick().value;
+    nextSlots = if (this.lastTick == curTick) {
+      this.slots
+    } else {
+      this.pipeline.visibleSlots(ctxObj).map(s ->
+        GLRender.RenderSlot(
+          s.id,
+          s.offset,
+          s.depth.order,
+          s.depth.z,
+          s.optClip.map(c -> GLRender.Clip(c.rect, c.radius)),
+        )
+      )
+    };
+
+    gl.bindMainFrameBuffer();
+    gl.enableBlend();
+    gl.straitAlphaBlending();
+    gl.viewport(
+      int32(0),
+      int32(0),
+      uint32((width.toFloat() * fRatio).toInt()),
+      uint32((height.toFloat() * fRatio).toInt()),
+    );
+    gl.clearColor(1.0, 1.0, 1.0, 1.0);
+    gl.clear();
+    this.renderer.drawSlots(
+      ctxObj,
+      gl,
+      nextSlots,
+      width,
+      height,
+      fRatio,
+      frames.toInt(),
+    );
+    gl.flush();
+
+    this with {context => ctxObj, lastTick => curTick, slots => nextSlots}
+  }
+}
+
+// Encodes host effects returned by `Pipeline.dispatch` as a JSON array so the
+// browser host can apply cursors, schedule timers, copy to clipboard, or
+// trigger paste requests in one round-trip.
+fun encodeHostEffects(effects: Array<RUi.Effect>): JSON.Value {
+  out = Vector::mcreate(effects.size());
+  for (eff in effects) {
+    eff match {
+    | RUi.ApplyCursor(cur) ->
+      out.push(
+        JSON.Object(
+          Map[
+            "type" => JSON.String("cursor"),
+            "cursor" => JSON.String(cur.toString()),
+            "cursorCode" => JSON.IntNumber(cur.code()),
+          ],
+        ),
+      )
+    | RUi.ScheduleTimer(id, delayMs) ->
+      out.push(
+        JSON.Object(
+          Map[
+            "type" => JSON.String("timer"),
+            "id" => JSON.String(id),
+            "delayMs" => JSON.IntNumber(delayMs),
+          ],
+        ),
+      )
+    | RUi.CopyToClipboard(content) ->
+      out.push(
+        JSON.Object(
+          Map[
+            "type" => JSON.String("copy"),
+            "text" => JSON.String(content.getPlain().default("")),
+          ],
+        ),
+      )
+    | RUi.RequestPaste(kind, target) ->
+      out.push(
+        JSON.Object(
+          Map[
+            "type" => JSON.String("paste"),
+            "mime" => JSON.String(kind.toMime()),
+            "target" => JSON.String(target.toString()),
+          ],
+        ),
+      )
+    | RUi.RequestQuit() ->
+      out.push(JSON.Object(Map["type" => JSON.String("quit")]))
+    | _ -> void
+    }
+  };
+  JSON.Array(out.chill())
+}
+
+// Converts a browser DOM `KeyboardEvent.code` / `key` into `RUi.KeyCode`.
+fun decodeBrowserKeyCode(code: String, key: String): RUi.KeyCode {
+  code match {
+  | "Enter" | "NumpadEnter" -> RUi.KeyEnter()
+  | "Space" -> RUi.KeySpace()
+  | "Tab" -> RUi.KeyTab()
+  | "Escape" -> RUi.KeyEscape()
+  | "Backspace" -> RUi.KeyBackspace()
+  | "Delete" -> RUi.KeyDelete()
+  | "Insert" -> RUi.KeyInsert()
+  | "PageUp" -> RUi.KeyPageUp()
+  | "PageDown" -> RUi.KeyPageDown()
+  | "ArrowUp" -> RUi.KeyArrowUp()
+  | "ArrowDown" -> RUi.KeyArrowDown()
+  | "ArrowLeft" -> RUi.KeyArrowLeft()
+  | "ArrowRight" -> RUi.KeyArrowRight()
+  | "Home" -> RUi.KeyHome()
+  | "End" -> RUi.KeyEnd()
+  | "F2" -> RUi.KeyF2()
+  | "F4" -> RUi.KeyF4()
+  | "ContextMenu" -> RUi.KeyContextMenu()
+  | "CapsLock" -> RUi.KeyCapsLock()
+  | "NumLock" -> RUi.KeyNumLock()
+  | "ScrollLock" -> RUi.KeyScrollLock()
+  | _ ->
+    chars = key.chars().collect(Array);
+    if (chars.size() == 1) {
+      RUi.KeyChar(chars[0].uncapitalize())
+    } else if (code.startsWith("Key") && code.length() == 4) {
+      RUi.KeyChar(code.chars().collect(Array)[3].uncapitalize())
+    } else if (code.startsWith("Digit") && code.length() == 6) {
+      RUi.KeyChar(code.chars().collect(Array)[5])
+    } else {
+      RUi.KeyNamed(code)
+    }
+  }
+}
+
+module end;

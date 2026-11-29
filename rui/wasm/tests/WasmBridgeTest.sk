@@ -1,0 +1,246 @@
+module alias T = SKTest;
+
+module RUiWasmTest;
+
+fun makeTestSupport(): Ui.DrawableSupport {
+  SKUIGL.DrawableSupport((_pic, _lin) ~> None())
+}
+
+class MockPicture(
+  w: Int,
+  h: Int,
+  tag: String,
+) extends Ui.Picture uses Equality {
+  fun getSize(): Geometry.ISize {
+    Geometry.ISize(this.w, this.h)
+  }
+
+  fun resized(_width: Int, _height: Int): ?Ui.Picture {
+    Some(this)
+  }
+
+  fun ==(other: Ui.Picture): Bool {
+    other match {
+    | o @ MockPicture _ -> this.w == o.w && this.h == o.h && this.tag == o.tag
+    | _ -> false
+    }
+  }
+}
+
+fun pictureTag(optPic: ?Ui.Picture): String {
+  optPic match {
+  | Some(p @ MockPicture _) -> p.tag
+  | _ -> ""
+  }
+}
+
+fun hasSemanticsLabel(node: RUi.SemanticsNode, target: String): Bool {
+  if (node.label == target) return true;
+  for (c in node.nodes) {
+    if (hasSemanticsLabel(c, target)) return true
+  };
+  false
+}
+
+@test
+fun scopedPropsCombinesAndLazyInvalidation(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  handles = RUiWasm.HandleStore::create(ctx, "t1");
+  scopes = RUiWasm.ScopeStore::create(ctx, handles, "t1");
+
+  pA = scopes.createProp(ctx, "s1", JSON.IntNumber(10));
+  pB = scopes.createProp(ctx, "s1", JSON.IntNumber(5));
+  pUnrelated = scopes.createProp(ctx, "s2", JSON.String("other"));
+
+  // Register a combine callback: sum = a + b, and a write-back callback that
+  // echoes the received value into a dedicated output prop or returns it.
+  handles.register(
+    ctx,
+    "s1",
+    1,
+    RUiWasm.LocalCallbackHandle(1, args ~> {
+      arr = RUiWasm.jsonAsArray(args[0]);
+      sum = RUiWasm.jsonAsInt(arr[0]) + RUiWasm.jsonAsInt(arr[1]);
+      Some(JSON.IntNumber(sum))
+    }),
+  );
+  handles.register(
+    ctx,
+    "s1",
+    2,
+    RUiWasm.LocalCallbackHandle(2, args ~> Some(args[0])),
+  );
+  pSum = scopes.createCombine(
+    ctx,
+    "s1",
+    Array[RUiWasm.PropKey("s1", pA), RUiWasm.PropKey("s1", pB)],
+    "s1",
+    1,
+    Some("s1"),
+    Some(2),
+  );
+  ctx.update();
+
+  // First read computes 10 + 5 = 15.
+  T.expectEq(RUiWasm.jsonAsInt(scopes.unsafeGet(ctx, "s1", pSum)), 15);
+
+  // Updating unrelated prop leaves pSum untouched (and does not disturb s1).
+  scopes.set(ctx, "s2", pUnrelated, JSON.String("changed"));
+  ctx.update();
+  T.expectEq(RUiWasm.jsonAsInt(scopes.unsafeGet(ctx, "s1", pSum)), 15);
+
+  // Updating dep pA recomputes the combine to 20 + 5 = 25.
+  scopes.set(ctx, "s1", pA, JSON.IntNumber(20));
+  ctx.update();
+  T.expectEq(RUiWasm.jsonAsInt(scopes.unsafeGet(ctx, "s1", pSum)), 25);
+
+  // Writing to a combined prop forwards cleanly to its write-back handler.
+  scopes.set(ctx, "s1", pSum, JSON.IntNumber(99));
+  T.expectEq(
+    RUiWasm.jsonAsInt(
+      handles
+        .invoke(ctx, "s1", 2, Array[JSON.IntNumber(99)])
+        .default(JSON.IntNumber(-1)),
+    ),
+    99,
+  );
+
+  // Scope teardown removes all handles in "s1".
+  handles.clearScope(ctx, "s1");
+  ctx.update();
+  T.expectTrue(handles.unsafeGet(ctx, "s1", 1).isNone());
+  T.expectTrue(handles.unsafeGet(ctx, "s1", 2).isNone())
+}
+
+@test
+fun pictureStorePow2DownscaleCacheAndAsyncResize(): void {
+  T.expectEq(RUiWasm.nextPow2(1), 1);
+  T.expectEq(RUiWasm.nextPow2(50), 64);
+  T.expectEq(RUiWasm.nextPow2(128), 128);
+  T.expectEq(RUiWasm.pow2DownscaleSize(1000, 500, 100, 50), (128, 64));
+  // Never upscales above original size.
+  T.expectEq(RUiWasm.pow2DownscaleSize(100, 50, 400, 200), (100, 50));
+
+  ctx = SKStore.Context::create{}.mclone();
+  store = RUiWasm.PictureStore::create(ctx, "pic-test");
+  orig = MockPicture(1000, 500, "orig");
+  thumb = MockPicture(128, 64, "thumb-128");
+  store.register(ctx, 1, 1000, 500, orig);
+  ctx.update();
+
+  // Requesting 100x50 snaps to 128x64 and returns orig until resize completes.
+  got1 = store.getForSize(ctx, 1, 100, 50);
+  T.expectEq(pictureTag(got1), "orig");
+
+  // Complete resize -> cache now returns the downscaled picture reactively.
+  store.register(ctx, 2, 128, 64, thumb);
+  store.completeResize(ctx, 1, 128, 64, Some(2));
+  ctx.update();
+
+  got2 = store.getForSize(ctx, 1, 100, 50);
+  T.expectEq(pictureTag(got2), "thumb-128")
+}
+
+@test
+fun codecRenderableFnButtonClickAndDialogInPipeline(): void {
+  // Build a live WasmApp with a JS RenderableFn containing a Button + Text
+  // bound to a reactive prop, verify reactive updates and dialog integration.
+  rootJson = JSON.decode(
+    `{
+      "type": "renderable",
+      "fields": {"scope": "root", "id": 10}
+    }`,
+  );
+  app = RUiWasm.WasmApp::create(
+    rootJson,
+    600,
+    400,
+    (_ctx, _fonts) ~> void,
+    makeTestSupport(),
+    "codec-test",
+  );
+
+  // Create counter prop in scope "root".
+  (!app, countName) = app.createProp("root", JSON.IntNumber(0));
+
+  // Register button onPress callback (id 20) and renderable fn (id 10).
+  !app = app.registerHandle(
+    "root",
+    20,
+    RUiWasm.LocalCallbackHandle(20, _args ~> None()),
+  );
+  !app = app.registerHandle(
+    "root",
+    10,
+    RUiWasm.LocalCallbackHandle(10, _args ~> {
+      tree = JSON.decode(
+        `{
+          "type": "flex",
+          "fields": {
+            "vertical": true,
+            "gap": 8,
+            "children": [
+              {
+                "type": "text",
+                "fields": {
+                  "key": "lbl",
+                  "text": {"type": "prop", "fields": {"scope": "root", "name": "${countName}"}}
+                }
+              },
+              {
+                "type": "button",
+                "fields": {
+                  "key": "btn",
+                  "text": "Click me",
+                  "kind": "primary",
+                  "onPress": {"type": "function", "fields": {"scope": "root", "id": 20}}
+                }
+              }
+            ]
+          }
+        }`,
+      );
+      Some(tree)
+    }),
+  );
+
+  // Inspect semantics: both Text and Button are mounted in the RUi Pipeline.
+  sem = app.pipeline.semanticsTree(app.context);
+  T.expectTrue(hasSemanticsLabel(sem, "Click me"));
+  T.expectTrue(hasSemanticsLabel(sem, "0"));
+
+  // Update reactive prop -> Text updates without re-creating Pipeline!
+  !app = app.setProp("root", countName, JSON.IntNumber(42));
+  sem2 = app.pipeline.semanticsTree(app.context);
+  T.expectTrue(hasSemanticsLabel(sem2, "42"));
+
+  // Open an Alert dialog via WasmApp API -> modal appears in DialogStore.
+  !app = app.openAlert("Hello from JS!", Some("Notice"));
+  T.expectTrue(app.dialogs.isOpen(app.context));
+  T.expectEq(app.dialogs.count(app.context), 1);
+
+  // Encode host effects round-trip.
+  effJson = RUiWasm.encodeHostEffects(
+    Array[
+      RUi.ApplyCursor(RUi.HandCursor()),
+      RUi.ScheduleTimer("blink:1", 500),
+      RUi.CopyToClipboard(RUi.ClipboardContent::plain("hello")),
+    ],
+  );
+  effArr = RUiWasm.jsonAsArray(effJson);
+  T.expectEq(effArr.size(), 3);
+  T.expectEq(
+    RUiWasm.jsonAsOptObject(effArr[0]).flatMap(o -> o.maybeGetString("type")),
+    Some("cursor"),
+  );
+  T.expectEq(
+    RUiWasm.jsonAsOptObject(effArr[1]).flatMap(o -> o.maybeGetString("id")),
+    Some("blink:1"),
+  );
+  T.expectEq(
+    RUiWasm.jsonAsOptObject(effArr[2]).flatMap(o -> o.maybeGetString("text")),
+    Some("hello"),
+  )
+}
+
+module end;

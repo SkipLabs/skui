@@ -186,8 +186,8 @@ Architecture decision:
 - [x] **Clipboard (`ClipboardContent`, `ClipboardType`)**: multi-MIME (`Plain`, `Html`, `Rtf`, `Files`, `Url`, `Mime`) copy & paste + `CopyToClipboard`/`RequestPaste`/`PasteEvent`
 - [x] **Localization / i18n (`LocaleStore`)**: reactive SKStore catalog translating `Raw`, `LocaleText` (including `[[cat]]key` shorthand), and `Format(pattern, params)`
 - [x] **Theme tokens (`ThemeTokens`)**: complete `Font` / `Color` / `Float` / `Insets` / `Icon` token coverage (`warnColor`, `errorColor`, `warningColor`, `infoColor`, `highlightFocused`/`Unfocused`, `targetColor`, `veilColor`, `tooltipBg`/`Text`, `whitespaceColor`, `monospaceFont`, thicknesses, and built-in semantic icons)
-- [ ] **JS / WASM Bridge (`engine/`)** *(deferred for later)*:
-  - [ ] WASM exports (`create`/`getValue`/`setValue`/`combine`/`alert`/`dialog`)
-  - [ ] JSON serialization (`SObject` / `Serializable`)
-  - [ ] JS component functions (`RenderableFn` with reactive scopes) & callback handle registry (`Handle.sk`)
-  - [ ] Reactive `Picture` store with power-of-2 downscaled texture cache
+- [x] **JS / WASM Bridge (`rui/wasm/`, replacing `engine/` + `framework_js/`)**:
+  - [x] Typed JSON codec & declarative node/prop/decoration/layout/control decoding (`rui/wasm/src/Codec.sk`)
+  - [x] Scoped reactive `Prop` store (`ScopeStore`: `createProp`/`get`/`set`/`createCombine` with lazy SKStore cache), JS callback handle registry (`HandleStore` with per-scope teardown & `SKStore.ExternalPointer`), & reactive `RenderableFn` components (`rui/wasm/src/Store.sk`)
+  - [x] Reactive `PictureStore` with power-of-2 downscaled texture cache (`nextPow2`, `pow2DownscaleSize`, `resolvedCacheHdl`)
+  - [x] Browser/WASM platform bridge (`rui/wasm/src/Bridge.sk`, `rui/wasm/extra/src/WasmHost.sk` `SKIP_RUiWasm_*` exports + TypeScript package `rui/wasm/ts/` `@skui/rui-wasm` driving `RUi.Pipeline` & `GLRender.ReactiveRenderer` on WebGL with cursor/timer/clipboard effects)
