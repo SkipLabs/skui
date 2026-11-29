@@ -1,0 +1,243 @@
+module RUi;
+
+// ============================================================================
+// Single-Line Input Support: Kinds, Filtering, Validation, Status, Word/Group
+// Navigation, Undo/Redo History, Blink Timer & Visual Layout Helpers.
+// (PARITY.md section 1.1)
+// ============================================================================
+
+const passwordMaskChar: Char = '•';
+const caretBlinkIntervalMs: Int = 500;
+
+base class StatusLevel uses Hashable, Equality, Show {
+  children =
+  | StatusInfo()
+  | StatusWarning()
+  | StatusError()
+
+  fun toString(): String
+  | StatusInfo() -> "info"
+  | StatusWarning() -> "warning"
+  | StatusError() -> "error"
+}
+
+base class InputStatus uses Hashable, Equality {
+  children =
+  | StatusOK()
+  | StatusValid()
+  | StatusRunning(progress: ?Float = None())
+  | StatusKO(message: String, level: StatusLevel = StatusError())
+
+  fun isError(): Bool {
+    this match {
+    | StatusKO(_, StatusError()) -> true
+    | _ -> false
+    }
+  }
+
+  fun allowsSubmit(): Bool {
+    this match {
+    | StatusOK()
+    | StatusValid() ->
+      true
+    | StatusRunning _
+    | StatusKO _ ->
+      false
+    }
+  }
+}
+
+base class InputKind {
+  children =
+  | TextInputKind()
+  | PasswordInputKind()
+  | AsciiInputKind()
+  | IntegerInputKind(optMin: ?Int = None(), optMax: ?Int = None())
+  | RealInputKind()
+  | HexInputKind()
+  | OctalInputKind()
+  | BinaryInputKind()
+  | PatternInputKind(pattern: String)
+  | CustomInputKind(
+    optCharFilter: ?(Char ~> Bool) = None(),
+    optValidator: ?(String ~> InputStatus) = None(),
+  )
+
+  fun allowsChar(ch: Char): Bool {
+    this match {
+    | TextInputKind()
+    | PasswordInputKind()
+    | PatternInputKind _ ->
+      true
+    | AsciiInputKind() -> ch.code() >= 0 && ch.code() <= 127
+    | IntegerInputKind(optMin, _) ->
+      (ch >= '0' && ch <= '9') ||
+        (ch == '-' && optMin.map(m -> m < 0).default(true))
+    | RealInputKind() ->
+      (ch >= '0' && ch <= '9') ||
+        ch == '-' ||
+        ch == '+' ||
+        ch == '.' ||
+        ch == 'e' ||
+        ch == 'E'
+    | HexInputKind() ->
+      (ch >= '0' && ch <= '9') ||
+        (ch >= 'a' && ch <= 'f') ||
+        (ch >= 'A' && ch <= 'F')
+    | OctalInputKind() -> ch >= '0' && ch <= '7'
+    | BinaryInputKind() -> ch == '0' || ch == '1'
+    | CustomInputKind(optFilter, _) ->
+      optFilter match {
+      | Some(f) -> f(ch)
+      | None() -> true
+      }
+    }
+  }
+
+  fun filterString(raw: String): String {
+    chars = mutable Vector<Char>[];
+    for (c in raw.chars()) {
+      if (c != '\n' && c != '\r' && this.allowsChar(c)) {
+        chars.push(c)
+      }
+    };
+    String::fromChars(chars.toArray())
+  }
+
+  fun validate(text: String): InputStatus {
+    this match {
+    | TextInputKind()
+    | PasswordInputKind()
+    | AsciiInputKind()
+    | HexInputKind()
+    | OctalInputKind()
+    | BinaryInputKind() ->
+      StatusOK()
+    | IntegerInputKind(optMin, optMax) ->
+      if (text.isEmpty()) return StatusOK();
+      text.toIntOption() match {
+      | None() -> StatusKO("Not a valid integer", StatusError())
+      | Some(v) ->
+        optMin match {
+        | Some(mn) if (v < mn) -> StatusKO(`Lower than ${mn}`, StatusError())
+        | _ ->
+          optMax match {
+          | Some(mx) if (v > mx) ->
+            StatusKO(`Greater than ${mx}`, StatusError())
+          | _ -> StatusOK()
+          }
+        }
+      }
+    | RealInputKind() ->
+      if (text.isEmpty()) return StatusOK();
+      if (text.toFloatOption().isSome() || text.toIntOption().isSome()) {
+        StatusOK()
+      } else {
+        StatusKO("Not a valid real", StatusError())
+      }
+    | PatternInputKind(pat) ->
+      if (text.isEmpty()) return StatusOK();
+      anchored =
+        (if (pat.startsWith("^")) "" else "^") +
+        pat +
+        (if (pat.endsWith("$")) "" else "$");
+      if (RegExp.test(text.chars().collect(Array), anchored)) {
+        StatusOK()
+      } else {
+        StatusKO("Text doesn't match pattern.", StatusError())
+      }
+    | CustomInputKind(_, optVal) ->
+      optVal match {
+      | Some(v) -> v(text)
+      | None() -> StatusOK()
+      }
+    }
+  }
+}
+
+// Combines built-in kind validation status with optional external status
+// (built-in non-OK takes precedence, matching framework's Input).
+fun effectiveInputStatus(
+  kind: InputKind,
+  text: String,
+  externalStatus: InputStatus,
+): InputStatus {
+  builtin = kind.validate(text);
+  builtin match {
+  | StatusOK() -> externalStatus
+  | other -> other
+  }
+}
+
+// ============================================================================
+// Word/Group Navigation (3 char classes: 0 = word/alnum/'_', 1 = space, 2 = sym)
+// ============================================================================
+
+fun inputCharClass(ch: Char): Int {
+  if (Char.isWhitespace(ch)) {
+    1
+  } else if (Char.isAlphaNumeric(ch) || ch == '_') {
+    0
+  } else {
+    2
+  }
+}
+
+fun prevWordBoundary(chars: Array<Char>, pos: Int): Int {
+  n = chars.size();
+  i = Math.clamp(pos, 0, n);
+  if (i == 0) return 0;
+  // Skip whitespace leftwards first.
+  while (i > 0 && inputCharClass(chars[i - 1]) == 1) !i = i - 1;
+  if (i == 0) return 0;
+  cls = inputCharClass(chars[i - 1]);
+  while (i > 0 && inputCharClass(chars[i - 1]) == cls) !i = i - 1;
+  i
+}
+
+fun nextWordBoundary(chars: Array<Char>, pos: Int): Int {
+  n = chars.size();
+  i = Math.clamp(pos, 0, n);
+  if (i >= n) return n;
+  cls = inputCharClass(chars[i]);
+  while (i < n && inputCharClass(chars[i]) == cls) !i = i + 1;
+  while (i < n && inputCharClass(chars[i]) == 1) !i = i + 1;
+  i
+}
+
+// Returns the (start, end) range of the word/group under `pos` (for double-click).
+fun wordRangeAt(chars: Array<Char>, pos: Int): (Int, Int) {
+  n = chars.size();
+  if (n == 0) return (0, 0);
+  idx = Math.clamp(pos, 0, n - 1);
+  cls = inputCharClass(chars[idx]);
+  start = idx;
+  while (start > 0 && inputCharClass(chars[start - 1]) == cls) {
+    !start = start - 1
+  };
+  end = idx + 1;
+  while (end < n && inputCharClass(chars[end]) == cls) !end = end + 1;
+  (start, end)
+}
+
+// ============================================================================
+// Single-Line Input Undo/Redo History Snapshot
+// ============================================================================
+
+class InputSnapshot(text: String, caret: Int, anchor: Int) uses Equality
+
+// Displays masked password characters (`'•'`) when kind is Password and not showing.
+fun displayInputString(
+  text: String,
+  kind: InputKind,
+  showingPassword: Bool,
+): String {
+  if (kind is PasswordInputKind _ && !showingPassword) {
+    len = text.chars().collect(Array).size();
+    String::fromChars(Array::fill(len, passwordMaskChar))
+  } else {
+    text
+  }
+}
+
+module end;
