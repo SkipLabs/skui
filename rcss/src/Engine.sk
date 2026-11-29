@@ -1,0 +1,746 @@
+module RCss;
+
+// ============================================================================
+// RCss — Three-Plane Incremental SKStore Style Engine (`Engine.sk`)
+//
+// Strictly incremental SKStore pipeline (zero `pre/` dirs, zero writes inside
+// reactive computations):
+//   1. `ruleIndexHdl`     : SelectorBucket -> RuleId (O(1) bucket fan-out)
+//   2. `matchedRulesHdl`  : NodeId -> MatchedRulesFile (ignores transient state)
+//   3. `resolvedTokensHdl`: Lazy (NodeId, TokenName) -> ResolvedTokenFile
+//                           (per-token lazy inheritance along `parentId`!)
+//   4. `layoutStyleHdl`   : NodeId -> ResolvedPlaneStyle (LayoutPlane only;
+//                           immune to paint-only `:hover` / `:focus` changes!)
+//   5. `paintStyleHdl`    : NodeId -> ResolvedPlaneStyle (PaintPlane only;
+//                           recomputes only on paint changes or hovered node!)
+//
+// Strict conflict detection:
+//   Whenever two matching rules have the exact same deterministic precedence
+//   tuple `(layer, scopeRank, specClass, specTag, stateCount, stateBits)` and
+//   target the same atomic property, a `PropertyConflict` diagnostic is
+//   recorded (never silently resolved by import/declaration order!).
+// ============================================================================
+
+// Selector index bucket key: partitions rules so modifying `.badge` wakes
+// ONLY nodes carrying `.badge`.
+base class SelectorBucket extends SKStore.Key {
+  children =
+  | BucketUniversal(scope: String)
+  | BucketTag(scope: String, tag: String)
+  | BucketClass(scope: String, cls: String)
+  | BucketPart(scope: String, part: String)
+
+  fun toString(): String
+  | BucketUniversal(s) -> `u:${s}`
+  | BucketTag(s, t) -> `t:${s}:${t}`
+  | BucketClass(s, c) -> `c:${s}:${c}`
+  | BucketPart(s, p) -> `p:${s}:${p}`
+
+  fun compare(other: SKStore.Key): Order {
+    this.toString().compare(other.toString())
+  }
+
+  static fun baseKeyType(k: SKStore.Key): SelectorBucket {
+    k match {
+    | b @ SelectorBucket _ -> b
+    | _ -> invariant_violation("RCss: expected SelectorBucket")
+    }
+  }
+}
+
+// Per-(NodeId, TokenName) key for lazy custom-property (`--*`) inheritance.
+class NodeTokenKey(nodeId: String, token: String) extends SKStore.Key {
+  fun toString(): String {
+    `${this.nodeId}@${this.token}`
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | o @ NodeTokenKey _ ->
+      (this.nodeId, this.token).compare((o.nodeId, o.token))
+    | _ -> this.getClassName().compare(other.getClassName())
+    }
+  }
+}
+
+class StateMaskFile(mask: StateMask) extends SKStore.File uses Equality {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ StateMaskFile _ -> x
+    | _ -> invariant_violation("RCss: expected StateMaskFile")
+    }
+  }
+}
+
+class RuleRefFile(ruleId: String) extends SKStore.File uses Equality {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ RuleRefFile _ -> x
+    | _ -> invariant_violation("RCss: expected RuleRefFile")
+    }
+  }
+}
+
+// Candidate rules matched against a node's static identity (tag/classes/attrs/
+// part/scope) + container query, BEFORE filtering by transient `:hover`/`:focus`.
+class MatchedRulesFile(
+  rules: Array<StyleRule>,
+  hasStatefulLayoutRule: Bool,
+  hasStatefulPaintRule: Bool,
+  hasStatefulTokenRule: Bool,
+) extends SKStore.File uses Equality {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ MatchedRulesFile _ -> x
+    | _ -> invariant_violation("RCss: expected MatchedRulesFile")
+    }
+  }
+}
+
+// Output of lazy token resolution for `(nodeId, "--foo")`.
+class ResolvedTokenFile(
+  optValue: ?CssValue,
+  diagnostics: Array<CssDiagnostic> = Array[],
+) extends SKStore.File uses Equality {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ ResolvedTokenFile _ -> x
+    | _ -> invariant_violation("RCss: expected ResolvedTokenFile")
+    }
+  }
+}
+
+// Resolved atomic properties + diagnostics for one plane (`LayoutPlane` or
+// `PaintPlane`) on one node. Implements structural `Equality` so SKStore cuts
+// off downstream invalidation whenever the resolved values did not change!
+class ResolvedPlaneStyle(
+  values: Map<CssProperty, CssValue> = Map[],
+  diagnostics: Array<CssDiagnostic> = Array[],
+) extends SKStore.File uses Equality {
+  const empty: ResolvedPlaneStyle = ResolvedPlaneStyle();
+
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ ResolvedPlaneStyle _ -> x
+    | _ -> invariant_violation("RCss: expected ResolvedPlaneStyle")
+    }
+  }
+
+  fun get(prop: CssProperty): ?CssValue {
+    this.values.maybeGet(prop)
+  }
+
+  fun hasConflicts(): Bool {
+    this.diagnostics.any(d -> d.code is PropertyConflict _)
+  }
+
+  fun isOk(): Bool {
+    this.diagnostics.isEmpty()
+  }
+}
+
+// One candidate declaration competing for a property during deterministic
+// resolution.
+private class Candidate(
+  ruleId: String,
+  precedence: (Int, Int, Int, Int, Int, Int),
+  layer: CssLayer,
+  decl: CssDecl,
+)
+
+private fun scopeBucketName(optScope: ?String): String {
+  optScope match {
+  | Some(s) -> `s:${s}`
+  | None() -> "*"
+  }
+}
+
+// Picks the single most selective bucket for a rule so each rule is indexed
+// under exactly one key (zero duplicate indexing).
+private fun bucketForRule(rule: StyleRule): SelectorBucket {
+  sc = scopeBucketName(rule.scope);
+  sel = rule.selector;
+  if (!sel.classes.isEmpty()) {
+    BucketClass(sc, sel.classes[0])
+  } else {
+    sel.part match {
+    | Some(p) -> BucketPart(sc, p)
+    | None() ->
+      sel.tag match {
+      | Some(t) -> BucketTag(sc, t)
+      | None() -> BucketUniversal(sc)
+      }
+    }
+  }
+}
+
+// Buckets a node must inspect to find all applicable rules (global + its own
+// component scope if any).
+private fun bucketsForNode(node: StyledNode): Array<SelectorBucket> {
+  scopes = node.scope match {
+  | Some(s) -> Array["*", `s:${s}`]
+  | None() -> Array["*"]
+  };
+  out = mutable Vector<SelectorBucket>[];
+  for (sc in scopes) {
+    out.push(BucketUniversal(sc));
+    out.push(BucketTag(sc, node.tag));
+    for (cls in node.classes) out.push(BucketClass(sc, cls));
+    node.part.each(p -> out.push(BucketPart(sc, p)))
+  };
+  out.toArray()
+}
+
+// Resolves `ValVar("--foo", fallback)` recursively via `resolveToken`, detecting
+// cycles (`CyclicVariable`) and missing tokens (`UnresolvedVariable`).
+private fun resolveCssValue(
+  raw: CssValue,
+  prop: CssProperty,
+  loc: SourceLoc,
+  resolveToken: String -> ResolvedTokenFile,
+  visited: SortedSet<String>,
+  diags: mutable Vector<CssDiagnostic>,
+): CssValue {
+  raw match {
+  | ValVar(tok, optFallback) ->
+    if (visited.contains(tok)) {
+      diags.push(
+        CssDiagnostic(
+          CyclicVariable(),
+          `Cyclic CSS variable reference '${tok}'`,
+          loc,
+          None(),
+          Some(prop.cssName()),
+        ),
+      );
+      return optFallback.default(ValInitial())
+    };
+    res = resolveToken(tok);
+    for (d in res.diagnostics) diags.push(d);
+    res.optValue match {
+    | Some(found) ->
+      resolveCssValue(found, prop, loc, resolveToken, visited.set(tok), diags)
+    | None() ->
+      optFallback match {
+      | Some(fb) ->
+        resolveCssValue(fb, prop, loc, resolveToken, visited.set(tok), diags)
+      | None() ->
+        diags.push(
+          CssDiagnostic(
+            UnresolvedVariable(),
+            `Unresolved CSS variable '${tok}' with no fallback`,
+            loc,
+            None(),
+            Some(prop.cssName()),
+            Some(
+              `Define '${tok}' in @layer theme or supply var(${tok}, <fallback>).`,
+            ),
+          ),
+        );
+        ValInitial()
+      }
+    }
+  | other -> other
+  }
+}
+
+// Resolves a list of candidates for a single plane (`LayoutPlane` or
+// `PaintPlane`) under strict deterministic rules:
+// - Higher `precedence` wins strictly.
+// - Equal `precedence` from two distinct rules targeting the same property
+//   ALWAYS produces a `PropertyConflict` diagnostic (independent of rule order!).
+private fun resolvePlaneCandidates(
+  candidates: Array<Candidate>,
+  resolveToken: String -> ResolvedTokenFile,
+  expandVars: Bool = true,
+): ResolvedPlaneStyle {
+  winners = mutable Map<CssProperty, Candidate>[];
+  conflicts = mutable Map<CssProperty, (Candidate, Candidate)>[];
+
+  for (cand in candidates) {
+    prop = cand.decl.property;
+    winners.maybeGet(prop) match {
+    | None() -> winners.set(prop, cand)
+    | Some(prev) ->
+      cand.precedence.compare(prev.precedence) match {
+      | GT() ->
+        winners.set(prop, cand);
+        _ = conflicts.maybeRemove(prop)
+      | LT() -> void
+      | EQ() ->
+        // Strict conflict! Order-independent: sort pair canonically by ruleId
+        // so the diagnostic itself is 100% deterministic.
+        pair = if (prev.ruleId <= cand.ruleId) (prev, cand) else (cand, prev);
+        conflicts.set(prop, pair)
+      }
+    }
+  };
+
+  diags = mutable Vector<CssDiagnostic>[];
+  // Emit conflicts in sorted property order for 100% deterministic output.
+  conflictProps = conflicts.keys().collect(Array).sorted();
+  for (prop in conflictProps) {
+    (a, b) = conflicts[prop];
+    diags.push(
+      CssDiagnostic(
+        PropertyConflict(),
+        `Ambiguous conflict on '${prop}' between rules '${a.ruleId}' and '${
+          b.ruleId
+        }' at identical precedence (layer=${a.layer})`,
+        a.decl.loc,
+        Some(b.decl.loc),
+        Some(prop.cssName()),
+        Some(
+          "Move one rule to `@layer override`, extract a `--token`, or remove the duplicate conflicting class.",
+        ),
+      ),
+    )
+  };
+
+  resolved = mutable Map<CssProperty, CssValue>[];
+  winnerProps = winners.keys().collect(Array).sorted();
+  for (prop in winnerProps) {
+    if (conflicts.containsKey(prop)) continue;
+    w = winners[prop];
+    v = if (expandVars) {
+      resolveCssValue(
+        w.decl.value,
+        prop,
+        w.decl.loc,
+        resolveToken,
+        SortedSet[],
+        diags,
+      )
+    } else {
+      w.decl.value
+    };
+    resolved.set(prop, v)
+  };
+
+  ResolvedPlaneStyle(resolved.chill(), diags.toArray())
+}
+
+// ============================================================================
+// Incremental SKStore Engine (`StyleEngine`)
+// ============================================================================
+
+class StyleEngine private (
+  prefix: String,
+  rulesHdl: SKStore.EHandle<SKStore.SID, StyleRule>,
+  nodesHdl: SKStore.EHandle<SKStore.SID, StyledNode>,
+  statesHdl: SKStore.EHandle<SKStore.SID, StateMaskFile>,
+  containersHdl: SKStore.EHandle<SKStore.SID, ContainerMetrics>,
+  rootTokensHdl: SKStore.EHandle<SKStore.SID, CssValue>,
+  ruleIndexHdl: SKStore.EHandle<SelectorBucket, RuleRefFile>,
+  matchedRulesHdl: SKStore.EHandle<SKStore.SID, MatchedRulesFile>,
+  resolvedTokensHdl: SKStore.LHandle<NodeTokenKey, ResolvedTokenFile>,
+  layoutStyleHdl: SKStore.EHandle<SKStore.SID, ResolvedPlaneStyle>,
+  paintStyleHdl: SKStore.EHandle<SKStore.SID, ResolvedPlaneStyle>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String = "rcss",
+  ): StyleEngine {
+    baseDir = SKStore.DirName::create(`/rcss/${prefix}/`);
+
+    rulesHdl = context.mkdir(
+      SKStore.SID::keyType,
+      StyleRule::type,
+      baseDir.sub("rules"),
+      Array[],
+      true,
+    );
+    nodesHdl = context.mkdir(
+      SKStore.SID::keyType,
+      StyledNode::type,
+      baseDir.sub("nodes"),
+      Array[],
+      true,
+    );
+    statesHdl = context.mkdir(
+      SKStore.SID::keyType,
+      StateMaskFile::type,
+      baseDir.sub("states"),
+      Array[],
+      true,
+    );
+    containersHdl = context.mkdir(
+      SKStore.SID::keyType,
+      ContainerMetrics::type,
+      baseDir.sub("containers"),
+      Array[(SKStore.SID("root"), ContainerMetrics{})],
+      true,
+    );
+    rootTokensHdl = context.mkdir(
+      SKStore.SID::keyType,
+      CssValue::baseType,
+      baseDir.sub("root-tokens"),
+      Array[],
+      true,
+    );
+
+    // Stage 1: Index rules by their most selective local bucket.
+    ruleIndexHdl = rulesHdl.map(
+      SelectorBucket::baseKeyType,
+      RuleRefFile::type,
+      context,
+      baseDir.sub("rule-index"),
+      (_ctx, writer, _key, values) ~> {
+        r = values.first;
+        writer.set(bucketForRule(r), RuleRefFile(r.id))
+      },
+    );
+
+    // Stage 2: Match static node metadata + container metrics against indexed
+    // rules (independent of transient `:hover` / `:focus` state!).
+    matchedRulesHdl = nodesHdl.map(
+      SKStore.SID::keyType,
+      MatchedRulesFile::type,
+      context,
+      baseDir.sub("matched-rules"),
+      (ctx, writer, key, values) ~> {
+        node = values.first;
+        cKey = SKStore.SID(node.containerId.default("root"));
+        metrics = containersHdl.maybeGet(ctx, cKey).default(ContainerMetrics{});
+        seenIds = mutable Set<String>[];
+        matched = mutable Vector<StyleRule>[];
+        for (bucket in bucketsForNode(node)) {
+          for (ref in ruleIndexHdl.getArray(ctx, bucket)) {
+            if (seenIds.contains(ref.ruleId)) continue;
+            seenIds.add(ref.ruleId);
+            rulesHdl.maybeGet(ctx, SKStore.SID(ref.ruleId)).each(r -> {
+              if (
+                node.matchesSelectorBase(r.selector) &&
+                r.query.matches(metrics)
+              ) {
+                matched.push(r)
+              }
+            })
+          }
+        };
+        // Sort canonically by rule id so SKStore equality is order-independent.
+        sortedRules = matched.toArray().sortedBy(r ~> r.id);
+        hasStateLayout = false;
+        hasStatePaint = false;
+        hasStateToken = false;
+        for (r in sortedRules) {
+          if (!r.selector.states.isEmpty()) {
+            for (d in r.declarations) {
+              d.property.plane() match {
+              | LayoutPlane() -> !hasStateLayout = true
+              | PaintPlane() -> !hasStatePaint = true
+              | TokenPlane() -> !hasStateToken = true
+              }
+            }
+          }
+        };
+        writer.set(
+          key,
+          MatchedRulesFile(
+            sortedRules,
+            hasStateLayout,
+            hasStatePaint,
+            hasStateToken,
+          ),
+        )
+      },
+    );
+
+    // Stage 3: Per-(nodeId, tokenName) lazy token resolution with parent
+    // inheritance. Editing `--accent` invalidates ONLY nodes reading `--accent`!
+    resolvedTokensHdl = SKStore.LHandle::create(
+      NodeTokenKey::keyType,
+      ResolvedTokenFile::type,
+      context,
+      baseDir.sub("resolved-tokens"),
+      (ctx, self, key) ~> {
+        tokProp = CustomToken(key.token);
+        nKey = SKStore.SID(key.nodeId);
+        nodesHdl.maybeGet(ctx, nKey) match {
+        | None() ->
+          // Fallback directly to rootTokensHdl.
+          Array[
+            ResolvedTokenFile(
+              rootTokensHdl.maybeGet(ctx, SKStore.SID(key.token)),
+            ),
+          ]
+        | Some(node) ->
+          m = matchedRulesHdl
+            .maybeGet(ctx, nKey)
+            .default(MatchedRulesFile(Array[], false, false, false));
+          stateMask = if (m.hasStatefulTokenRule) {
+            statesHdl
+              .maybeGet(ctx, nKey)
+              .map(f -> f.mask)
+              .default(StateMask::none)
+          } else {
+            StateMask::none
+          };
+          cands = mutable Vector<Candidate>[];
+          for (r in m.rules) {
+            if (!stateMask.contains(r.selector.states)) continue;
+            for (d in r.declarations) {
+              if (d.property == tokProp) {
+                cands.push(
+                  Candidate(r.id, r.precedence(), r.effectiveLayer(), d),
+                )
+              }
+            }
+          };
+          for (d in node.inlineDecls) {
+            if (d.property == tokProp) {
+              cands.push(
+                Candidate(
+                  `inline:${node.id}`,
+                  (LayerCaller().rank(), 1, 0, 0, 0, 0),
+                  LayerCaller(),
+                  d,
+                ),
+              )
+            }
+          };
+          if (!cands.isEmpty()) {
+            // Preserve raw `ValVar(...)` values here so the caller's
+            // `resolveCssValue` resolves transitive token chains and detects
+            // cycles (`--a: var(--b); --b: var(--a)`) deterministically!
+            planeRes = resolvePlaneCandidates(
+              cands.toArray(),
+              (_t: String) -> ResolvedTokenFile(None()),
+              false,
+            );
+            Array[
+              ResolvedTokenFile(planeRes.get(tokProp), planeRes.diagnostics),
+            ]
+          } else {
+            node.parentId match {
+            | Some(pid) ->
+              parentRes = self
+                .maybeGet(ctx, NodeTokenKey(pid, key.token))
+                .default(ResolvedTokenFile(None()));
+              Array[parentRes]
+            | None() ->
+              Array[
+                ResolvedTokenFile(
+                  rootTokensHdl.maybeGet(ctx, SKStore.SID(key.token)),
+                ),
+              ]
+            }
+          }
+        }
+      },
+    );
+
+    // Helper: collect candidates for one plane on `nodeId`.
+    // Crucially: does NOT read `statesHdl[nodeId]` if no matched rule touches
+    // this plane under a pseudo-state! Therefore, hovering a button whose
+    // `:hover` rule only changes `background-color` NEVER even wakes
+    // `layoutStyleHdl[buttonId]`!
+    buildPlane = (
+      ctx: mutable SKStore.Context,
+      key: SKStore.SID,
+      targetPlane: CssPlane,
+    ) ~> {
+      node = nodesHdl.get(ctx, key);
+      m = matchedRulesHdl
+        .maybeGet(ctx, key)
+        .default(MatchedRulesFile(Array[], false, false, false));
+      needsState = targetPlane match {
+      | LayoutPlane() -> m.hasStatefulLayoutRule
+      | PaintPlane() -> m.hasStatefulPaintRule
+      | TokenPlane() -> m.hasStatefulTokenRule
+      };
+      stateMask = if (needsState) {
+        statesHdl.maybeGet(ctx, key).map(f -> f.mask).default(StateMask::none)
+      } else {
+        StateMask::none
+      };
+      cands = mutable Vector<Candidate>[];
+      for (r in m.rules) {
+        if (!stateMask.contains(r.selector.states)) continue;
+        for (d in r.declarations) {
+          if (d.property.plane() == targetPlane) {
+            cands.push(Candidate(r.id, r.precedence(), r.effectiveLayer(), d))
+          }
+        }
+      };
+      for (d in node.inlineDecls) {
+        if (d.property.plane() == targetPlane) {
+          cands.push(
+            Candidate(
+              `inline:${node.id}`,
+              (LayerCaller().rank(), 1, 0, 0, 0, 0),
+              LayerCaller(),
+              d,
+            ),
+          )
+        }
+      };
+      resolvePlaneCandidates(cands.toArray(), tokName ->
+        resolvedTokensHdl
+          .maybeGet(ctx, NodeTokenKey(node.id, tokName))
+          .default(ResolvedTokenFile(None()))
+      )
+    };
+
+    // Stage 4: Layout plane (isolated from paint-only state transitions).
+    layoutStyleHdl = nodesHdl.map(
+      SKStore.SID::keyType,
+      ResolvedPlaneStyle::type,
+      context,
+      baseDir.sub("layout-style"),
+      (ctx, writer, key, _values) ~> {
+        writer.set(key, buildPlane(ctx, key, LayoutPlane()))
+      },
+    );
+
+    // Stage 5: Paint plane (recomputes only affected nodes on hover/token).
+    paintStyleHdl = nodesHdl.map(
+      SKStore.SID::keyType,
+      ResolvedPlaneStyle::type,
+      context,
+      baseDir.sub("paint-style"),
+      (ctx, writer, key, _values) ~> {
+        writer.set(key, buildPlane(ctx, key, PaintPlane()))
+      },
+    );
+
+    StyleEngine(
+      prefix,
+      rulesHdl,
+      nodesHdl,
+      statesHdl,
+      containersHdl,
+      rootTokensHdl,
+      ruleIndexHdl,
+      matchedRulesHdl,
+      resolvedTokensHdl,
+      layoutStyleHdl,
+      paintStyleHdl,
+    )
+  }
+
+  // ---- Input mutations (outside reactive computations) ----
+
+  fun setRule(context: mutable SKStore.Context, rule: StyleRule): void {
+    this.rulesHdl.writeArray(context, SKStore.SID(rule.id), Array[rule])
+  }
+
+  fun removeRule(context: mutable SKStore.Context, ruleId: String): void {
+    this.rulesHdl.writeArray(context, SKStore.SID(ruleId), Array[])
+  }
+
+  // Parses and installs a full CSS stylesheet; returns parse diagnostics.
+  fun addStyleSheet(
+    context: mutable SKStore.Context,
+    source: String,
+    sourceName: String = "sheet.rcss",
+    scope: ?String = None(),
+    defaultLayer: CssLayer = LayerComponent(),
+  ): Array<CssDiagnostic> {
+    res = parseStyleSheet(source, sourceName, scope, defaultLayer);
+    for (r in res.rules) this.setRule(context, r);
+    res.diagnostics
+  }
+
+  fun setNode(context: mutable SKStore.Context, node: StyledNode): void {
+    this.nodesHdl.writeArray(context, SKStore.SID(node.id), Array[node])
+  }
+
+  fun removeNode(context: mutable SKStore.Context, nodeId: String): void {
+    this.nodesHdl.writeArray(context, SKStore.SID(nodeId), Array[])
+  }
+
+  fun setState(
+    context: mutable SKStore.Context,
+    nodeId: String,
+    mask: StateMask,
+  ): void {
+    this.statesHdl.writeArray(
+      context,
+      SKStore.SID(nodeId),
+      Array[StateMaskFile(mask)],
+    )
+  }
+
+  fun setContainer(
+    context: mutable SKStore.Context,
+    containerId: String,
+    metrics: ContainerMetrics,
+  ): void {
+    this.containersHdl.writeArray(
+      context,
+      SKStore.SID(containerId),
+      Array[metrics],
+    )
+  }
+
+  fun setRootToken(
+    context: mutable SKStore.Context,
+    tokenName: String,
+    value: CssValue,
+  ): void {
+    this.rootTokensHdl.writeArray(context, SKStore.SID(tokenName), Array[value])
+  }
+
+  // ---- Tracked reads (for downstream reactive maps) ----
+
+  fun layoutStyle(
+    context: mutable SKStore.Context,
+    nodeId: String,
+  ): ResolvedPlaneStyle {
+    this.layoutStyleHdl.maybeGet(context, SKStore.SID(nodeId)).default(
+      ResolvedPlaneStyle::empty,
+    )
+  }
+
+  fun paintStyle(
+    context: mutable SKStore.Context,
+    nodeId: String,
+  ): ResolvedPlaneStyle {
+    this.paintStyleHdl.maybeGet(context, SKStore.SID(nodeId)).default(
+      ResolvedPlaneStyle::empty,
+    )
+  }
+
+  fun resolveToken(
+    context: mutable SKStore.Context,
+    nodeId: String,
+    tokenName: String,
+  ): ResolvedTokenFile {
+    this.resolvedTokensHdl.maybeGet(
+      context,
+      NodeTokenKey(nodeId, tokenName),
+    ).default(ResolvedTokenFile(None()))
+  }
+
+  // ---- Untracked reads (host / tests) ----
+
+  fun unsafeLayoutStyle(
+    context: readonly SKStore.Context,
+    nodeId: String,
+  ): ResolvedPlaneStyle {
+    this.layoutStyleHdl.unsafeMaybeGet(context, SKStore.SID(nodeId)).default(
+      ResolvedPlaneStyle::empty,
+    )
+  }
+
+  fun unsafePaintStyle(
+    context: readonly SKStore.Context,
+    nodeId: String,
+  ): ResolvedPlaneStyle {
+    this.paintStyleHdl.unsafeMaybeGet(context, SKStore.SID(nodeId)).default(
+      ResolvedPlaneStyle::empty,
+    )
+  }
+
+  fun unsafeDiagnostics(
+    context: readonly SKStore.Context,
+    nodeId: String,
+  ): Array<CssDiagnostic> {
+    l = this.unsafeLayoutStyle(context, nodeId).diagnostics;
+    p = this.unsafePaintStyle(context, nodeId).diagnostics;
+    l.concat(p)
+  }
+}
+
+module end;

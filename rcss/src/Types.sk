@@ -1,0 +1,716 @@
+module RCss;
+
+// ============================================================================
+// RCss — Deterministic Types, Properties, Values, Selectors & Diagnostics
+// ============================================================================
+
+// Source location for actionable parse & conflict diagnostics.
+value class SourceLoc(
+  line: Int = 0,
+  col: Int = 0,
+  source: String = "",
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    prefix = if (this.source.isEmpty()) "" else `${this.source}:`;
+    `${prefix}${this.line}:${this.col}`
+  }
+}
+
+// Structured error/diagnostic codes (all deterministic, zero silent ambiguity).
+base class DiagnosticCode uses Hashable, Equality, Show {
+  children =
+  | ForbiddenImportant()
+  | UnsupportedSelector()
+  | DuplicatePropertyInRule()
+  | PropertyConflict()
+  | UnknownProperty()
+  | InvalidValue()
+  | SyntaxError()
+  | CyclicVariable()
+  | UnresolvedVariable()
+
+  fun toString(): String
+  | ForbiddenImportant() -> "FORBIDDEN_IMPORTANT"
+  | UnsupportedSelector() -> "UNSUPPORTED_SELECTOR"
+  | DuplicatePropertyInRule() -> "DUPLICATE_PROPERTY_IN_RULE"
+  | PropertyConflict() -> "PROPERTY_CONFLICT"
+  | UnknownProperty() -> "UNKNOWN_PROPERTY"
+  | InvalidValue() -> "INVALID_VALUE"
+  | SyntaxError() -> "SYNTAX_ERROR"
+  | CyclicVariable() -> "CYCLIC_VARIABLE"
+  | UnresolvedVariable() -> "UNRESOLVED_VARIABLE"
+}
+
+class CssDiagnostic(
+  code: DiagnosticCode,
+  message: String,
+  loc: SourceLoc = SourceLoc(),
+  optSecondLoc: ?SourceLoc = None(),
+  optProperty: ?String = None(),
+  optHint: ?String = None(),
+) extends SKStore.File uses Hashable, Equality, Show {
+  fun toString(): String {
+    parts = mutable Vector<String>[
+      `[${this.code}] ${this.loc}: ${this.message}`,
+    ];
+    this.optProperty.each(p -> parts.push(`(property: ${p})`));
+    this.optSecondLoc.each(l -> parts.push(`(conflicts with ${l})`));
+    this.optHint.each(h -> parts.push(`hint: ${h}`));
+    parts.join(" ")
+  }
+}
+
+// Fixed 6-layer precedence hierarchy (strict total order; no `!important`).
+base class CssLayer uses Hashable, Orderable, Show {
+  children =
+  | LayerDefaults()
+  | LayerTheme()
+  | LayerComponent()
+  | LayerComponentState()
+  | LayerCaller()
+  | LayerCallerState()
+
+  fun rank(): Int
+  | LayerDefaults() -> 0
+  | LayerTheme() -> 1
+  | LayerComponent() -> 2
+  | LayerComponentState() -> 3
+  | LayerCaller() -> 4
+  | LayerCallerState() -> 5
+
+  // Promotes a base layer to its state counterpart when the selector carries
+  // pseudo-states (`:hover`, `:focus`, `:disabled`, ...).
+  fun withState(): CssLayer
+  | LayerComponent() -> LayerComponentState()
+  | LayerCaller() -> LayerCallerState()
+  | other -> other
+
+  fun compare(other: CssLayer): Order {
+    this.rank().compare(other.rank())
+  }
+
+  fun toString(): String
+  | LayerDefaults() -> "defaults"
+  | LayerTheme() -> "theme"
+  | LayerComponent() -> "component"
+  | LayerComponentState() -> "component-state"
+  | LayerCaller() -> "caller"
+  | LayerCallerState() -> "caller-state"
+
+  static fun parse(name: String): ?CssLayer {
+    name.lowercase() match {
+    | "defaults" | "reset" -> Some(LayerDefaults())
+    | "theme" -> Some(LayerTheme())
+    | "component" -> Some(LayerComponent())
+    | "override" | "caller" -> Some(LayerCaller())
+    | _ -> None()
+    }
+  }
+}
+
+// Finite interaction & semantic pseudo-state bitmask with canonical total order:
+//   hover (1) < focus (2) < active (4) < checked (8) < indeterminate (16) <
+//   invalid (32) < disabled (64).
+value class StateMask(bits: Int = 0) uses Hashable, Orderable, Show {
+  const none: StateMask = StateMask(0);
+  const hover: StateMask = StateMask(1);
+  const focus: StateMask = StateMask(2);
+  const active: StateMask = StateMask(4);
+  const checked: StateMask = StateMask(8);
+  const indeterminate: StateMask = StateMask(16);
+  const invalid: StateMask = StateMask(32);
+  const disabled: StateMask = StateMask(64);
+
+  fun union(other: StateMask): StateMask {
+    StateMask(this.bits.or(other.bits))
+  }
+
+  fun contains(required: StateMask): Bool {
+    this.bits.and(required.bits) == required.bits
+  }
+
+  fun isEmpty(): Bool {
+    this.bits == 0
+  }
+
+  // Number of distinct states required by this selector.
+  fun count(): Int {
+    c = 0;
+    b = this.bits;
+    while (b != 0) {
+      if (b.and(1) != 0) !c = c + 1;
+      !b = b.ushr(1)
+    };
+    c
+  }
+
+  // Canonical state precedence: (stateCount, bitmask).
+  // More specific combined states (e.g. `:hover:focus`, count=2) beat single
+  // states (count=1); among single states, `disabled > invalid > ... > hover`.
+  fun precedence(): (Int, Int) {
+    (this.count(), this.bits)
+  }
+
+  static fun fromPseudoName(name: String): ?StateMask {
+    name.lowercase() match {
+    | "hover" -> Some(StateMask::hover)
+    | "focus" | "focus-visible" -> Some(StateMask::focus)
+    | "active" -> Some(StateMask::active)
+    | "checked" -> Some(StateMask::checked)
+    | "indeterminate" -> Some(StateMask::indeterminate)
+    | "invalid" -> Some(StateMask::invalid)
+    | "disabled" -> Some(StateMask::disabled)
+    | _ -> None()
+    }
+  }
+
+  fun toString(): String {
+    if (this.bits == 0) return "";
+    out = mutable Vector<String>[];
+    if (this.contains(StateMask::hover)) out.push(":hover");
+    if (this.contains(StateMask::focus)) out.push(":focus");
+    if (this.contains(StateMask::active)) out.push(":active");
+    if (this.contains(StateMask::checked)) out.push(":checked");
+    if (this.contains(StateMask::indeterminate)) out.push(":indeterminate");
+    if (this.contains(StateMask::invalid)) out.push(":invalid");
+    if (this.contains(StateMask::disabled)) out.push(":disabled");
+    out.join("")
+  }
+}
+
+// Reactive plane classification: separates Layout invalidation from Paint
+// invalidation and Token inheritance in SKStore.
+base class CssPlane uses Hashable, Equality, Show {
+  children =
+  | TokenPlane()
+  | LayoutPlane()
+  | PaintPlane()
+
+  fun toString(): String
+  | TokenPlane() -> "token"
+  | LayoutPlane() -> "layout"
+  | PaintPlane() -> "paint"
+}
+
+// Strongly-typed atomic CSS properties (shorthands are desugared at parse time).
+base class CssProperty uses Hashable, Orderable, Show {
+  children =
+  // Custom token `--foo`
+  | CustomToken(name: String)
+
+  // ---- Layout Plane ----
+  | PropDisplay()
+  | PropDirection()
+  | PropMainAlign()
+  | PropCrossAlign()
+  | PropWrap()
+  | PropFlex()
+  | PropWidth()
+  | PropHeight()
+  | PropMinWidth()
+  | PropMaxWidth()
+  | PropMinHeight()
+  | PropMaxHeight()
+  | PropPaddingTop()
+  | PropPaddingRight()
+  | PropPaddingBottom()
+  | PropPaddingLeft()
+  | PropMarginTop()
+  | PropMarginRight()
+  | PropMarginBottom()
+  | PropMarginLeft()
+  | PropRowGap()
+  | PropColumnGap()
+  | PropBorderTopWidth()
+  | PropBorderRightWidth()
+  | PropBorderBottomWidth()
+  | PropBorderLeftWidth()
+  | PropFontFamily()
+  | PropFontSize()
+  | PropFontWeight()
+  | PropLineHeight()
+  | PropTextAlign()
+  | PropOverflow()
+
+  // ---- Paint Plane ----
+  | PropColor()
+  | PropBackgroundColor()
+  | PropBorderTopColor()
+  | PropBorderRightColor()
+  | PropBorderBottomColor()
+  | PropBorderLeftColor()
+  | PropBorderTopLeftRadius()
+  | PropBorderTopRightRadius()
+  | PropBorderBottomRightRadius()
+  | PropBorderBottomLeftRadius()
+  | PropOpacity()
+  | PropBoxShadow()
+  | PropCursor()
+  | PropTextDecoration()
+  | PropZIndex()
+
+  fun plane(): CssPlane {
+    this match {
+    | CustomToken _ -> TokenPlane()
+    | PropDisplay()
+    | PropDirection()
+    | PropMainAlign()
+    | PropCrossAlign()
+    | PropWrap()
+    | PropFlex()
+    | PropWidth()
+    | PropHeight()
+    | PropMinWidth()
+    | PropMaxWidth()
+    | PropMinHeight()
+    | PropMaxHeight()
+    | PropPaddingTop()
+    | PropPaddingRight()
+    | PropPaddingBottom()
+    | PropPaddingLeft()
+    | PropMarginTop()
+    | PropMarginRight()
+    | PropMarginBottom()
+    | PropMarginLeft()
+    | PropRowGap()
+    | PropColumnGap()
+    | PropBorderTopWidth()
+    | PropBorderRightWidth()
+    | PropBorderBottomWidth()
+    | PropBorderLeftWidth()
+    | PropFontFamily()
+    | PropFontSize()
+    | PropFontWeight()
+    | PropLineHeight()
+    | PropTextAlign()
+    | PropOverflow() ->
+      LayoutPlane()
+    | PropColor()
+    | PropBackgroundColor()
+    | PropBorderTopColor()
+    | PropBorderRightColor()
+    | PropBorderBottomColor()
+    | PropBorderLeftColor()
+    | PropBorderTopLeftRadius()
+    | PropBorderTopRightRadius()
+    | PropBorderBottomRightRadius()
+    | PropBorderBottomLeftRadius()
+    | PropOpacity()
+    | PropBoxShadow()
+    | PropCursor()
+    | PropTextDecoration()
+    | PropZIndex() ->
+      PaintPlane()
+    }
+  }
+
+  fun isInherited(): Bool {
+    this match {
+    | CustomToken _
+    | PropColor()
+    | PropFontFamily()
+    | PropFontSize()
+    | PropFontWeight()
+    | PropLineHeight()
+    | PropTextAlign()
+    | PropCursor() ->
+      true
+    | _ -> false
+    }
+  }
+
+  fun cssName(): String
+  | CustomToken(n) -> n
+  | PropDisplay() -> "display"
+  | PropDirection() -> "flex-direction"
+  | PropMainAlign() -> "justify-content"
+  | PropCrossAlign() -> "align-items"
+  | PropWrap() -> "flex-wrap"
+  | PropFlex() -> "flex-grow"
+  | PropWidth() -> "width"
+  | PropHeight() -> "height"
+  | PropMinWidth() -> "min-width"
+  | PropMaxWidth() -> "max-width"
+  | PropMinHeight() -> "min-height"
+  | PropMaxHeight() -> "max-height"
+  | PropPaddingTop() -> "padding-top"
+  | PropPaddingRight() -> "padding-right"
+  | PropPaddingBottom() -> "padding-bottom"
+  | PropPaddingLeft() -> "padding-left"
+  | PropMarginTop() -> "margin-top"
+  | PropMarginRight() -> "margin-right"
+  | PropMarginBottom() -> "margin-bottom"
+  | PropMarginLeft() -> "margin-left"
+  | PropRowGap() -> "row-gap"
+  | PropColumnGap() -> "column-gap"
+  | PropBorderTopWidth() -> "border-top-width"
+  | PropBorderRightWidth() -> "border-right-width"
+  | PropBorderBottomWidth() -> "border-bottom-width"
+  | PropBorderLeftWidth() -> "border-left-width"
+  | PropFontFamily() -> "font-family"
+  | PropFontSize() -> "font-size"
+  | PropFontWeight() -> "font-weight"
+  | PropLineHeight() -> "line-height"
+  | PropTextAlign() -> "text-align"
+  | PropOverflow() -> "overflow"
+  | PropColor() -> "color"
+  | PropBackgroundColor() -> "background-color"
+  | PropBorderTopColor() -> "border-top-color"
+  | PropBorderRightColor() -> "border-right-color"
+  | PropBorderBottomColor() -> "border-bottom-color"
+  | PropBorderLeftColor() -> "border-left-color"
+  | PropBorderTopLeftRadius() -> "border-top-left-radius"
+  | PropBorderTopRightRadius() -> "border-top-right-radius"
+  | PropBorderBottomRightRadius() -> "border-bottom-right-radius"
+  | PropBorderBottomLeftRadius() -> "border-bottom-left-radius"
+  | PropOpacity() -> "opacity"
+  | PropBoxShadow() -> "box-shadow"
+  | PropCursor() -> "cursor"
+  | PropTextDecoration() -> "text-decoration"
+  | PropZIndex() -> "z-index"
+
+  fun toString(): String {
+    this.cssName()
+  }
+
+  static fun parseAtomic(name: String): ?CssProperty {
+    if (name.startsWith("--") && name.length() > 2) {
+      return Some(CustomToken(name))
+    };
+    name.lowercase() match {
+    | "display" -> Some(PropDisplay())
+    | "flex-direction" -> Some(PropDirection())
+    | "justify-content" -> Some(PropMainAlign())
+    | "align-items" -> Some(PropCrossAlign())
+    | "flex-wrap" -> Some(PropWrap())
+    | "flex-grow" | "flex" -> Some(PropFlex())
+    | "width" -> Some(PropWidth())
+    | "height" -> Some(PropHeight())
+    | "min-width" -> Some(PropMinWidth())
+    | "max-width" -> Some(PropMaxWidth())
+    | "min-height" -> Some(PropMinHeight())
+    | "max-height" -> Some(PropMaxHeight())
+    | "padding-top" -> Some(PropPaddingTop())
+    | "padding-right" -> Some(PropPaddingRight())
+    | "padding-bottom" -> Some(PropPaddingBottom())
+    | "padding-left" -> Some(PropPaddingLeft())
+    | "margin-top" -> Some(PropMarginTop())
+    | "margin-right" -> Some(PropMarginRight())
+    | "margin-bottom" -> Some(PropMarginBottom())
+    | "margin-left" -> Some(PropMarginLeft())
+    | "row-gap" -> Some(PropRowGap())
+    | "column-gap" -> Some(PropColumnGap())
+    | "border-top-width" -> Some(PropBorderTopWidth())
+    | "border-right-width" -> Some(PropBorderRightWidth())
+    | "border-bottom-width" -> Some(PropBorderBottomWidth())
+    | "border-left-width" -> Some(PropBorderLeftWidth())
+    | "font-family" -> Some(PropFontFamily())
+    | "font-size" -> Some(PropFontSize())
+    | "font-weight" -> Some(PropFontWeight())
+    | "line-height" -> Some(PropLineHeight())
+    | "text-align" -> Some(PropTextAlign())
+    | "overflow" -> Some(PropOverflow())
+    | "color" -> Some(PropColor())
+    | "background-color" | "background" -> Some(PropBackgroundColor())
+    | "border-top-color" -> Some(PropBorderTopColor())
+    | "border-right-color" -> Some(PropBorderRightColor())
+    | "border-bottom-color" -> Some(PropBorderBottomColor())
+    | "border-left-color" -> Some(PropBorderLeftColor())
+    | "border-top-left-radius" -> Some(PropBorderTopLeftRadius())
+    | "border-top-right-radius" -> Some(PropBorderTopRightRadius())
+    | "border-bottom-right-radius" -> Some(PropBorderBottomRightRadius())
+    | "border-bottom-left-radius" -> Some(PropBorderBottomLeftRadius())
+    | "opacity" -> Some(PropOpacity())
+    | "box-shadow" -> Some(PropBoxShadow())
+    | "cursor" -> Some(PropCursor())
+    | "text-decoration" -> Some(PropTextDecoration())
+    | "z-index" -> Some(PropZIndex())
+    | _ -> None()
+    }
+  }
+}
+
+// ============================================================================
+// Typed CSS Values (RGBA color, length units, keywords, shadows, `var(--*)`)
+// ============================================================================
+
+value class RgbaColor(
+  r: Int,
+  g: Int,
+  b: Int,
+  a: Int = 255,
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    `rgba(${this.r}, ${this.g}, ${this.b}, ${this.a})`
+  }
+}
+
+base class LengthUnit uses Hashable, Orderable, Show {
+  children =
+  | UnitPx()
+  | UnitPercent()
+  | UnitRem()
+  | UnitEm()
+  | UnitVw()
+  | UnitVh()
+
+  fun toString(): String
+  | UnitPx() -> "px"
+  | UnitPercent() -> "%"
+  | UnitRem() -> "rem"
+  | UnitEm() -> "em"
+  | UnitVw() -> "vw"
+  | UnitVh() -> "vh"
+}
+
+class ShadowSpec(
+  offsetX: Float,
+  offsetY: Float,
+  blur: Float,
+  spread: Float,
+  color: RgbaColor,
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    `${this.offsetX}px ${this.offsetY}px ${this.blur}px ${this.spread}px ${
+      this.color
+    }`
+  }
+}
+
+base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
+  children =
+  | ValKeyword(keyword: String)
+  | ValNumber(value: Float)
+  | ValLength(value: Float, unit: LengthUnit = UnitPx())
+  | ValColor(color: RgbaColor)
+  | ValString(value: String)
+  | ValShadow(shadow: ShadowSpec)
+  | ValVar(token: String, fallback: ?CssValue = None())
+  | ValInherit()
+  | ValInitial()
+
+  static fun baseType(obj: SKStore.File): CssValue {
+    obj match {
+    | x @ CssValue _ -> x
+    | _ -> invariant_violation("RCss: expected CssValue")
+    }
+  }
+
+  fun toString(): String
+  | ValKeyword(k) -> k
+  | ValNumber(n) -> `${n}`
+  | ValLength(v, u) -> `${v}${u}`
+  | ValColor(c) -> c.toString()
+  | ValString(s) -> `"${s}"`
+  | ValShadow(sh) -> sh.toString()
+  | ValVar(t, optFb) ->
+    optFb match {
+    | Some(fb) -> `var(${t}, ${fb})`
+    | None() -> `var(${t})`
+    }
+  | ValInherit() -> "inherit"
+  | ValInitial() -> "initial"
+}
+
+// ============================================================================
+// Local Selectors, Container/Media Queries & Style Rules
+// ============================================================================
+
+// Attribute matcher (`[variant="primary"]`, `[disabled]`).
+class AttrMatch(
+  name: String,
+  optValue: ?String = None(),
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    this.optValue match {
+    | Some(v) -> `[${this.name}="${v}"]`
+    | None() -> `[${this.name}]`
+    }
+  }
+}
+
+// Strictly local selector (no ancestor/sibling combinators, no `#id`, no `:has`).
+class LocalSelector{
+  tag: ?String = None(),
+  classes: Array<String> = Array[],
+  attrs: Array<AttrMatch> = Array[],
+  part: ?String = None(),
+  states: StateMask = StateMask::none,
+} uses Hashable, Orderable, Show {
+  // Deterministic specificity tuple: (class+attr+part count, tag count).
+  // States live in their own precedence component so `:hover` vs base never
+  // relies on artificial class-count inflation.
+  fun specificity(): (Int, Int) {
+    classLike =
+      this.classes.size() +
+      this.attrs.size() +
+      (if (this.part.isSome()) 1 else 0);
+    tagCount = if (this.tag.isSome()) 1 else 0;
+    (classLike, tagCount)
+  }
+
+  fun toString(): String {
+    out = mutable Vector<String>[];
+    this.tag.each(t -> out.push(t));
+    for (c in this.classes) out.push(`.${c}`);
+    for (a in this.attrs) out.push(a.toString());
+    this.part.each(p -> out.push(`::part(${p})`));
+    st = this.states.toString();
+    if (!st.isEmpty()) out.push(st);
+    if (out.isEmpty()) "*" else out.join("")
+  }
+}
+
+// Optional `@container` / `@media` guard evaluated locally against the node's
+// nearest `ContainerMetrics`.
+class QueryCondition{
+  minWidth: ?Float = None(),
+  maxWidth: ?Float = None(),
+  minHeight: ?Float = None(),
+  maxHeight: ?Float = None(),
+  prefersDark: ?Bool = None(),
+} uses Hashable, Orderable, Show {
+  const always: QueryCondition = QueryCondition{};
+
+  fun isAlways(): Bool {
+    this.minWidth.isNone() &&
+      this.maxWidth.isNone() &&
+      this.minHeight.isNone() &&
+      this.maxHeight.isNone() &&
+      this.prefersDark.isNone()
+  }
+
+  fun matches(metrics: ContainerMetrics): Bool {
+    this.minWidth match {
+    | Some(mw) if (metrics.width < mw) -> return false
+    | _ -> void
+    };
+    this.maxWidth match {
+    | Some(xw) if (metrics.width > xw) -> return false
+    | _ -> void
+    };
+    this.minHeight match {
+    | Some(mh) if (metrics.height < mh) -> return false
+    | _ -> void
+    };
+    this.maxHeight match {
+    | Some(xh) if (metrics.height > xh) -> return false
+    | _ -> void
+    };
+    this.prefersDark match {
+    | Some(dark) if (metrics.darkMode != dark) -> return false
+    | _ -> void
+    };
+    true
+  }
+
+  fun toString(): String {
+    if (this.isAlways()) return "";
+    parts = mutable Vector<String>[];
+    this.minWidth.each(v -> parts.push(`min-width: ${v}px`));
+    this.maxWidth.each(v -> parts.push(`max-width: ${v}px`));
+    this.minHeight.each(v -> parts.push(`min-height: ${v}px`));
+    this.maxHeight.each(v -> parts.push(`max-height: ${v}px`));
+    this.prefersDark.each(d ->
+      parts.push(`prefers-color-scheme: ${if (d) "dark" else "light"}`)
+    );
+    `(${parts.join(" and ")})`
+  }
+}
+
+class ContainerMetrics{
+  width: Float = 0.0,
+  height: Float = 0.0,
+  darkMode: Bool = false,
+  scale: Float = 1.0,
+} extends SKStore.File uses Hashable, Equality
+
+// One atomic declaration inside a rule.
+class CssDecl(
+  property: CssProperty,
+  value: CssValue,
+  loc: SourceLoc = SourceLoc(),
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    `${this.property}: ${this.value};`
+  }
+}
+
+// One deterministic rule stored under a stable `RuleId` in SKStore.
+class StyleRule{
+  id: String,
+  // `None()` = global rule (allowed for Defaults / Theme / Caller);
+  // `Some(scope)` = strictly isolated to nodes belonging to `scope`.
+  scope: ?String = None(),
+  layer: CssLayer = LayerComponent(),
+  selector: LocalSelector = LocalSelector{},
+  query: QueryCondition = QueryCondition::always,
+  declarations: Array<CssDecl> = Array[],
+  loc: SourceLoc = SourceLoc(),
+} extends SKStore.File uses Hashable, Equality {
+  // Effective layer promotes Component -> ComponentState and Caller -> CallerState
+  // automatically when the selector carries pseudo-states.
+  fun effectiveLayer(): CssLayer {
+    if (this.selector.states.isEmpty()) this.layer else this.layer.withState()
+  }
+
+  // Exact deterministic precedence tuple used for conflict detection.
+  // Two matching rules with the same `precedence()` targeting the same atomic
+  // property ALWAYS raise a `PropertyConflict` diagnostic!
+  fun precedence(): (Int, Int, Int, Int, Int, Int) {
+    layerRank = this.effectiveLayer().rank();
+    scopeRank = if (this.scope.isSome()) 1 else 0;
+    (specClass, specTag) = this.selector.specificity();
+    (stateCount, stateBits) = this.selector.states.precedence();
+    (layerRank, scopeRank, specClass, specTag, stateCount, stateBits)
+  }
+}
+
+// A styled element registered in the RCss SKStore engine.
+class StyledNode{
+  id: String,
+  tag: String = "box",
+  scope: ?String = None(),
+  classes: Array<String> = Array[],
+  attrs: Map<String, String> = Map[],
+  part: ?String = None(),
+  parentId: ?String = None(),
+  containerId: ?String = None(),
+  // Optional caller-level overrides attached directly to this element instance
+  // (layer `LayerCaller`, never overriding `LayerCallerState` unless stateful).
+  inlineDecls: Array<CssDecl> = Array[],
+} extends SKStore.File uses Equality {
+  fun matchesSelectorBase(sel: LocalSelector): Bool {
+    sel.tag match {
+    | Some(t) if (t != this.tag) -> return false
+    | _ -> void
+    };
+    sel.part match {
+    | Some(p) ->
+      this.part match {
+      | Some(np) if (np == p) -> void
+      | _ -> return false
+      }
+    | None() ->
+      // A rule without `::part(...)` does not accidentally leak onto an
+      // inner exposed part unless it matches by class/tag directly.
+      void
+    };
+    for (cls in sel.classes) {
+      if (!this.classes.contains(cls)) return false
+    };
+    for (a in sel.attrs) {
+      this.attrs.maybeGet(a.name) match {
+      | None() -> return false
+      | Some(actual) ->
+        a.optValue match {
+        | Some(expected) if (actual != expected) -> return false
+        | _ -> void
+        }
+      }
+    };
+    true
+  }
+}
+
+module end;

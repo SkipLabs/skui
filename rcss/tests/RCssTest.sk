@@ -1,0 +1,421 @@
+module alias T = SKTest;
+
+module RCssTest;
+
+@test
+fun parserRejectsImportantCombinatorsIdsAndDuplicates(): void {
+  // 1. `!important` is strictly forbidden.
+  r1 = RCss.parseStyleSheet(".btn { color: red !important; }");
+  T.expectTrue(!r1.isOk());
+  T.expectEq(r1.diagnostics[0].code, RCss.ForbiddenImportant());
+
+  // 2. Ancestor / child / sibling combinators and `#id` are forbidden.
+  r2 = RCss.parseStyleSheet(".parent .child { color: blue; }");
+  T.expectTrue(!r2.isOk());
+  T.expectEq(r2.diagnostics[0].code, RCss.UnsupportedSelector());
+
+  r3 = RCss.parseStyleSheet(".a > .b { color: blue; }");
+  T.expectTrue(!r3.isOk());
+  T.expectEq(r3.diagnostics[0].code, RCss.UnsupportedSelector());
+
+  r4 = RCss.parseStyleSheet("#hero { color: blue; }");
+  T.expectTrue(!r4.isOk());
+  T.expectEq(r4.diagnostics[0].code, RCss.UnsupportedSelector());
+
+  r5 = RCss.parseStyleSheet(".card:has(.btn) { color: blue; }");
+  T.expectTrue(!r5.isOk());
+  T.expectEq(r5.diagnostics[0].code, RCss.UnsupportedSelector());
+
+  // 3. Duplicate atomic property in the same rule (including via shorthand
+  //    overlap: `padding` + `padding-left`) is rejected deterministically.
+  r6 = RCss.parseStyleSheet(".box { padding: 8px 16px; padding-left: 24px; }");
+  T.expectTrue(!r6.isOk());
+  T.expectEq(r6.diagnostics[0].code, RCss.DuplicatePropertyInRule());
+  T.expectEq(r6.diagnostics[0].optProperty, Some("padding-left"))
+}
+
+@test
+fun parserDesugarsShorthandsLayersQueriesAndTypedBuilder(): void {
+  css = `
+    @layer theme {
+      * {
+        --accent: #2563eb;
+        --surface: rgba(255, 255, 255, 1);
+      }
+    }
+    @layer component {
+      button.primary[size="lg"] {
+        padding: 8px 16px;
+        gap: 6px;
+        border: 1px solid var(--accent);
+        border-radius: 6px;
+        background-color: var(--accent);
+        box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.2);
+      }
+      button.primary:hover {
+        background-color: #1d4ed8;
+      }
+    }
+    @container (min-width: 600px) {
+      @layer override {
+        .primary {
+          padding: 12px 24px;
+        }
+      }
+    }
+  `;
+  parsed = RCss.parseStyleSheet(css, "button.rcss");
+  T.expectTrue(parsed.isOk());
+  T.expectEq(parsed.rules.size(), 4);
+
+  // Typed Skip builder produces identical IR rules.
+  typedRule = RCss.rule{
+    id => "typed-1",
+    layer => RCss.LayerCaller(),
+    classes => Array["primary"],
+    declarations => Array[
+      RCss.decl(RCss.PropBackgroundColor(), RCss.rgba(220, 38, 38)),
+      RCss.decl(RCss.PropPaddingLeft(), RCss.px(20.0)),
+    ],
+  };
+  T.expectEq(typedRule.effectiveLayer(), RCss.LayerCaller());
+  T.expectEq(typedRule.declarations.size(), 2)
+}
+
+@test
+fun strictConflictDetectionIsOrderIndependentAndResolvedByLayer(): void {
+  // Two competing classes at the exact same layer & specificity MUST trigger
+  // `PropertyConflict`, regardless of registration order!
+  ctx1 = SKStore.Context::create{}.mclone();
+  eng1 = RCss.StyleEngine::create(ctx1, "order-ab");
+  _ = eng1.addStyleSheet(
+    ctx1,
+    ".bg-red { background-color: #ef4444; }\n.bg-blue { background-color: #3b82f6; }",
+    "a.rcss",
+  );
+  eng1.setNode(
+    ctx1,
+    RCss.StyledNode{
+      id => "n1",
+      tag => "box",
+      classes => Array["bg-red", "bg-blue"],
+    },
+  );
+  ctx1.update();
+
+  p1 = eng1.unsafePaintStyle(ctx1, "n1");
+  T.expectTrue(p1.hasConflicts());
+  T.expectEq(p1.diagnostics[0].code, RCss.PropertyConflict());
+  T.expectEq(p1.diagnostics[0].optProperty, Some("background-color"));
+  T.expectTrue(p1.get(RCss.PropBackgroundColor()).isNone());
+
+  // Reverse declaration order -> exact same conflict diagnostic!
+  ctx2 = SKStore.Context::create{}.mclone();
+  eng2 = RCss.StyleEngine::create(ctx2, "order-ba");
+  _ = eng2.addStyleSheet(
+    ctx2,
+    ".bg-blue { background-color: #3b82f6; }\n.bg-red { background-color: #ef4444; }",
+    "a.rcss",
+  );
+  eng2.setNode(
+    ctx2,
+    RCss.StyledNode{
+      id => "n1",
+      tag => "box",
+      classes => Array["bg-blue", "bg-red"],
+    },
+  );
+  ctx2.update();
+
+  p2 = eng2.unsafePaintStyle(ctx2, "n1");
+  T.expectTrue(p2.hasConflicts());
+  T.expectEq(p2.diagnostics[0].code, RCss.PropertyConflict());
+
+  // Moving one rule to `@layer override` resolves the conflict cleanly without `!important`!
+  eng1.setRule(
+    ctx1,
+    RCss.rule{
+      id => "override-blue",
+      layer => RCss.LayerCaller(),
+      classes => Array["bg-blue"],
+      declarations => Array[
+        RCss.decl(RCss.PropBackgroundColor(), RCss.rgba(59, 130, 246)),
+      ],
+    },
+  );
+  ctx1.update();
+  pResolved = eng1.unsafePaintStyle(ctx1, "n1");
+  T.expectTrue(pResolved.isOk());
+  T.expectEq(
+    pResolved.get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(59, 130, 246)),
+  )
+}
+
+@test
+fun canonicalStatePrecedenceAndComponentScopeIsolation(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "states-scope");
+
+  // Component-scoped rules for "Button" must NEVER leak onto "Card".
+  _ = eng.addStyleSheet(
+    ctx,
+    `
+      .item { background-color: #ffffff; }
+      .item:hover { background-color: #dbeafe; }
+      .item:disabled { background-color: #e5e7eb; }
+      .item:hover:focus { background-color: #93c5fd; }
+    `,
+    "button.rcss",
+    Some("Button"),
+  );
+
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "btn",
+      scope => Some("Button"),
+      classes => Array["item"],
+    },
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "card",
+      scope => Some("Card"),
+      classes => Array["item"],
+    },
+  );
+  ctx.update();
+
+  // Scope isolation: Card does not receive Button's `.item` style.
+  T.expectTrue(
+    eng.unsafePaintStyle(ctx, "card").get(RCss.PropBackgroundColor()).isNone(),
+  );
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "btn").get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(255, 255, 255)),
+  );
+
+  // Single state `:hover` beats base.
+  eng.setState(ctx, "btn", RCss.StateMask::hover);
+  ctx.update();
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "btn").get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(219, 234, 254)),
+  );
+
+  // Canonical state priority: `:disabled` beats `:hover` when both are active.
+  eng.setState(
+    ctx,
+    "btn",
+    RCss.StateMask::hover.union(RCss.StateMask::disabled),
+  );
+  ctx.update();
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "btn").get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(229, 231, 235)),
+  );
+
+  // Combined state `:hover:focus` (count=2) beats single `:disabled` (count=1).
+  eng.setState(
+    ctx,
+    "btn",
+    RCss.StateMask::hover.union(RCss.StateMask::focus).union(
+      RCss.StateMask::disabled,
+    ),
+  );
+  ctx.update();
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "btn").get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(147, 197, 253)),
+  )
+}
+
+@test
+fun incrementalSKStoreIsolationHoverTokensAndContainerQueries(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "inc-iso");
+
+  eng.setRootToken(ctx, "--accent", RCss.rgba(37, 99, 235));
+  eng.setRootToken(ctx, "--danger", RCss.rgba(220, 38, 38));
+  eng.setContainer(
+    ctx,
+    "panel",
+    RCss.ContainerMetrics{width => 400.0, height => 300.0, darkMode => false},
+  );
+
+  _ = eng.addStyleSheet(
+    ctx,
+    `
+      .btn {
+        padding: 8px 16px;
+        background-color: var(--accent);
+      }
+      .btn:hover {
+        background-color: #1d4ed8;
+      }
+      .alert {
+        padding: 10px;
+        color: var(--danger);
+      }
+      @container (min-width: 600px) {
+        @layer override {
+          .btn {
+            padding: 14px 28px;
+          }
+        }
+      }
+    `,
+    "ui.rcss",
+  );
+
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "btn1",
+      tag => "button",
+      classes => Array["btn"],
+      containerId => Some("panel"),
+    },
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "alert1",
+      tag => "box",
+      classes => Array["alert"],
+      containerId => Some("panel"),
+    },
+  );
+  ctx.update();
+
+  // 1. Paint-only `:hover` on `btn1` updates ONLY `paintStyleHdl["btn1"]`!
+  //    `layoutStyleHdl` has ZERO changes and `alert1` has ZERO changes!
+  t0 = ctx.getTick();
+  eng.setState(ctx, "btn1", RCss.StateMask::hover);
+  ctx.update();
+
+  layoutChanges1 = ctx
+    .unsafeGetEagerDir(eng.layoutStyleHdl.dirName)
+    .getChangesAfter(t0).i1;
+  paintChanges1 = ctx
+    .unsafeGetEagerDir(eng.paintStyleHdl.dirName)
+    .getChangesAfter(t0).i1;
+
+  T.expectEq(layoutChanges1.size(), 0);
+  T.expectEq(paintChanges1.size(), 1);
+  T.expectTrue(paintChanges1.contains(SKStore.SID("btn1")));
+
+  // 2. Updating `--danger` token wakes ONLY `alert1`'s paint plane, NOT `btn1`!
+  t1 = ctx.getTick();
+  eng.setRootToken(ctx, "--danger", RCss.rgba(185, 28, 28));
+  ctx.update();
+
+  layoutChanges2 = ctx
+    .unsafeGetEagerDir(eng.layoutStyleHdl.dirName)
+    .getChangesAfter(t1).i1;
+  paintChanges2 = ctx
+    .unsafeGetEagerDir(eng.paintStyleHdl.dirName)
+    .getChangesAfter(t1).i1;
+
+  T.expectEq(layoutChanges2.size(), 0);
+  T.expectEq(paintChanges2.size(), 1);
+  T.expectTrue(paintChanges2.contains(SKStore.SID("alert1")));
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "alert1").get(RCss.PropColor()),
+    Some(RCss.rgba(185, 28, 28)),
+  );
+
+  // 3. Growing container `panel` past 600px activates `@container (min-width: 600px)`
+  //    and updates `btn1`'s layout plane (padding 14px 28px) without touching `alert1`!
+  t2 = ctx.getTick();
+  eng.setContainer(
+    ctx,
+    "panel",
+    RCss.ContainerMetrics{width => 720.0, height => 300.0, darkMode => false},
+  );
+  ctx.update();
+
+  layoutChanges3 = ctx
+    .unsafeGetEagerDir(eng.layoutStyleHdl.dirName)
+    .getChangesAfter(t2).i1;
+  T.expectEq(layoutChanges3.size(), 1);
+  T.expectTrue(layoutChanges3.contains(SKStore.SID("btn1")));
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "btn1").get(RCss.PropPaddingTop()),
+    Some(RCss.px(14.0)),
+  );
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "btn1").get(RCss.PropPaddingLeft()),
+    Some(RCss.px(28.0)),
+  )
+}
+
+@test
+fun tokenInheritanceOverridesAndCycleDetection(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "tokens");
+
+  eng.setRootToken(ctx, "--fg", RCss.rgba(15, 23, 42));
+  _ = eng.addStyleSheet(
+    ctx,
+    `
+      .dark-section { --fg: #f8fafc; }
+      .label { color: var(--fg); }
+      .cyclic { --a: var(--b); --b: var(--a); color: var(--a); }
+      .missing { color: var(--nope); }
+      .with-fallback { color: var(--nope, #10b981); }
+    `,
+    "tok.rcss",
+  );
+
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "root-lbl", classes => Array["label"]},
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "dark", classes => Array["dark-section"]},
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "dark-lbl",
+      parentId => Some("dark"),
+      classes => Array["label"],
+    },
+  );
+  eng.setNode(ctx, RCss.StyledNode{id => "cyc", classes => Array["cyclic"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "miss", classes => Array["missing"]});
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "fb", classes => Array["with-fallback"]},
+  );
+  ctx.update();
+
+  // Root label inherits root `--fg`; dark child inherits dark section's `--fg`.
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "root-lbl").get(RCss.PropColor()),
+    Some(RCss.rgba(15, 23, 42)),
+  );
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "dark-lbl").get(RCss.PropColor()),
+    Some(RCss.rgba(248, 250, 252)),
+  );
+
+  // Cycle detected deterministically without infinite recursion.
+  cycStyle = eng.unsafePaintStyle(ctx, "cyc");
+  T.expectTrue(cycStyle.diagnostics.any(d -> d.code is RCss.CyclicVariable _));
+
+  // Unresolved var without fallback produces diagnostic; with fallback succeeds.
+  missStyle = eng.unsafePaintStyle(ctx, "miss");
+  T.expectTrue(
+    missStyle.diagnostics.any(d -> d.code is RCss.UnresolvedVariable _),
+  );
+  fbStyle = eng.unsafePaintStyle(ctx, "fb");
+  T.expectTrue(fbStyle.isOk());
+  T.expectEq(fbStyle.get(RCss.PropColor()), Some(RCss.rgba(16, 185, 129)))
+}
+
+module end;
