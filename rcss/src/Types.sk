@@ -319,6 +319,39 @@ base class CssProperty uses Hashable, Orderable, Show {
     }
   }
 
+  // Inherited typographic & cursor properties grouped by reactive plane so
+  // layout inheritance (`font-*`, `line-height`, `text-align`) stays strictly
+  // separated from paint inheritance (`color`, `cursor`).
+  static fun inheritedForPlane(plane: CssPlane): Array<CssProperty> {
+    plane match {
+    | LayoutPlane() ->
+      Array[
+        PropFontFamily(),
+        PropFontSize(),
+        PropFontWeight(),
+        PropLineHeight(),
+        PropTextAlign(),
+      ]
+    | PaintPlane() -> Array[PropColor(), PropCursor()]
+    | TokenPlane() -> Array[]
+    }
+  }
+
+  // Canonical CSS initial value returned when a property explicitly sets
+  // `initial` (resetting inheritance) or has no ancestor definition.
+  fun initialValue(): ?CssValue {
+    this match {
+    | PropFontFamily() -> Some(ValString("sans"))
+    | PropFontSize() -> Some(ValLength(14.0, UnitPx()))
+    | PropFontWeight() -> Some(ValNumber(400.0))
+    | PropLineHeight() -> Some(ValNumber(1.2))
+    | PropTextAlign() -> Some(ValKeyword("left"))
+    | PropColor() -> Some(ValColor(RgbaColor(15, 23, 42, 255)))
+    | PropCursor() -> Some(ValKeyword("default"))
+    | _ -> None()
+    }
+  }
+
   fun cssName(): String
   | CustomToken(n) -> n
   | PropDisplay() -> "display"

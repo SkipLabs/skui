@@ -418,4 +418,163 @@ fun tokenInheritanceOverridesAndCycleDetection(): void {
   T.expectEq(fbStyle.get(RCss.PropColor()), Some(RCss.rgba(16, 185, 129)))
 }
 
+@test
+fun typographicInheritanceResetAndPlaneIsolation(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "typo-inherit");
+
+  _ = eng.addStyleSheet(
+    ctx,
+    `
+      .root-panel {
+        font-family: "RobotoMono";
+        font-size: 16px;
+        font-weight: 600;
+        line-height: 1.5;
+        text-align: center;
+        color: #1e293b;
+        cursor: pointer;
+        padding: 12px;
+        background-color: #ffffff;
+      }
+      .root-panel:hover {
+        background-color: #e2e8f0;
+      }
+      .mid {
+        font-size: 18px;
+      }
+      .reset-node {
+        font-family: initial;
+        color: initial;
+      }
+      .explicit-bg {
+        background-color: inherit;
+      }
+    `,
+    "typo.rcss",
+  );
+
+  // Tree: root -> mid -> leaf, plus root -> reset and root -> expBg.
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "root", classes => Array["root-panel"]},
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "mid",
+      parentId => Some("root"),
+      classes => Array["mid"],
+    },
+  );
+  eng.setNode(ctx, RCss.StyledNode{id => "leaf", parentId => Some("mid")});
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "reset",
+      parentId => Some("root"),
+      classes => Array["reset-node"],
+    },
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "expBg",
+      parentId => Some("root"),
+      classes => Array["explicit-bg"],
+    },
+  );
+  ctx.update();
+
+  // 1. `leaf` inherits typographic layout props from `root` (and overridden
+  //    `font-size: 18px` from `mid`), plus `color`/`cursor` on PaintPlane,
+  //    while NOT inheriting non-inherited `padding` or `background-color`!
+  leafL = eng.unsafeLayoutStyle(ctx, "leaf");
+  leafP = eng.unsafePaintStyle(ctx, "leaf");
+  T.expectEq(
+    leafL.get(RCss.PropFontFamily()),
+    Some(RCss.ValString("RobotoMono")),
+  );
+  T.expectEq(leafL.get(RCss.PropFontSize()), Some(RCss.px(18.0)));
+  T.expectEq(leafL.get(RCss.PropFontWeight()), Some(RCss.ValNumber(600.0)));
+  T.expectEq(leafL.get(RCss.PropLineHeight()), Some(RCss.ValNumber(1.5)));
+  T.expectEq(leafL.get(RCss.PropTextAlign()), Some(RCss.kw("center")));
+  T.expectTrue(leafL.get(RCss.PropPaddingTop()).isNone());
+
+  T.expectEq(leafP.get(RCss.PropColor()), Some(RCss.rgba(30, 41, 59)));
+  T.expectEq(leafP.get(RCss.PropCursor()), Some(RCss.kw("pointer")));
+  T.expectTrue(leafP.get(RCss.PropBackgroundColor()).isNone());
+
+  // 2. `initial` resets inherited properties back to canonical CSS defaults.
+  resetL = eng.unsafeLayoutStyle(ctx, "reset");
+  resetP = eng.unsafePaintStyle(ctx, "reset");
+  T.expectEq(resetL.get(RCss.PropFontFamily()), Some(RCss.ValString("sans")));
+  T.expectEq(resetL.get(RCss.PropFontSize()), Some(RCss.px(16.0)));
+  T.expectEq(resetP.get(RCss.PropColor()), Some(RCss.rgba(15, 23, 42)));
+
+  // 3. Explicit `background-color: inherit` pulls parent's non-inherited bg.
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "expBg").get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(255, 255, 255)),
+  );
+
+  // 4. SKStore `getArrayFilter` isolation check:
+  //    Hovering `root` changes ONLY `root`'s `background-color` (non-inherited).
+  //    `leaf` (and `mid`) must have ZERO invalidation in BOTH `layoutStyleHdl`
+  //    and `paintStyleHdl`, while `expBg` (which explicitly wrote
+  //    `background-color: inherit`) DOES update!
+  t0 = ctx.getTick();
+  eng.setState(ctx, "root", RCss.StateMask::hover);
+  ctx.update();
+
+  layoutDiff = ctx
+    .unsafeGetEagerDir(eng.layoutStyleHdl.dirName)
+    .getChangesAfter(t0).i1;
+  paintDiff = ctx
+    .unsafeGetEagerDir(eng.paintStyleHdl.dirName)
+    .getChangesAfter(t0).i1;
+
+  T.expectEq(layoutDiff.size(), 0);
+  T.expectTrue(paintDiff.contains(SKStore.SID("root")));
+  T.expectTrue(paintDiff.contains(SKStore.SID("expBg")));
+  T.expectTrue(!paintDiff.contains(SKStore.SID("mid")));
+  T.expectTrue(!paintDiff.contains(SKStore.SID("leaf")));
+  T.expectTrue(!paintDiff.contains(SKStore.SID("reset")));
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "expBg").get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(226, 232, 240)),
+  );
+
+  // 5. Changing `mid`'s `font-size` propagates down to `leaf`'s layoutStyle
+  //    without waking `paintStyleHdl` or `root`/`reset`!
+  t1 = ctx.getTick();
+  eng.setRule(
+    ctx,
+    RCss.rule{
+      id => "mid-override",
+      layer => RCss.LayerCaller(),
+      classes => Array["mid"],
+      declarations => Array[RCss.decl(RCss.PropFontSize(), RCss.px(22.0))],
+    },
+  );
+  ctx.update();
+
+  layoutDiff2 = ctx
+    .unsafeGetEagerDir(eng.layoutStyleHdl.dirName)
+    .getChangesAfter(t1).i1;
+  paintDiff2 = ctx
+    .unsafeGetEagerDir(eng.paintStyleHdl.dirName)
+    .getChangesAfter(t1).i1;
+
+  T.expectEq(paintDiff2.size(), 0);
+  T.expectTrue(layoutDiff2.contains(SKStore.SID("mid")));
+  T.expectTrue(layoutDiff2.contains(SKStore.SID("leaf")));
+  T.expectTrue(!layoutDiff2.contains(SKStore.SID("root")));
+  T.expectTrue(!layoutDiff2.contains(SKStore.SID("reset")));
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "leaf").get(RCss.PropFontSize()),
+    Some(RCss.px(22.0)),
+  )
+}
+
 module end;
