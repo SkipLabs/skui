@@ -1,0 +1,406 @@
+module RUiWasm;
+
+// ============================================================================
+// WASM32 Host Bindings & Exports (`extra/src/WasmHost.sk`)
+//
+// Compiled only when targeting `wasm32-unknown-unknown` (via `build.sk`).
+// Keeps the JS <-> WASM ABI minimal and explicit:
+// - Values cross the boundary as JSON strings (`JSON.decode` / `encode`),
+//   avoiding per-node FFI handle churn;
+// - JS callbacks and HTMLImageElements are referenced by integer handles
+//   with deterministic `SKStore.ExternalPointer` cleanup;
+// - Events dispatch synchronously through `WasmApp.dispatch` and return a
+//   JSON array of host effects (`cursor`, `timer`, `copy`, `paste`, `quit`).
+// ============================================================================
+
+@cpp_extern("SKIP_RUiWasm_jsApply")
+private native fun jsApply(handleId: UInt32, argsJson: String): ?String;
+
+@cpp_extern("SKIP_RUiWasm_jsDeleteHandle")
+private native fun jsDeleteHandle(handleId: UInt32): void;
+
+@cpp_extern("SKIP_RUiWasm_jsRequestPictureResize")
+private native fun jsRequestPictureResize(
+  pictureId: UInt32,
+  width: UInt32,
+  height: UInt32,
+): void;
+
+@cpp_extern("SKIP_RUiWasm_jsDeletePicture")
+private native fun jsDeletePicture(pictureId: UInt32): void;
+
+@cpp_extern("SKIP_RUiWasm_jsPictureAsTexture")
+private native fun jsPictureAsTexture(pictureId: UInt32, ctxId: UInt32): UInt32;
+
+@cpp_extern("SKIP_RUiWasm_jsNotifyEffects")
+private native fun jsNotifyEffects(effectsJson: String): void;
+
+// WASM callback handle backed by `SKStore.ExternalPointer` for automatic
+// JS-side release when evicted from SKStore.
+class WasmCallbackHandle private (
+  private eptr: SKStore.ExternalPointer,
+) extends CallbackHandle {
+  static fun make(id: UInt32): this {
+    static(SKStore.ExternalPointer::create(id, deleteHandleCb))
+  }
+
+  fun apply(args: Array<JSON.Value>): ?JSON.Value {
+    payload = JSON.Array(Vector::createFromItems(args)).encode();
+    jsApply(this.eptr.value, payload).map(JSON.decode)
+  }
+
+  fun ==(other: CallbackHandle): Bool {
+    other match {
+    | o @ WasmCallbackHandle _ -> this.eptr.value == o.eptr.value
+    | _ -> false
+    }
+  }
+}
+
+private fun deleteHandleCb(id: UInt32): void {
+  jsDeleteHandle(id)
+}
+
+// WASM browser picture backed by an `HTMLImageElement` handle in JS.
+class WasmPicture private (
+  width: Int,
+  height: Int,
+  private eptr: SKStore.ExternalPointer,
+) extends Ui.Picture, SKStore.File uses Hashable, HasClassName {
+  static fun make(id: UInt32, width: Int, height: Int): this {
+    static(width, height, SKStore.ExternalPointer::create(id, deletePictureCb))
+  }
+
+  fun getSize(): Geometry.ISize {
+    Geometry.ISize(this.width, this.height)
+  }
+
+  fun resized(_width: Int, _height: Int): ?Ui.Picture {
+    Some(this)
+  }
+
+  fun id(): UInt32 {
+    this.eptr.value
+  }
+
+  fun hash(): Int {
+    Hashable.combine(this.getClassName().hash(), this.eptr.value)
+  }
+}
+
+private fun deletePictureCb(id: UInt32): void {
+  jsDeletePicture(id)
+}
+
+fun wasmPictureToTexturable(
+  picture: Ui.Picture,
+  linear: Bool = true,
+): ?GL.Texturable {
+  picture match {
+  | img @ Ui.Image _ ->
+    Some(GLTexture.Image(Some(img.data), linear, img.width, img.height))
+  | Ui.EmptyPicture _ -> None()
+  | wp @ WasmPicture _ ->
+    Some(
+      GL.LamTexturable(
+        gl ~> gl.importTexture(jsPictureAsTexture(wp.id(), gl.id)),
+        wp.width,
+        wp.height,
+      ),
+    )
+  }
+}
+
+// Global singleton slot holding the active `WasmApp` instance in the browser.
+// Stored outside SKStore so each exported entry point updates it cleanly
+// inside an obstack without leaking temporary allocations.
+mutable class ActiveAppBox(mutable app: ?WasmApp = None())
+
+fun activeAppKey(): String {
+  "RUiWasm.ActiveApp"
+}
+
+// Initializes a new `WasmApp` from a root JSON string and initial viewport.
+@wasm_export("SKIP_RUiWasm_init")
+fun wasmInit(
+  rootJsonStr: String,
+  width: Int,
+  height: Int,
+  fontsInit: (mutable SKStore.Context, RUi.FontStore) ~> void,
+): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  rootJson = JSON.decode(rootJsonStr);
+  support = SKUIGL.DrawableSupport(wasmPictureToTexturable);
+  app = WasmApp::create(
+    rootJson,
+    width,
+    height,
+    fontsInit,
+    support,
+    "wasm",
+    Some((picId, dw, dh) ~>
+      jsRequestPictureResize(uint32(picId), uint32(dw), uint32(dh))
+    ),
+  );
+  SKStore.destroySkuiObstackWithValue(pos, app)
+}
+
+@wasm_export("SKIP_RUiWasm_createProp")
+fun wasmCreateProp(
+  app: WasmApp,
+  scope: String,
+  name: String,
+  initialJson: String,
+): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  (next, _n) = app.createProp(scope, JSON.decode(initialJson), Some(name));
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_createCombine")
+fun wasmCreateCombine(
+  app: WasmApp,
+  scope: String,
+  name: String,
+  depsJson: String,
+  combineScope: String,
+  combineId: Int,
+  optWriteScope: ?String,
+  writeId: Int,
+): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  deps = jsonAsArray(JSON.decode(depsJson)).filterMap(v -> decodePropRef(v));
+  optWId = if (writeId > 0) Some(writeId) else None();
+  (next, _n) = app.createCombine(
+    scope,
+    deps,
+    combineScope,
+    combineId,
+    optWriteScope,
+    optWId,
+    Some(name),
+  );
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_getProp")
+fun wasmGetProp(app: WasmApp, scope: String, name: String): String {
+  pos = SKStore.newSkuiObstack();
+  (_next, v) = app.getProp(scope, name);
+  SKStore.destroySkuiObstackWithValue(pos, v.encode())
+}
+
+@wasm_export("SKIP_RUiWasm_setProp")
+fun wasmSetProp(
+  app: WasmApp,
+  scope: String,
+  name: String,
+  valueJson: String,
+): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  next = app.setProp(scope, name, JSON.decode(valueJson));
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_registerHandle")
+fun wasmRegisterHandle(app: WasmApp, scope: String, id: UInt32): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  next = app.registerHandle(scope, id.toInt(), WasmCallbackHandle::make(id));
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_unregisterHandle")
+fun wasmUnregisterHandle(app: WasmApp, scope: String, id: UInt32): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  next = app.unregisterHandle(scope, id.toInt());
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_registerPicture")
+fun wasmRegisterPicture(
+  app: WasmApp,
+  id: UInt32,
+  width: Int,
+  height: Int,
+): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  pic = WasmPicture::make(id, width, height);
+  next = app.registerPicture(id.toInt(), width, height, pic);
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_unregisterPicture")
+fun wasmUnregisterPicture(app: WasmApp, id: UInt32): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  next = app.unregisterPicture(id.toInt());
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_pictureResized")
+fun wasmPictureResized(
+  app: WasmApp,
+  pictureId: UInt32,
+  width: Int,
+  height: Int,
+  resultId: UInt32,
+  optError: ?String,
+): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  optRes = if (resultId.toInt() > 0) Some(resultId.toInt()) else None();
+  next = app.completePictureResize(
+    pictureId.toInt(),
+    width,
+    height,
+    optRes,
+    optError,
+  );
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_alert")
+fun wasmAlert(app: WasmApp, message: String, optTitle: ?String): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  next = app.openAlert(message, optTitle);
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_dialog")
+fun wasmDialog(app: WasmApp, dialogJson: String): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  next = app.openDialogJson(JSON.decode(dialogJson));
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_resize")
+fun wasmResize(app: WasmApp, width: Int, height: Int): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  next = app.resize(width, height);
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_frame")
+fun wasmFrame(
+  app: WasmApp,
+  cid: UInt32,
+  width: Int,
+  height: Int,
+  ratio: UInt32,
+  frames: UInt32,
+): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  next = app.renderFrame(cid, width, height, ratio, frames);
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+private fun wasmDispatchAndNotify(app: WasmApp, event: RUi.Event): WasmApp {
+  pos = SKStore.newSkuiObstack();
+  (next, effects) = app.dispatch(event);
+  if (!effects.isEmpty()) {
+    jsNotifyEffects(encodeHostEffects(effects).encode())
+  };
+  SKStore.destroySkuiObstackWithValue(pos, next)
+}
+
+@wasm_export("SKIP_RUiWasm_pointerMove")
+fun wasmPointerMove(app: WasmApp, x: Float, y: Float): WasmApp {
+  wasmDispatchAndNotify(app, RUi.PointerMove{position => Geometry.Offset(x, y)})
+}
+
+@wasm_export("SKIP_RUiWasm_pointerButton")
+fun wasmPointerButton(
+  app: WasmApp,
+  x: Float,
+  y: Float,
+  button: UInt32,
+  pressed: Bool,
+  shift: Bool,
+  ctrl: Bool,
+  alt: Bool,
+  meta: Bool,
+  clickCount: Int,
+): WasmApp {
+  btn: RUi.PointerButton = button.toInt() match {
+  | 1 -> RUi.PointerMiddle()
+  | 2 -> RUi.PointerSecondary()
+  | _ -> RUi.PointerPrimary()
+  };
+  mods = RUi.Modifiers{shift, ctrl, alt, meta};
+  pos = Geometry.Offset(x, y);
+  ev: RUi.Event = if (pressed) {
+    RUi.PointerDown{
+      position => pos,
+      button => btn,
+      modifiers => mods,
+      clickCount,
+    }
+  } else {
+    RUi.PointerUp{position => pos, button => btn, modifiers => mods}
+  };
+  wasmDispatchAndNotify(app, ev)
+}
+
+@wasm_export("SKIP_RUiWasm_pointerWheel")
+fun wasmPointerWheel(
+  app: WasmApp,
+  x: Float,
+  y: Float,
+  deltaX: Float,
+  deltaY: Float,
+  shift: Bool,
+  ctrl: Bool,
+  alt: Bool,
+  meta: Bool,
+): WasmApp {
+  wasmDispatchAndNotify(
+    app,
+    RUi.PointerWheel{
+      position => Geometry.Offset(x, y),
+      deltaX,
+      deltaY,
+      modifiers => RUi.Modifiers{shift, ctrl, alt, meta},
+    },
+  )
+}
+
+@wasm_export("SKIP_RUiWasm_keyDown")
+fun wasmKeyDown(
+  app: WasmApp,
+  code: String,
+  key: String,
+  shift: Bool,
+  ctrl: Bool,
+  alt: Bool,
+  meta: Bool,
+  repeat: Bool,
+): WasmApp {
+  wasmDispatchAndNotify(
+    app,
+    RUi.KeyDown{
+      key => decodeBrowserKeyCode(code, key),
+      modifiers => RUi.Modifiers{shift, ctrl, alt, meta},
+      repeat,
+    },
+  )
+}
+
+@wasm_export("SKIP_RUiWasm_textInput")
+fun wasmTextInput(app: WasmApp, text: String): WasmApp {
+  wasmDispatchAndNotify(app, RUi.TextInput{text})
+}
+
+@wasm_export("SKIP_RUiWasm_timer")
+fun wasmTimer(app: WasmApp, id: String): WasmApp {
+  wasmDispatchAndNotify(app, RUi.TimerEvent{id})
+}
+
+@wasm_export("SKIP_RUiWasm_paste")
+fun wasmPaste(app: WasmApp, mimeType: String, data: String): WasmApp {
+  content = if (mimeType == "text/plain" || mimeType.isEmpty()) {
+    RUi.ClipboardContent::plain(data)
+  } else {
+    RUi.ClipboardContent::empty.withText(RUi.ClipboardMime(mimeType), data)
+  };
+  wasmDispatchAndNotify(app, RUi.PasteEvent{content})
+}
+
+module end;

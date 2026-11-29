@@ -1,0 +1,699 @@
+module RUiWasm;
+
+// ============================================================================
+// RUi JS / WASM Bridge — Core Reactive Stores (ScopeStore, HandleStore,
+// PictureStore)
+//
+// Everything stays strictly incremental in SKStore (no `pre/` directories,
+// no writes inside reactive computations, per-key `SKStore.EHandle` /
+// `SKStore.LHandle`).
+// ============================================================================
+
+// Wrapper around `JSON.Value` stored in SKStore input & derived directories.
+class JsonFile(value: JSON.Value) extends SKStore.File uses Equality {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ JsonFile _ -> x
+    | _ -> invariant_violation("RUiWasm: expected JsonFile")
+    }
+  }
+}
+
+// ============================================================================
+// 1. JS Callback Handle Store (`HandleStore`)
+// ============================================================================
+
+// Opaque invocable JS callback (implemented by WasmHandle in wasm32 or a
+// Skip lambda `LocalCallbackHandle` for unit tests / native hosts).
+base class CallbackHandle extends SKStore.File {
+  fun apply(args: Array<JSON.Value>): ?JSON.Value;
+
+  static fun baseType(obj: SKStore.File): CallbackHandle {
+    obj match {
+    | x @ CallbackHandle _ -> x
+    | _ -> invariant_violation("RUiWasm: expected CallbackHandle")
+    }
+  }
+}
+
+class LocalCallbackHandle(
+  id: Int,
+  fn: Array<JSON.Value> ~> ?JSON.Value,
+) extends CallbackHandle {
+  fun apply(args: Array<JSON.Value>): ?JSON.Value {
+    this.fn(args)
+  }
+}
+
+class HandleKey(scope: String, id: Int) extends SKStore.Key {
+  fun toString(): String {
+    `${this.scope}#${this.id}`
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | o @ HandleKey _ -> (this.scope, this.id).compare((o.scope, o.id))
+    | _ -> this.getClassName().compare(other.getClassName())
+    }
+  }
+}
+
+class IntArrayFile(value: Array<Int>) extends SKStore.File uses Equality {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ IntArrayFile _ -> x
+    | _ -> invariant_violation("RUiWasm: expected IntArrayFile")
+    }
+  }
+}
+
+// Stores JS callbacks keyed by `(scope, id)` in SKStore so dropping a scope
+// or unregistering an id removes only that key.
+class HandleStore private (
+  private handlesHdl: SKStore.EHandle<HandleKey, CallbackHandle>,
+  private scopeIdsHdl: SKStore.EHandle<SKStore.SID, IntArrayFile>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String = "wasm",
+  ): HandleStore {
+    baseDir = RUi.stageDir(prefix, "handles");
+    handlesHdl = RUi.makeInputDir(
+      HandleKey::keyType,
+      CallbackHandle::baseType,
+      context,
+      baseDir.sub("by-id"),
+      Array[],
+      true,
+    );
+    scopeIdsHdl = RUi.makeInputDir(
+      SKStore.SID::keyType,
+      IntArrayFile::type,
+      context,
+      baseDir.sub("by-scope"),
+      Array[],
+      true,
+    );
+    HandleStore(handlesHdl, scopeIdsHdl)
+  }
+
+  fun register(
+    context: mutable SKStore.Context,
+    scope: String,
+    id: Int,
+    handle: CallbackHandle,
+  ): void {
+    RUi.writeValue(context, this.handlesHdl, HandleKey(scope, id), handle);
+    cur = this.scopeIdsHdl.unsafeMaybeGet(context, SKStore.SID(scope))
+      .map(b -> b.value)
+      .default(Array[]);
+    if (!cur.contains(id)) {
+      RUi.writeValue(
+        context,
+        this.scopeIdsHdl,
+        SKStore.SID(scope),
+        IntArrayFile(cur.concat(Array[id])),
+      )
+    }
+  }
+
+  fun unregister(
+    context: mutable SKStore.Context,
+    scope: String,
+    id: Int,
+  ): void {
+    RUi.removeValue(context, this.handlesHdl, HandleKey(scope, id));
+    cur = this.scopeIdsHdl.unsafeMaybeGet(context, SKStore.SID(scope))
+      .map(b -> b.value)
+      .default(Array[]);
+    next = cur.filter(x -> x != id);
+    if (next.isEmpty()) {
+      RUi.removeValue(context, this.scopeIdsHdl, SKStore.SID(scope))
+    } else if (next.size() != cur.size()) {
+      RUi.writeValue(
+        context,
+        this.scopeIdsHdl,
+        SKStore.SID(scope),
+        IntArrayFile(next),
+      )
+    }
+  }
+
+  // Removes every handle belonging to `scope` (deterministic scope teardown).
+  fun clearScope(context: mutable SKStore.Context, scope: String): void {
+    ids = this.scopeIdsHdl.unsafeMaybeGet(context, SKStore.SID(scope))
+      .map(b -> b.value)
+      .default(Array[]);
+    for (id in ids) {
+      RUi.removeValue(context, this.handlesHdl, HandleKey(scope, id))
+    };
+    RUi.removeValue(context, this.scopeIdsHdl, SKStore.SID(scope))
+  }
+
+  fun get(
+    context: mutable SKStore.Context,
+    scope: String,
+    id: Int,
+  ): ?CallbackHandle {
+    this.handlesHdl.maybeGet(context, HandleKey(scope, id))
+  }
+
+  fun unsafeGet(
+    context: readonly SKStore.Context,
+    scope: String,
+    id: Int,
+  ): ?CallbackHandle {
+    this.handlesHdl.unsafeMaybeGet(context, HandleKey(scope, id))
+  }
+
+  fun invoke(
+    context: readonly SKStore.Context,
+    scope: String,
+    id: Int,
+    args: Array<JSON.Value> = Array[],
+  ): ?JSON.Value {
+    this.unsafeGet(context, scope, id).flatMap(h -> h.apply(args))
+  }
+}
+
+// ============================================================================
+// 2. Scoped Reactive JSON Property & Combine Store (`ScopeStore`)
+// ============================================================================
+
+class PropKey(scope: String, name: String) extends SKStore.Key {
+  fun toString(): String {
+    `${this.scope}/${this.name}`
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | o @ PropKey _ -> (this.scope, this.name).compare((o.scope, o.name))
+    | _ -> this.getClassName().compare(other.getClassName())
+    }
+  }
+}
+
+// Descriptor for a JS-defined derived property (`scope.combine(fn, deps, write)`).
+// `deps` are explicit `PropKey`s read via tracked `ScopeStore.get` inside the
+// lazy SKStore evaluation so SKStore tracks dependencies cleanly even though
+// the combining function runs in JS!
+class CombineSpec(
+  deps: Array<PropKey>,
+  combineScope: String,
+  combineHandleId: Int,
+  optWriteScope: ?String = None(),
+  optWriteHandleId: ?Int = None(),
+) extends SKStore.File uses Equality {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ CombineSpec _ -> x
+    | _ -> invariant_violation("RUiWasm: expected CombineSpec")
+    }
+  }
+}
+
+// Manages per-scope writable JSON properties and lazy derived combines in
+// SKStore. Each property has its own SKStore key `PropKey(scope, name)`:
+// writing one property invalidates ONLY the combines/components/nodes that
+// read that exact key.
+class ScopeStore private (
+  private prefix: String,
+  handles: HandleStore,
+  valuesHdl: SKStore.EHandle<PropKey, JsonFile>,
+  private combinesHdl: SKStore.EHandle<PropKey, CombineSpec>,
+  private combinedCacheHdl: SKStore.LHandle<PropKey, JsonFile>,
+  private nextPropIdHdl: SKStore.EHandle<SKStore.UnitID, SKStore.IntFile>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    handles: HandleStore,
+    prefix: String = "wasm",
+  ): ScopeStore {
+    baseDir = RUi.stageDir(prefix, "props");
+    valuesHdl = RUi.makeInputDir(
+      PropKey::keyType,
+      JsonFile::type,
+      context,
+      baseDir.sub("values"),
+      Array[],
+      true,
+    );
+    combinesHdl = RUi.makeInputDir(
+      PropKey::keyType,
+      CombineSpec::type,
+      context,
+      baseDir.sub("combines"),
+      Array[],
+      true,
+    );
+    nextPropIdHdl = RUi.makeInputDir(
+      SKStore.UnitID::keyType,
+      SKStore.IntFile::type,
+      context,
+      baseDir.sub("next-id"),
+      Array[(SKStore.UnitID::singleton, SKStore.IntFile(1))],
+      true,
+    );
+    combinedCacheHdl = SKStore.LHandle::create(
+      PropKey::keyType,
+      JsonFile::type,
+      context,
+      baseDir.sub("combined-cache"),
+      (ctx, self, key) ~> {
+        combinesHdl.maybeGet(ctx, key) match {
+        | None() -> Array[]
+        | Some(spec) ->
+          // Read every declared dependency with tracked reads so SKStore
+          // invalidates ONLY this combined key when one of its deps changes.
+          depValues = Vector::mcreate(spec.deps.size());
+          for (dep in spec.deps) {
+            v = valuesHdl.maybeGet(ctx, dep) match {
+            | Some(f) -> f.value
+            | None() ->
+              self.maybeGet(ctx, dep).map(f -> f.value).default(JSON.Null())
+            };
+            depValues.push(v)
+          };
+          res = handles
+            .get(ctx, spec.combineScope, spec.combineHandleId)
+            .flatMap(h -> h.apply(Array[JSON.Array(depValues.chill())]))
+            .default(JSON.Null());
+          Array[JsonFile(res)]
+        }
+      },
+    );
+    ScopeStore(
+      prefix,
+      handles,
+      valuesHdl,
+      combinesHdl,
+      combinedCacheHdl,
+      nextPropIdHdl,
+    )
+  }
+
+  private fun allocName(
+    context: mutable SKStore.Context,
+    prefixStr: String,
+  ): String {
+    cur = this.nextPropIdHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).value;
+    RUi.writeValue(
+      context,
+      this.nextPropIdHdl,
+      SKStore.UnitID::singleton,
+      SKStore.IntFile(cur + 1),
+    );
+    `${prefixStr}${cur}`
+  }
+
+  // Creates a new writable JSON property in `scope` and returns its name.
+  fun createProp(
+    context: mutable SKStore.Context,
+    scope: String,
+    initial: JSON.Value = JSON.Null(),
+    optName: ?String = None(),
+  ): String {
+    name = optName.default(this.allocName(context, "p"));
+    RUi.writeValue(
+      context,
+      this.valuesHdl,
+      PropKey(scope, name),
+      JsonFile(initial),
+    );
+    name
+  }
+
+  // Creates a new derived property in `scope` backed by a lazy SKStore cache.
+  fun createCombine(
+    context: mutable SKStore.Context,
+    scope: String,
+    deps: Array<PropKey>,
+    combineScope: String,
+    combineHandleId: Int,
+    optWriteScope: ?String = None(),
+    optWriteHandleId: ?Int = None(),
+    optName: ?String = None(),
+  ): String {
+    name = optName.default(this.allocName(context, "c"));
+    RUi.writeValue(
+      context,
+      this.combinesHdl,
+      PropKey(scope, name),
+      CombineSpec(
+        deps,
+        combineScope,
+        combineHandleId,
+        optWriteScope,
+        optWriteHandleId,
+      ),
+    );
+    name
+  }
+
+  // Tracked read inside reactive computations (Components, layout, paint).
+  fun get(
+    context: mutable SKStore.Context,
+    scope: String,
+    name: String,
+  ): JSON.Value {
+    key = PropKey(scope, name);
+    this.valuesHdl.maybeGet(context, key) match {
+    | Some(f) -> f.value
+    | None() ->
+      this.combinedCacheHdl.maybeGet(context, key)
+        .map(f -> f.value)
+        .default(JSON.Null())
+    }
+  }
+
+  // Untracked read for host / event callbacks.
+  fun unsafeGet(
+    context: mutable SKStore.Context,
+    scope: String,
+    name: String,
+  ): JSON.Value {
+    key = PropKey(scope, name);
+    this.valuesHdl.unsafeMaybeGet(context, key) match {
+    | Some(f) -> f.value
+    | None() ->
+      // Lazy cache requires a mutable context to populate on miss.
+      this.combinedCacheHdl.maybeGet(context, key)
+        .map(f -> f.value)
+        .default(JSON.Null())
+    }
+  }
+
+  // Writes a property (or forwards to the write-back callback for a combine).
+  fun set(
+    context: mutable SKStore.Context,
+    scope: String,
+    name: String,
+    value: JSON.Value,
+  ): void {
+    key = PropKey(scope, name);
+    this.combinesHdl.unsafeMaybeGet(context, key) match {
+    | Some(spec) ->
+      (spec.optWriteScope, spec.optWriteHandleId) match {
+      | (Some(ws), Some(wid)) ->
+        _ = this.handles.invoke(context, ws, wid, Array[value])
+      | _ -> void
+      }
+    | None() -> RUi.writeValue(context, this.valuesHdl, key, JsonFile(value))
+    }
+  }
+
+  // Returns a strongly-typed `RUi.ReadProp<T>` backed directly by this
+  // property key in SKStore (no polling, full incrementality).
+  fun typedReadProp<T: frozen>(
+    scope: String,
+    name: String,
+    decode: JSON.Value ~> T,
+  ): RUi.ReadProp<T> {
+    ScopedJsonReadProp(this, scope, name, decode)
+  }
+
+  // Returns a `RUi.Prop<String>` bridge synced with this string JSON property,
+  // or a read-only `ScopedJsonReadProp` when combined.
+  fun isCombined(
+    context: readonly SKStore.Context,
+    scope: String,
+    name: String,
+  ): Bool {
+    this.combinesHdl.unsafeMaybeGet(context, PropKey(scope, name)).isSome()
+  }
+}
+
+// Adapter exposing a `ScopeStore` entry as a native `RUi.ReadProp<T>` so any
+// `RUi.Node` field (`Value<T>`) binds directly to a JS property with full
+// SKStore dependency tracking!
+class ScopedJsonReadProp<+T: frozen>(
+  private store: ScopeStore,
+  scope: String,
+  name: String,
+  private decode: JSON.Value ~> T,
+) extends RUi.ReadProp<T> {
+  fun dirName(): SKStore.DirName {
+    RUi.stageDir("wasm-prop", `${this.scope}-${this.name}`)
+  }
+
+  fun get(context: mutable SKStore.Context): T {
+    this.decode(this.store.get(context, this.scope, this.name))
+  }
+
+  fun maybeGet(context: mutable SKStore.Context): ?T {
+    v = this.store.get(context, this.scope, this.name);
+    v match {
+    | JSON.Null() -> None()
+    | _ -> Some(this.decode(v))
+    }
+  }
+
+  fun unsafeGet(context: readonly SKStore.Context): T {
+    // Values in `valuesHdl` can be read untracked directly; for combined props
+    // callers in reducers only read writable properties.
+    v = this.store.valuesHdl.unsafeMaybeGet(
+      context,
+      PropKey(this.scope, this.name),
+    )
+      .map(f -> f.value)
+      .default(JSON.Null());
+    this.decode(v)
+  }
+
+  fun unsafeMaybeGet(context: readonly SKStore.Context): ?T {
+    this.store.valuesHdl.unsafeMaybeGet(
+      context,
+      PropKey(this.scope, this.name),
+    ).flatMap(f ->
+      f.value match {
+      | JSON.Null() -> None()
+      | other -> Some(this.decode(other))
+      }
+    )
+  }
+}
+
+// ============================================================================
+// 3. Reactive Picture Store with Power-of-2 Downscaled Texture Cache
+//    (PARITY.md section 6: replaces `engine/src/Picture.sk`)
+// ============================================================================
+
+// Computes the smallest power of two >= `size` (min 1).
+fun nextPow2(size: Int): Int {
+  if (size <= 1) return 1;
+  p = 1;
+  while (p < size) !p = p * 2;
+  p
+}
+
+// Computes aspect-preserving power-of-2 downscaled dimensions for a picture
+// requested at `(reqW, reqH)` given original `(origW, origH)`.
+// Never upscales above original size.
+fun pow2DownscaleSize(
+  origW: Int,
+  origH: Int,
+  reqW: Int,
+  reqH: Int,
+): (Int, Int) {
+  if (origW <= 0 || origH <= 0) return (0, 0);
+  targetW = Math.min(origW, Math.max(1, reqW));
+  targetH = Math.min(origH, Math.max(1, reqH));
+  if (origW >= origH) {
+    factor = origH.toFloat() / origW.toFloat();
+    w = Math.min(
+      origW,
+      nextPow2(
+        Math.max(targetW, Math.ceil(targetH.toFloat() / factor).toInt()),
+      ),
+    );
+    h = Math.max(1, Math.min(origH, Math.ceil(w.toFloat() * factor).toInt()));
+    (w, h)
+  } else {
+    factor = origW.toFloat() / origH.toFloat();
+    h = Math.min(
+      origH,
+      nextPow2(
+        Math.max(targetH, Math.ceil(targetW.toFloat() / factor).toInt()),
+      ),
+    );
+    w = Math.max(1, Math.min(origW, Math.ceil(h.toFloat() * factor).toInt()));
+    (w, h)
+  }
+}
+
+class PictureEntry(
+  id: Int,
+  width: Int,
+  height: Int,
+  picture: Ui.Picture,
+) extends SKStore.File {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ PictureEntry _ -> x
+    | _ -> invariant_violation("RUiWasm: expected PictureEntry")
+    }
+  }
+}
+
+class PictureResizeKey(
+  pictureId: Int,
+  width: Int,
+  height: Int,
+) extends SKStore.Key {
+  fun toString(): String {
+    `${this.pictureId}:${this.width}x${this.height}`
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | o @ PictureResizeKey _ ->
+      (this.pictureId, this.width, this.height).compare(
+        (o.pictureId, o.width, o.height),
+      )
+    | _ -> this.getClassName().compare(other.getClassName())
+    }
+  }
+}
+
+base class ResizedPictureStatus extends SKStore.File uses Equality {
+  children =
+  | ResizedPending()
+  | ResizedReady(pictureId: Int)
+  | ResizedError(message: String)
+
+  static fun baseType(obj: SKStore.File): ResizedPictureStatus {
+    obj match {
+    | x @ ResizedPictureStatus _ -> x
+    | _ -> invariant_violation("RUiWasm: expected ResizedPictureStatus")
+    }
+  }
+}
+
+// Reactive picture store keyed by integer picture id with power-of-2
+// downscale cache in SKStore.
+class PictureStore private (
+  private picturesHdl: SKStore.EHandle<SKStore.IID, PictureEntry>,
+  private resizedHdl: SKStore.EHandle<PictureResizeKey, ResizedPictureStatus>,
+  private resolvedCacheHdl: SKStore.LHandle<PictureResizeKey, PictureEntry>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String = "wasm",
+    onRequestResize: ?((Int, Int, Int) ~> void) = None(),
+  ): PictureStore {
+    baseDir = RUi.stageDir(prefix, "pictures");
+    picturesHdl = RUi.makeInputDir(
+      SKStore.IID::keyType,
+      PictureEntry::type,
+      context,
+      baseDir.sub("originals"),
+      Array[],
+      true,
+    );
+    resizedHdl = RUi.makeInputDir(
+      PictureResizeKey::keyType,
+      ResizedPictureStatus::baseType,
+      context,
+      baseDir.sub("resized"),
+      Array[],
+      true,
+    );
+    resolvedCacheHdl = SKStore.LHandle::create(
+      PictureResizeKey::keyType,
+      PictureEntry::type,
+      context,
+      baseDir.sub("pow2-cache"),
+      (ctx, _self, key) ~> {
+        picturesHdl.maybeGet(ctx, SKStore.IID(key.pictureId)) match {
+        | None() -> Array[]
+        | Some(orig) ->
+          (dw, dh) = pow2DownscaleSize(
+            orig.width,
+            orig.height,
+            key.width,
+            key.height,
+          );
+          if (dw >= orig.width && dh >= orig.height) {
+            Array[orig]
+          } else {
+            rKey = PictureResizeKey(key.pictureId, dw, dh);
+            resizedHdl.maybeGet(ctx, rKey) match {
+            | Some(ResizedReady(resizedId)) ->
+              picturesHdl.maybeGet(ctx, SKStore.IID(resizedId)) match {
+              | Some(resizedEntry) -> Array[resizedEntry]
+              | None() -> Array[orig]
+              }
+            | Some(ResizedError _) -> Array[orig]
+            | Some(ResizedPending()) -> Array[orig]
+            | None() ->
+              // Request asynchronous browser canvas resize; render original
+              // immediately until `completeResize` arrives.
+              onRequestResize.each(cb -> cb(key.pictureId, dw, dh));
+              Array[orig]
+            }
+          }
+        }
+      },
+    );
+    PictureStore(picturesHdl, resizedHdl, resolvedCacheHdl)
+  }
+
+  fun register(
+    context: mutable SKStore.Context,
+    id: Int,
+    width: Int,
+    height: Int,
+    picture: Ui.Picture,
+  ): void {
+    RUi.writeValue(
+      context,
+      this.picturesHdl,
+      SKStore.IID(id),
+      PictureEntry(id, width, height, picture),
+    )
+  }
+
+  fun unregister(context: mutable SKStore.Context, id: Int): void {
+    RUi.removeValue(context, this.picturesHdl, SKStore.IID(id))
+  }
+
+  fun completeResize(
+    context: mutable SKStore.Context,
+    pictureId: Int,
+    width: Int,
+    height: Int,
+    optResizedId: ?Int,
+    optError: ?String = None(),
+  ): void {
+    rKey = PictureResizeKey(pictureId, width, height);
+    (optResizedId, optError) match {
+    | (Some(rid), _) if (rid > 0) ->
+      RUi.writeValue(context, this.resizedHdl, rKey, ResizedReady(rid))
+    | (_, Some(err)) ->
+      RUi.writeValue(context, this.resizedHdl, rKey, ResizedError(err))
+    | _ -> RUi.removeValue(context, this.resizedHdl, rKey)
+    }
+  }
+
+  fun get(context: mutable SKStore.Context, id: Int): ?Ui.Picture {
+    this.picturesHdl.maybeGet(context, SKStore.IID(id)).map(e -> e.picture)
+  }
+
+  // Returns the best cached power-of-2 downscaled `Ui.Picture` for `(id, w, h)`.
+  fun getForSize(
+    context: mutable SKStore.Context,
+    id: Int,
+    width: Int,
+    height: Int,
+  ): ?Ui.Picture {
+    this.resolvedCacheHdl.maybeGet(
+      context,
+      PictureResizeKey(id, width, height),
+    ).map(e -> e.picture)
+  }
+}
+
+module end;
