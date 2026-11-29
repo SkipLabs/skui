@@ -220,8 +220,157 @@ private fun bucketsForNode(node: StyledNode): Array<SelectorBucket> {
   out.toArray()
 }
 
-// Resolves `ValVar("--foo", fallback)` recursively via `resolveToken`, detecting
-// cycles (`CyclicVariable`) and missing tokens (`UnresolvedVariable`).
+// Resolves `CalcExpr` by expanding any `CalcVar` operands, validating unit
+// dimensions & division-by-zero, and folding constant sub-expressions into a
+// single `ValLength` / `ValNumber` whenever possible (keeping `ValCalc` only
+// for genuinely mixed runtime-dependent units like `100% - 24px`).
+private fun simplifyCalcExpr(
+  expr: CalcExpr,
+  prop: CssProperty,
+  loc: SourceLoc,
+  resolveToken: String -> ResolvedTokenFile,
+  visited: SortedSet<String>,
+  diags: mutable Vector<CssDiagnostic>,
+): ?CalcExpr {
+  expr match {
+  | CalcNumber _
+  | CalcLength _ ->
+    Some(expr)
+  | CalcVar(tok, optFb) ->
+    resolved = resolveCssValue(
+      ValVar(tok, optFb),
+      prop,
+      loc,
+      resolveToken,
+      visited,
+      diags,
+    );
+    resolved match {
+    | ValNumber(n) -> Some(CalcNumber(n))
+    | ValLength(v, u) -> Some(CalcLength(v, u))
+    | ValCalc(inner) -> Some(inner)
+    | ValInitial() -> None()
+    | other ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Variable '${tok}' resolved to non-numeric value '${other}' inside calc()`,
+          loc,
+          None(),
+          Some(prop.cssName()),
+        ),
+      );
+      None()
+    }
+  | CalcBin(op, left, right) ->
+    (
+      simplifyCalcExpr(left, prop, loc, resolveToken, visited, diags),
+      simplifyCalcExpr(right, prop, loc, resolveToken, visited, diags),
+    ) match {
+    | (Some(l), Some(r)) ->
+      op match {
+      | CalcAdd() ->
+        (l, r) match {
+        | (CalcNumber(a), CalcNumber(b)) -> Some(CalcNumber(a + b))
+        | (CalcLength(a, u1), CalcLength(b, u2)) if (u1 == u2) ->
+          Some(CalcLength(a + b, u1))
+        | (CalcLength(a, u), CalcNumber(0.0)) -> Some(CalcLength(a, u))
+        | (CalcNumber(0.0), CalcLength(b, u)) -> Some(CalcLength(b, u))
+        | (CalcLength _, CalcNumber _)
+        | (CalcNumber _, CalcLength _) ->
+          diags.push(
+            CssDiagnostic(
+              InvalidValue(),
+              `Cannot add length and unitless number in calc(${l} + ${r})`,
+              loc,
+              None(),
+              Some(prop.cssName()),
+            ),
+          );
+          None()
+        | _ -> Some(CalcBin(CalcAdd(), l, r))
+        }
+      | CalcSub() ->
+        (l, r) match {
+        | (CalcNumber(a), CalcNumber(b)) -> Some(CalcNumber(a - b))
+        | (CalcLength(a, u1), CalcLength(b, u2)) if (u1 == u2) ->
+          Some(CalcLength(a - b, u1))
+        | (CalcLength(a, u), CalcNumber(0.0)) -> Some(CalcLength(a, u))
+        | (CalcNumber(0.0), CalcLength(b, u)) -> Some(CalcLength(-b, u))
+        | (CalcLength _, CalcNumber _)
+        | (CalcNumber _, CalcLength _) ->
+          diags.push(
+            CssDiagnostic(
+              InvalidValue(),
+              `Cannot subtract length and unitless number in calc(${l} - ${r})`,
+              loc,
+              None(),
+              Some(prop.cssName()),
+            ),
+          );
+          None()
+        | _ -> Some(CalcBin(CalcSub(), l, r))
+        }
+      | CalcMul() ->
+        (l, r) match {
+        | (CalcNumber(a), CalcNumber(b)) -> Some(CalcNumber(a * b))
+        | (CalcLength(a, u), CalcNumber(b)) -> Some(CalcLength(a * b, u))
+        | (CalcNumber(a), CalcLength(b, u)) -> Some(CalcLength(a * b, u))
+        | (CalcLength _, CalcLength _) ->
+          diags.push(
+            CssDiagnostic(
+              InvalidValue(),
+              `Cannot multiply two lengths in calc(${l} * ${r})`,
+              loc,
+              None(),
+              Some(prop.cssName()),
+              Some("At least one operand of `*` in calc() must be unitless."),
+            ),
+          );
+          None()
+        | _ -> Some(CalcBin(CalcMul(), l, r))
+        }
+      | CalcDiv() ->
+        r match {
+        | CalcNumber(0.0) ->
+          diags.push(
+            CssDiagnostic(
+              InvalidValue(),
+              `Division by zero in calc(${l} / 0)`,
+              loc,
+              None(),
+              Some(prop.cssName()),
+            ),
+          );
+          None()
+        | CalcNumber(b) ->
+          l match {
+          | CalcNumber(a) -> Some(CalcNumber(a / b))
+          | CalcLength(a, u) -> Some(CalcLength(a / b, u))
+          | _ -> Some(CalcBin(CalcDiv(), l, r))
+          }
+        | CalcLength _ ->
+          diags.push(
+            CssDiagnostic(
+              InvalidValue(),
+              `Divisor in calc(${l} / ${r}) must be a unitless number`,
+              loc,
+              None(),
+              Some(prop.cssName()),
+            ),
+          );
+          None()
+        | _ -> Some(CalcBin(CalcDiv(), l, r))
+        }
+      }
+    | _ -> None()
+    }
+  }
+}
+
+// Resolves `ValVar("--foo", fallback)` and `ValCalc(...)` recursively via
+// `resolveToken`, detecting cycles (`CyclicVariable`), missing tokens
+// (`UnresolvedVariable`), and invalid calc() dimensions/div-by-zero.
 private fun resolveCssValue(
   raw: CssValue,
   prop: CssProperty,
@@ -231,6 +380,13 @@ private fun resolveCssValue(
   diags: mutable Vector<CssDiagnostic>,
 ): CssValue {
   raw match {
+  | ValCalc(expr) ->
+    simplifyCalcExpr(expr, prop, loc, resolveToken, visited, diags) match {
+    | Some(CalcNumber(n)) -> ValNumber(n)
+    | Some(CalcLength(v, u)) -> ValLength(v, u)
+    | Some(other) -> ValCalc(other)
+    | None() -> ValInitial()
+    }
   | ValVar(tok, optFallback) ->
     if (visited.contains(tok)) {
       diags.push(

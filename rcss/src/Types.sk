@@ -510,11 +510,87 @@ class ShadowSpec(
   }
 }
 
+// Deterministic AST for `calc(...)` expressions (`+`, `-`, `*`, `/`, nested
+// parens, and `var(--token)` operands).
+base class CalcOp uses Hashable, Orderable, Show {
+  children =
+  | CalcAdd()
+  | CalcSub()
+  | CalcMul()
+  | CalcDiv()
+
+  fun toString(): String
+  | CalcAdd() -> "+"
+  | CalcSub() -> "-"
+  | CalcMul() -> "*"
+  | CalcDiv() -> "/"
+}
+
+base class CalcExpr uses Hashable, Orderable, Show {
+  children =
+  | CalcNumber(value: Float)
+  | CalcLength(value: Float, unit: LengthUnit = UnitPx())
+  | CalcVar(token: String, fallback: ?CssValue = None())
+  | CalcBin(op: CalcOp, left: CalcExpr, right: CalcExpr)
+
+  fun toString(): String
+  | CalcNumber(n) -> `${n}`
+  | CalcLength(v, u) -> `${v}${u}`
+  | CalcVar(t, optFb) ->
+    optFb match {
+    | Some(fb) -> `var(${t}, ${fb})`
+    | None() -> `var(${t})`
+    }
+  | CalcBin(op, l, r) -> `(${l} ${op} ${r})`
+
+  // Evaluates a unit-free or mixed-unit `CalcExpr` to pixels given layout
+  // metrics (percentage basis, inherited font-size for `em`, root font-size
+  // for `rem`, and viewport width/height for `vw`/`vh`).
+  // Returns `None()` on division by zero or unresolved `CalcVar`.
+  fun evaluatePx(
+    percentBasis: Float = 0.0,
+    emPx: Float = 14.0,
+    remPx: Float = 14.0,
+    vwPx: Float = 0.0,
+    vhPx: Float = 0.0,
+  ): ?Float {
+    this match {
+    | CalcNumber(n) -> Some(n)
+    | CalcLength(v, unit) ->
+      px = unit match {
+      | UnitPx() -> v
+      | UnitPercent() -> percentBasis * (v / 100.0)
+      | UnitEm() -> v * emPx
+      | UnitRem() -> v * remPx
+      | UnitVw() -> vwPx * (v / 100.0)
+      | UnitVh() -> vhPx * (v / 100.0)
+      };
+      Some(px)
+    | CalcVar _ -> None()
+    | CalcBin(op, l, r) ->
+      (
+        l.evaluatePx(percentBasis, emPx, remPx, vwPx, vhPx),
+        r.evaluatePx(percentBasis, emPx, remPx, vwPx, vhPx),
+      ) match {
+      | (Some(lv), Some(rv)) ->
+        op match {
+        | CalcAdd() -> Some(lv + rv)
+        | CalcSub() -> Some(lv - rv)
+        | CalcMul() -> Some(lv * rv)
+        | CalcDiv() -> if (rv == 0.0) None() else Some(lv / rv)
+        }
+      | _ -> None()
+      }
+    }
+  }
+}
+
 base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   children =
   | ValKeyword(keyword: String)
   | ValNumber(value: Float)
   | ValLength(value: Float, unit: LengthUnit = UnitPx())
+  | ValCalc(expr: CalcExpr)
   | ValColor(color: RgbaColor)
   | ValString(value: String)
   | ValShadow(shadow: ShadowSpec)
@@ -533,6 +609,7 @@ base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   | ValKeyword(k) -> k
   | ValNumber(n) -> `${n}`
   | ValLength(v, u) -> `${v}${u}`
+  | ValCalc(e) -> `calc(${e})`
   | ValColor(c) -> c.toString()
   | ValString(s) -> `"${s}"`
   | ValShadow(sh) -> sh.toString()

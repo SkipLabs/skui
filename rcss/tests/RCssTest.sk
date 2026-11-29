@@ -577,4 +577,101 @@ fun typographicInheritanceResetAndPlaneIsolation(): void {
   )
 }
 
+@test
+fun calcConstantFoldingVariablesMixedUnitsAndDiagnostics(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "calc-test");
+
+  eng.setRootToken(ctx, "--unit", RCss.px(8.0));
+  eng.setRootToken(ctx, "--cols", RCss.ValNumber(3.0));
+  eng.setRootToken(ctx, "--bad-tok", RCss.rgba(255, 0, 0));
+
+  parseDiags = eng.addStyleSheet(
+    ctx,
+    `
+      .folded {
+        padding: calc(var(--unit) * 2 + 4px) calc((var(--unit) + 2px) * var(--cols));
+        width: calc(100% - var(--unit) * 4);
+      }
+      .div-zero {
+        width: calc(100px / 0);
+      }
+      .bad-mul {
+        width: calc(10px * 20px);
+      }
+      .bad-add {
+        width: calc(10px + 5);
+      }
+      .bad-var {
+        width: calc(var(--bad-tok) + 4px);
+      }
+    `,
+    "calc.rcss",
+  );
+  T.expectEq(parseDiags.size(), 0);
+
+  eng.setNode(ctx, RCss.StyledNode{id => "f", classes => Array["folded"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "dz", classes => Array["div-zero"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "bm", classes => Array["bad-mul"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "ba", classes => Array["bad-add"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "bv", classes => Array["bad-var"]});
+  ctx.update();
+
+  // 1. Same-unit `calc(var(--unit) * 2 + 4px)` folds completely to `20px`;
+  //    `calc((var(--unit) + 2px) * var(--cols))` folds to `30px`!
+  fL = eng.unsafeLayoutStyle(ctx, "f");
+  T.expectTrue(fL.isOk());
+  T.expectEq(fL.get(RCss.PropPaddingTop()), Some(RCss.px(20.0)));
+  T.expectEq(fL.get(RCss.PropPaddingLeft()), Some(RCss.px(30.0)));
+
+  // 2. Mixed-unit `calc(100% - var(--unit) * 4)` partially folds right operand
+  //    to `32px`, leaving `ValCalc(100% - 32px)` which evaluates to `768px` at
+  //    800px basis!
+  fL.get(RCss.PropWidth()) match {
+  | Some(RCss.ValCalc(expr)) ->
+    T.expectEq(expr.evaluatePx(800.0), Some(768.0));
+    T.expectEq(expr.evaluatePx(400.0), Some(368.0))
+  | other -> invariant_violation(`Expected ValCalc, got ${other}`)
+  };
+
+  // 3. Updating `--unit` from 8px -> 10px updates `f` incrementally!
+  t0 = ctx.getTick();
+  eng.setRootToken(ctx, "--unit", RCss.px(10.0));
+  ctx.update();
+  layoutDiff = ctx
+    .unsafeGetEagerDir(eng.layoutStyleHdl.dirName)
+    .getChangesAfter(t0).i1;
+  T.expectEq(layoutDiff.size(), 1);
+  T.expectTrue(layoutDiff.contains(SKStore.SID("f")));
+  fL2 = eng.unsafeLayoutStyle(ctx, "f");
+  T.expectEq(fL2.get(RCss.PropPaddingTop()), Some(RCss.px(24.0)));
+  T.expectEq(fL2.get(RCss.PropPaddingLeft()), Some(RCss.px(36.0)));
+  fL2.get(RCss.PropWidth()) match {
+  | Some(RCss.ValCalc(expr)) -> T.expectEq(expr.evaluatePx(800.0), Some(760.0))
+  | other -> invariant_violation(`Expected ValCalc, got ${other}`)
+  };
+
+  // 4. Strict dimensional & arithmetic errors produce `InvalidValue`.
+  T.expectTrue(
+    eng.unsafeLayoutStyle(ctx, "dz").diagnostics.any(d ->
+      d.code is RCss.InvalidValue _
+    ),
+  );
+  T.expectTrue(
+    eng.unsafeLayoutStyle(ctx, "bm").diagnostics.any(d ->
+      d.code is RCss.InvalidValue _
+    ),
+  );
+  T.expectTrue(
+    eng.unsafeLayoutStyle(ctx, "ba").diagnostics.any(d ->
+      d.code is RCss.InvalidValue _
+    ),
+  );
+  T.expectTrue(
+    eng.unsafeLayoutStyle(ctx, "bv").diagnostics.any(d ->
+      d.code is RCss.InvalidValue _
+    ),
+  )
+}
+
 module end;
