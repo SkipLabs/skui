@@ -1,0 +1,541 @@
+module RUi;
+
+// ============================================================================
+// Incremental Syntax Engine + Built-in Skip & Markdown Highlighters
+// (PARITY.md section 1.2)
+// ============================================================================
+
+base class SyntaxLanguage uses Hashable, Equality, Show {
+  children =
+  | PlainLanguage()
+  | SkipLanguage()
+  | MarkdownLanguage()
+
+  fun toString(): String
+  | PlainLanguage() -> "plain"
+  | SkipLanguage() -> "skip"
+  | MarkdownLanguage() -> "markdown"
+}
+
+base class TokenKind uses Hashable, Equality, Show {
+  children =
+  | TokPlain()
+  | TokKeyword()
+  | TokType()
+  | TokNumber()
+  | TokString()
+  | TokComment()
+  | TokOperator()
+  | TokBracket()
+  | TokWhitespace()
+  | TokHeading()
+  | TokStrong()
+  | TokEmphasis()
+  | TokCode()
+  | TokLink()
+  | TokQuote()
+  | TokListBullet()
+
+  fun toString(): String
+  | TokPlain() -> "plain"
+  | TokKeyword() -> "keyword"
+  | TokType() -> "type"
+  | TokNumber() -> "number"
+  | TokString() -> "string"
+  | TokComment() -> "comment"
+  | TokOperator() -> "operator"
+  | TokBracket() -> "bracket"
+  | TokWhitespace() -> "whitespace"
+  | TokHeading() -> "heading"
+  | TokStrong() -> "strong"
+  | TokEmphasis() -> "emphasis"
+  | TokCode() -> "code"
+  | TokLink() -> "link"
+  | TokQuote() -> "quote"
+  | TokListBullet() -> "list-bullet"
+}
+
+// One half-open character span [start, end) on a line with a token kind.
+value class SyntaxToken(
+  start: Int,
+  end: Int,
+  kind: TokenKind,
+) uses Hashable, Equality
+
+// Multi-line lexer carry-over state at line boundaries.
+// When editing line k leaves its `exitState` unchanged, incremental
+// propagation stops immediately at line k+1 without rescanning the file.
+base class LexState uses Hashable, Equality {
+  children =
+  | LexNormal()
+  | LexBlockComment()
+  | LexTemplateString(braceDepth: Int = 0)
+  | LexFencedCode(lang: SyntaxLanguage = PlainLanguage())
+}
+
+// Tokenization result of one line given an entry `LexState`.
+class LineSyntax(
+  entryState: LexState,
+  exitState: LexState,
+  tokens: Array<SyntaxToken>,
+) extends SKStore.File uses Equality
+
+// Default syntax color mapping (harmonized with framework/src/code/Skip.sk).
+fun syntaxTokenColor(kind: TokenKind, theme: Theme): .Color {
+  kind match {
+  | TokPlain() -> theme.color(ThemeTokens::textColor)
+  | TokKeyword() ->
+    .Color::rgbaInt(29, 78, 216, 255) // blue
+  | TokType() ->
+    .Color::rgbaInt(185, 28, 28, 255) // red
+  | TokNumber() ->
+    .Color::rgbaInt(128, 128, 0, 255) // olive
+  | TokString() ->
+    .Color::rgbaInt(126, 34, 206, 255) // purple
+  | TokComment() ->
+    .Color::rgbaInt(113, 113, 122, 255) // gray
+  | TokOperator() -> theme.color(ThemeTokens::textColor)
+  | TokBracket() ->
+    .Color::rgbaInt(15, 118, 110, 255) // teal
+  | TokWhitespace() -> theme.color(ThemeTokens::whitespaceColor)
+  | TokHeading() -> .Color::rgbaInt(29, 78, 216, 255)
+  | TokStrong() -> .Color::rgbaInt(15, 23, 42, 255)
+  | TokEmphasis() -> .Color::rgbaInt(100, 116, 139, 255)
+  | TokCode() -> .Color::rgbaInt(162, 28, 175, 255)
+  | TokLink() -> .Color::rgbaInt(2, 132, 199, 255)
+  | TokQuote() -> .Color::rgbaInt(100, 116, 139, 255)
+  | TokListBullet() -> .Color::rgbaInt(217, 119, 6, 255)
+  }
+}
+
+// ============================================================================
+// Skip Language Highlighter (matching framework/src/code/Skip.sk + escapes)
+// ============================================================================
+
+private fun skipWordKind(word: String): TokenKind {
+  word match {
+  | "alias" | "as" | "async" | "await" | "base" | "break" | "catch" | "children"
+  | "class" | "const" | "continue" | "default" | "do" | "else" | "end"
+  | "extends" | "for" | "from" | "frozen" | "fun" | "if" | "in" | "is" | "loop"
+  | "macro" | "match" | "memoized" | "module" | "mutable" | "native"
+  | "overridable" | "private" | "protected" | "readonly" | "return" | "static"
+  | "this" | "throw" | "trait" | "try" | "type" | "untracked" | "uses" | "value"
+  | "void" | "when" | "while" | "with" | "yield" ->
+    TokKeyword()
+  | "true" | "false" -> TokNumber()
+  | "Int" | "Float" | "Bool" | "String" | "Char" | "Map" | "Array" | "Option"
+  | "Set" | "Some" | "None" | "Vector" ->
+    TokType()
+  | _ -> TokPlain()
+  }
+}
+
+private fun isIdentStart(c: Char): Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '@'
+}
+
+private fun isIdentChar(c: Char): Bool {
+  isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+private fun isHexChar(c: Char): Bool {
+  (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// Tokenizes one line of Skip code starting from `entryState`, returning tokens
+// and the resulting `exitState` (handles multi-line `/* ... */` comments,
+// `'...'`/`"..."` strings with escapes, and nested `` `...${...}` `` templates).
+fun tokenizeSkipLine(line: String, entryState: LexState): LineSyntax {
+  chars = line.chars().collect(Array);
+  n = chars.size();
+  tokens = mutable Vector<SyntaxToken>[];
+  state = entryState;
+  i = 0;
+
+  while (i < n) {
+    state match {
+    | LexBlockComment() ->
+      start = i;
+      closed = false;
+      while (i < n) {
+        if (i + 1 < n && chars[i] == '*' && chars[i + 1] == '/') {
+          !i = i + 2;
+          !closed = true;
+          break void
+        };
+        !i = i + 1
+      };
+      tokens.push(SyntaxToken(start, i, TokComment()));
+      if (closed) !state = LexNormal()
+    | LexTemplateString(0) ->
+      start = i;
+      while (i < n) {
+        c = chars[i];
+        if (c == '\\' && i + 1 < n) {
+          !i = i + 2;
+          continue
+        };
+        if (c == '`') {
+          !i = i + 1;
+          !state = LexNormal();
+          break void
+        };
+        if (c == '$' && i + 1 < n && chars[i + 1] == '{') {
+          if (i > start) {
+            tokens.push(SyntaxToken(start, i, TokString()))
+          };
+          tokens.push(SyntaxToken(i, i + 2, TokBracket()));
+          !i = i + 2;
+          !state = LexTemplateString(1);
+          !start = i;
+          break void
+        };
+        !i = i + 1
+      };
+      if (i > start) {
+        tokens.push(SyntaxToken(start, i, TokString()))
+      }
+    | LexNormal()
+    | LexTemplateString _
+    | LexFencedCode _ ->
+      c = chars[i];
+      // Whitespace run
+      if (Char.isWhitespace(c)) {
+        start = i;
+        while (i < n && Char.isWhitespace(chars[i])) !i = i + 1;
+        tokens.push(SyntaxToken(start, i, TokWhitespace()));
+        continue
+      };
+      // Single-line comment //
+      if (c == '/' && i + 1 < n && chars[i + 1] == '/') {
+        tokens.push(SyntaxToken(i, n, TokComment()));
+        !i = n;
+        continue
+      };
+      // Block comment start /*
+      if (c == '/' && i + 1 < n && chars[i + 1] == '*') {
+        start = i;
+        !i = i + 2;
+        !state = LexBlockComment();
+        while (i < n) {
+          if (i + 1 < n && chars[i] == '*' && chars[i + 1] == '/') {
+            !i = i + 2;
+            !state = LexNormal();
+            break void
+          };
+          !i = i + 1
+        };
+        tokens.push(SyntaxToken(start, i, TokComment()));
+        continue
+      };
+      // String / char literals '...' or "..."
+      if (c == '"' || c == '\'') {
+        quote = c;
+        start = i;
+        !i = i + 1;
+        while (i < n) {
+          if (chars[i] == '\\' && i + 1 < n) {
+            !i = i + 2;
+            continue
+          };
+          if (chars[i] == quote) {
+            !i = i + 1;
+            break void
+          };
+          !i = i + 1
+        };
+        tokens.push(SyntaxToken(start, i, TokString()));
+        continue
+      };
+      // Template string start `
+      if (c == '`') {
+        start = i;
+        !i = i + 1;
+        !state = LexTemplateString(0);
+        while (i < n) {
+          if (chars[i] == '\\' && i + 1 < n) {
+            !i = i + 2;
+            continue
+          };
+          if (chars[i] == '`') {
+            !i = i + 1;
+            !state = LexNormal();
+            break void
+          };
+          if (chars[i] == '$' && i + 1 < n && chars[i + 1] == '{') {
+            if (i > start) {
+              tokens.push(SyntaxToken(start, i, TokString()))
+            };
+            tokens.push(SyntaxToken(i, i + 2, TokBracket()));
+            !i = i + 2;
+            !state = LexTemplateString(1);
+            !start = i;
+            break void
+          };
+          !i = i + 1
+        };
+        if (i > start) {
+          tokens.push(SyntaxToken(start, i, TokString()))
+        };
+        continue
+      };
+      // Braces track nested template interpolation depth
+      if (c == '{') {
+        state match {
+        | LexTemplateString(d) if (d > 0) -> !state = LexTemplateString(d + 1)
+        | _ -> void
+        };
+        tokens.push(SyntaxToken(i, i + 1, TokBracket()));
+        !i = i + 1;
+        continue
+      };
+      if (c == '}') {
+        state match {
+        | LexTemplateString(d) if (d > 0) -> !state = LexTemplateString(d - 1)
+        | _ -> void
+        };
+        tokens.push(SyntaxToken(i, i + 1, TokBracket()));
+        !i = i + 1;
+        continue
+      };
+      if (c == '(' || c == ')' || c == '[' || c == ']') {
+        tokens.push(SyntaxToken(i, i + 1, TokBracket()));
+        !i = i + 1;
+        continue
+      };
+      // Numbers (hex 0x, binary 0b, float with exponent)
+      if (c >= '0' && c <= '9') {
+        start = i;
+        if (
+          c == '0' &&
+          i + 1 < n &&
+          (chars[i + 1] == 'x' || chars[i + 1] == 'X')
+        ) {
+          !i = i + 2;
+          while (i < n && (isHexChar(chars[i]) || chars[i] == '_')) !i = i + 1
+        } else if (
+          c == '0' &&
+          i + 1 < n &&
+          (chars[i + 1] == 'b' || chars[i + 1] == 'B')
+        ) {
+          !i = i + 2;
+          while (
+            i < n &&
+            (chars[i] == '0' || chars[i] == '1' || chars[i] == '_')
+          ) !i = i + 1
+        } else {
+          while (
+            i < n &&
+            ((chars[i] >= '0' && chars[i] <= '9') || chars[i] == '_')
+          ) {
+            !i = i + 1
+          };
+          if (
+            i + 1 < n &&
+            chars[i] == '.' &&
+            chars[i + 1] >= '0' &&
+            chars[i + 1] <= '9'
+          ) {
+            !i = i + 1;
+            while (i < n && chars[i] >= '0' && chars[i] <= '9') !i = i + 1
+          };
+          if (i < n && (chars[i] == 'e' || chars[i] == 'E')) {
+            !i = i + 1;
+            if (i < n && (chars[i] == '+' || chars[i] == '-')) !i = i + 1;
+            while (i < n && chars[i] >= '0' && chars[i] <= '9') !i = i + 1
+          }
+        };
+        tokens.push(SyntaxToken(start, i, TokNumber()));
+        continue
+      };
+      // Identifiers, keywords, built-in types, annotations (`@test`)
+      if (isIdentStart(c)) {
+        start = i;
+        !i = i + 1;
+        while (i < n && isIdentChar(chars[i])) !i = i + 1;
+        word = String::fromChars(chars.slice(start, i));
+        kind = if (c == '@') TokKeyword() else skipWordKind(word);
+        tokens.push(SyntaxToken(start, i, kind));
+        continue
+      };
+      // Operators / punctuation
+      tokens.push(SyntaxToken(i, i + 1, TokOperator()));
+      !i = i + 1
+    }
+  };
+  LineSyntax(entryState, state, tokens.toArray())
+}
+
+// ============================================================================
+// Markdown Language Highlighter (with embedded Skip code blocks)
+// ============================================================================
+
+fun parseFenceLanguage(fenceLine: String): SyntaxLanguage {
+  trimmed = fenceLine.trim().stripPrefix("```").trim().lowercase();
+  trimmed match {
+  | "skip" | "sk" -> SkipLanguage()
+  | "md" | "markdown" -> MarkdownLanguage()
+  | _ -> PlainLanguage()
+  }
+}
+
+fun tokenizeMarkdownLine(line: String, entryState: LexState): LineSyntax {
+  chars = line.chars().collect(Array);
+  n = chars.size();
+  trimmed = line.trim();
+
+  // Inside a fenced code block: check closing ```, else delegate to inner lang.
+  entryState match {
+  | LexFencedCode(innerLang) ->
+    if (trimmed.startsWith("```")) {
+      return LineSyntax(
+        entryState,
+        LexNormal(),
+        Array[SyntaxToken(0, n, TokCode())],
+      )
+    };
+    inner = innerLang match {
+    | SkipLanguage() -> tokenizeSkipLine(line, LexNormal())
+    | _ ->
+      LineSyntax(
+        LexNormal(),
+        LexNormal(),
+        if (n > 0) Array[SyntaxToken(0, n, TokCode())] else Array[],
+      )
+    };
+    return LineSyntax(entryState, entryState, inner.tokens)
+  | _ -> void
+  };
+
+  // Opening fenced code block ```[lang]
+  if (trimmed.startsWith("```")) {
+    lang = parseFenceLanguage(trimmed);
+    return LineSyntax(
+      entryState,
+      LexFencedCode(lang),
+      Array[SyntaxToken(0, n, TokCode())],
+    )
+  };
+
+  if (n == 0) return LineSyntax(entryState, LexNormal(), Array[]);
+
+  // Headings (# .. ######)
+  if (trimmed.startsWith("#")) {
+    return LineSyntax(
+      entryState,
+      LexNormal(),
+      Array[SyntaxToken(0, n, TokHeading())],
+    )
+  };
+
+  // Blockquotes (> ...)
+  if (trimmed.startsWith(">")) {
+    return LineSyntax(
+      entryState,
+      LexNormal(),
+      Array[SyntaxToken(0, n, TokQuote())],
+    )
+  };
+
+  // Inline scan: list bullets, `code`, **strong**, *emphasis*, [link](url)
+  tokens = mutable Vector<SyntaxToken>[];
+  i = 0;
+  // Leading whitespace + list marker
+  while (i < n && Char.isWhitespace(chars[i])) !i = i + 1;
+  if (i > 0) tokens.push(SyntaxToken(0, i, TokWhitespace()));
+  if (
+    i + 1 < n &&
+    (chars[i] == '-' || chars[i] == '*' || chars[i] == '+') &&
+    chars[i + 1] == ' '
+  ) {
+    tokens.push(SyntaxToken(i, i + 2, TokListBullet()));
+    !i = i + 2
+  };
+
+  plainStart = i;
+  flushPlain = (endIdx: Int) -> {
+    if (endIdx > plainStart) {
+      tokens.push(SyntaxToken(plainStart, endIdx, TokPlain()))
+    }
+  };
+
+  while (i < n) {
+    c = chars[i];
+    // Inline code `...`
+    if (c == '`') {
+      j = i + 1;
+      while (j < n && chars[j] != '`') !j = j + 1;
+      if (j < n) {
+        flushPlain(i);
+        tokens.push(SyntaxToken(i, j + 1, TokCode()));
+        !i = j + 1;
+        !plainStart = i;
+        continue
+      }
+    };
+    // Strong **...**
+    if (c == '*' && i + 1 < n && chars[i + 1] == '*') {
+      j = i + 2;
+      while (j + 1 < n && !(chars[j] == '*' && chars[j + 1] == '*')) !j = j + 1;
+      if (j + 1 < n) {
+        flushPlain(i);
+        tokens.push(SyntaxToken(i, j + 2, TokStrong()));
+        !i = j + 2;
+        !plainStart = i;
+        continue
+      }
+    };
+    // Emphasis *...*
+    if (c == '*') {
+      j = i + 1;
+      while (j < n && chars[j] != '*') !j = j + 1;
+      if (j < n && j > i + 1) {
+        flushPlain(i);
+        tokens.push(SyntaxToken(i, j + 1, TokEmphasis()));
+        !i = j + 1;
+        !plainStart = i;
+        continue
+      }
+    };
+    // Link [text](url)
+    if (c == '[') {
+      closeB = i + 1;
+      while (closeB < n && chars[closeB] != ']') !closeB = closeB + 1;
+      if (closeB + 1 < n && chars[closeB + 1] == '(') {
+        closeP = closeB + 2;
+        while (closeP < n && chars[closeP] != ')') !closeP = closeP + 1;
+        if (closeP < n) {
+          flushPlain(i);
+          tokens.push(SyntaxToken(i, closeP + 1, TokLink()));
+          !i = closeP + 1;
+          !plainStart = i;
+          continue
+        }
+      }
+    };
+    !i = i + 1
+  };
+  flushPlain(n);
+  LineSyntax(entryState, LexNormal(), tokens.toArray())
+}
+
+// Dispatches line tokenization by language.
+fun tokenizeLine(
+  line: String,
+  language: SyntaxLanguage,
+  entryState: LexState,
+): LineSyntax {
+  language match {
+  | PlainLanguage() ->
+    len = line.chars().collect(Array).size();
+    LineSyntax(
+      LexNormal(),
+      LexNormal(),
+      if (len > 0) Array[SyntaxToken(0, len, TokPlain())] else Array[],
+    )
+  | SkipLanguage() -> tokenizeSkipLine(line, entryState)
+  | MarkdownLanguage() -> tokenizeMarkdownLine(line, entryState)
+  }
+}
+
+module end;

@@ -1,0 +1,391 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for PARITY.md section 1.2:
+// - Incremental Skip & Markdown syntax highlighting (multi-line comments,
+//   nested template strings, fenced code blocks; stopping propagation on
+//   unchanged exit state)
+// - TextDocument: per-line IID stability, line-ID annotations & overview
+//   scrollbar markers, FoldingModel (brace/comment & Markdown heading/fence),
+//   patch Undo/Redo, indentation/EndLine/visible whitespace, external diffing
+// - CodeEditor: O(1) virtualized monospace grid, gutter/ruler/annotations/
+//   folds/overview paint, Tab/Shift+Tab indent/outdent, F2 focus traversal,
+//   line ops (Ctrl+D, Ctrl+T, Ctrl+Shift+Up/Down, Ctrl+U, Ctrl+G),
+//   StorePolicy (OnSave / OnFocusLost), multi-click & DnD
+// - MarkdownView: headings with live fold buttons, paragraphs, inline spans,
+//   lists, blockquotes, rules, highlighted fenced code blocks, and live split
+//   view sharing the exact same `TextDocument` with `CodeEditor`.
+
+@test
+fun syntaxSkipMarkdownAndIncrementalRescanStop(): void {
+  // Skip highlighting: keywords, built-in types, numbers, comments, strings,
+  // nested template string `${...}` with brace depth tracking.
+  s1 = RUi.tokenizeSkipLine("fun foo(x: Int): String {", RUi.LexNormal());
+  T.expectEq(s1.exitState, RUi.LexNormal(), "normal exit");
+  T.expectEq(
+    s1.tokens.any(t -> t.kind == RUi.TokKeyword()),
+    true,
+    "Skip keyword 'fun'",
+  );
+  T.expectEq(
+    s1.tokens.any(t -> t.kind == RUi.TokType()),
+    true,
+    "Skip built-in type 'Int'/'String'",
+  );
+
+  // Multi-line template string with nested interpolation resumes string after `}`.
+  t1 = RUi.tokenizeSkipLine("  `hello ${x + 1} world", RUi.LexNormal());
+  T.expectEq(
+    t1.exitState,
+    RUi.LexTemplateString(0),
+    "unclosed template carries state across lines",
+  );
+  t2 = RUi.tokenizeSkipLine("   end` // done", t1.exitState);
+  T.expectEq(t2.exitState, RUi.LexNormal(), "closing backtick exits template");
+  T.expectEq(
+    t2.tokens.any(t -> t.kind == RUi.TokComment()),
+    true,
+    "trailing // comment recognized after template close",
+  );
+
+  // Incremental rescan in TextDocument stops at 1 line when exitState is unchanged.
+  context = SKStore.Context::create{}.mclone();
+  doc = RUi.TextDocument::create(
+    context,
+    "syn-inc",
+    "fun a(): Int {\n  1\n}\nfun b(): Int {\n  2\n}",
+    RUi.SkipLanguage(),
+  );
+  context.update();
+
+  doc.buffer.setLine(context, 1, "  42");
+  rescanned = doc.rescanSyntaxFrom(context, 1);
+  T.expectEq(
+    rescanned,
+    1,
+    "single-line edit with unchanged exitState re-tokenizes ONLY 1 line",
+  );
+
+  // Opening an unclosed `/*` on line 1 propagates down to remaining lines.
+  doc.buffer.setLine(context, 1, "  /* start");
+  rescanned2 = doc.rescanSyntaxFrom(context, 1);
+  T.expectEq(
+    rescanned2 > 1,
+    true,
+    "opening multi-line comment propagates to subsequent lines",
+  );
+}
+
+@test
+fun textDocumentAnnotationsFoldingUndoDiffAndWhitespace(): void {
+  context = SKStore.Context::create{}.mclone();
+  src = "fun main(): void {\n  x = 1;\n  y = 2;\n}\n// tail";
+  doc = RUi.TextDocument::create(
+    context,
+    "doc-core",
+    src,
+    RUi.SkipLanguage(),
+    RUi.IndentSpaces(2),
+    Some(RUi.EndLineCRLF()),
+  );
+  context.update();
+
+  // Tab expansion & visible whitespace markers (`·` and `―→`).
+  T.expectEq(
+    RUi.renderMonospaceLine("\ta b", 4, true),
+    "―――→a·b",
+    "visible whitespace markers",
+  );
+  T.expectEq(RUi.textColToDisplay("\ta", 2, 4), 5, "tab display col");
+  T.expectEq(RUi.displayColToText("\ta", 4, 4), 1, "display col to text");
+
+  // Annotations keyed by stable line IID survive insertion above!
+  ids0 = doc.unsafeLineIds(context);
+  tailLineId = ids0[4];
+  doc.addAnnotation(
+    context,
+    tailLineId,
+    RUi.LineAnnotation(RUi.AnnotError(), "Boom"),
+  );
+  // Insert a line at top via external text diffing -> tail line keeps its IID!
+  doc.applyExternalText(
+    context,
+    "// header\nfun main(): void {\n  x = 1;\n  y = 2;\n}\n// tail",
+  );
+  context.update();
+  ids1 = doc.unsafeLineIds(context);
+  T.expectEq(ids1.size(), 6, "6 lines after header insert");
+  T.expectEq(
+    ids1[5],
+    tailLineId,
+    "external prefix/suffix diff preserves tail line IID",
+  );
+  T.expectEq(
+    doc.annotationsForLineId(context, tailLineId).size(),
+    1,
+    "annotation stays attached to tail line IID",
+  );
+
+  // Folding `{ ... }` collapses lines 1..4 (3 hidden lines), updating overview markers.
+  projOpen = doc.foldingProjection(context);
+  T.expectEq(projOpen.visibleCount(), 6, "6 visible rows unfolded");
+  T.expectEq(projOpen.isFoldable(1), true, "brace line 1 is foldable");
+
+  doc.toggleFold(context, ids1[1]);
+  context.update();
+  projFolded = doc.foldingProjection(context);
+  T.expectEq(projFolded.visibleCount(), 3, "folded 1..4 -> 3 visible rows");
+  T.expectEq(projFolded.collapsedHiddenCount(1), 3, "3 lines hidden");
+  markers = doc.overviewMarkers(context, projFolded);
+  T.expectEq(markers.size(), 1, "1 overview scrollbar marker");
+  T.expectEq(markers[0].kind, RUi.AnnotError(), "overview marker is error");
+
+  // EndLineCRLF preserved on serialization.
+  T.expectEq(
+    doc.unsafeText(context).contains("\r\n"),
+    true,
+    "CRLF line ending preserved",
+  );
+
+  // Patch-based Undo & Redo.
+  _ = doc.replaceRange(
+    context,
+    RUi.DocRange(RUi.DocPosition(0, 0), RUi.DocPosition(0, 9)),
+    "// edited",
+    RUi.DocPosition(0, 0),
+  );
+  context.update();
+  T.expectEq(doc.unsafeLineAt(context, 0), "// edited", "range replaced");
+  _ = doc.undo(context);
+  context.update();
+  T.expectEq(doc.unsafeLineAt(context, 0), "// header", "undo restored header");
+  _ = doc.redo(context);
+  context.update();
+  T.expectEq(doc.unsafeLineAt(context, 0), "// edited", "redo re-applied edit");
+}
+
+@test
+fun codeEditorOpsIndentF2FocusSaveAndOverviewPaint(): void {
+  context = SKStore.Context::create{}.mclone();
+  doc = RUi.TextDocument::create(
+    context,
+    "ce-doc",
+    "alpha\nbeta\ngamma",
+    RUi.SkipLanguage(),
+    RUi.IndentSpaces(2),
+  );
+  savedText = RUi.Prop::create(context, "ce-saved", "");
+  gotoHits = RUi.Prop::create(context, "ce-goto", 0);
+
+  // Add an error annotation on line 2 so gutter + overview scrollbar draw it.
+  doc.addAnnotation(
+    context,
+    doc.unsafeLineIds(context)[2],
+    RUi.LineAnnotation(RUi.AnnotError(), "Oops"),
+  );
+
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Constrained{
+            key => Some("ed-box"),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(360.0, 140.0)),
+            child => RUi.Const(
+              RUi.CodeEditor{
+                key => Some("ce"),
+                document => doc,
+                storePolicies => Array[
+                  RUi.StoreOnSave(),
+                  RUi.StoreOnFocusLost(),
+                ],
+                onSave => Some((ctx, txt) ~> {
+                  savedText.set(ctx, txt);
+                  ctx.update()
+                }),
+                onGoToLineRequest => Some(ctx ~> {
+                  gotoHits.set(ctx, gotoHits.unsafeGet(ctx) + 1);
+                  ctx.update()
+                }),
+              },
+            ),
+          },
+          RUi.Button{key => Some("other"), text => RUi.Const("Other")},
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(500.0, 160.0),
+    MockSupport(),
+    "ce-test",
+  );
+  context.update();
+
+  ceId = RUi.ElementId::root.childNamed("ed-box").childNamed("ce");
+  otherId = RUi.ElementId::root.childNamed("other");
+  pipe.setFocus(context, Some(ceId));
+  context.update();
+
+  ctrl = RUi.Modifiers{ctrl => true};
+  ctrlShift = RUi.Modifiers{ctrl => true, shift => true};
+
+  // Tab indents instead of moving focus!
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyTab()});
+  T.expectEq(
+    pipe.focused(context),
+    Some(ceId),
+    "Tab keeps focus in CodeEditor",
+  );
+  T.expectEq(doc.unsafeLineAt(context, 0), "  alpha", "Tab indented line 0");
+
+  // Shift+Tab outdents back.
+  _ = pipe.dispatch(
+    context,
+    RUi.KeyDown{key => RUi.KeyTab(), modifiers => RUi.Modifiers{shift => true}},
+  );
+  T.expectEq(doc.unsafeLineAt(context, 0), "alpha", "Shift+Tab outdented");
+
+  // Ctrl+D duplicates current line; Ctrl+Shift+Down moves it down.
+  _ = pipe.dispatch(
+    context,
+    RUi.KeyDown{key => RUi.KeyChar('d'), modifiers => ctrl},
+  );
+  T.expectEq(doc.unsafeLineCount(context), 4, "Ctrl+D duplicated line 0");
+  T.expectEq(doc.unsafeLineAt(context, 1), "alpha", "duplicate at line 1");
+
+  _ = pipe.dispatch(
+    context,
+    RUi.KeyDown{key => RUi.KeyArrowDown(), modifiers => ctrlShift},
+  );
+  T.expectEq(doc.unsafeLineAt(context, 2), "alpha", "Ctrl+Shift+Down moved");
+
+  // Ctrl+G requests Go-to-line; Ctrl+S triggers StoreOnSave.
+  _ = pipe.dispatchBatch(
+    context,
+    Array[
+      RUi.KeyDown{key => RUi.KeyChar('g'), modifiers => ctrl},
+      RUi.KeyDown{key => RUi.KeyChar('s'), modifiers => ctrl},
+    ],
+  );
+  T.expectEq(gotoHits.unsafeGet(context), 1, "Ctrl+G triggered");
+  T.expectEq(
+    savedText.unsafeGet(context),
+    "alpha\nbeta\nalpha\ngamma",
+    "Ctrl+S saved document",
+  );
+
+  // F2 moves focus out of editable CodeEditor to sibling button.
+  _ = pipe.dispatch(context, RUi.KeyDown{key => RUi.KeyF2()});
+  T.expectEq(pipe.focused(context), Some(otherId), "F2 leaves CodeEditor");
+
+  // Verify CodeEditor paints background, gutter, ruler, annotation dot, overview bar.
+  paint = pipe.paintHdl.unsafeGet(context, ceId);
+  T.expectEq(
+    paint.drawables.size() >= 6,
+    true,
+    "CodeEditor painted gutter, ruler, annotations & overview bar",
+  );
+
+  // Go-to-line helper centers target row.
+  jumped = RUi.codeEditorGoToLine(RUi.EditorState(), 50, 100, 10);
+  T.expectEq(jumped.line, 49, "1-based line 50 -> index 49");
+  T.expectEq(jumped.scrollLine, 44, "centered in 10-row viewport");
+}
+
+@test
+fun markdownViewParsesBlocksInlinesFoldsAndSharesLiveTextDocument(): void {
+  context = SKStore.Context::create{}.mclone();
+  mdSrc = Array[
+    "# Intro",
+    "Hello **world** with `code` and [link](https://skip.tools).",
+    "",
+    "## Code Sample",
+    "> Quoted note",
+    "- First item",
+    "---",
+    "```skip",
+    "fun hi(): Int { 1 }",
+    "```",
+  ].join("\n");
+
+  doc = RUi.TextDocument::create(
+    context,
+    "md-doc",
+    mdSrc,
+    RUi.MarkdownLanguage(),
+  );
+  context.update();
+
+  // Inline parser covers plain, strong, code, and link spans.
+  inlines = RUi.parseMarkdownInlines(
+    "Hello **world** with `code` and [link](https://skip.tools).",
+  );
+  T.expectEq(
+    inlines.any(s -> s == RUi.MdStrongSpan("world")),
+    true,
+    "strong span parsed",
+  );
+  T.expectEq(
+    inlines.any(s -> s == RUi.MdCodeSpan("code")),
+    true,
+    "inline code span parsed",
+  );
+  T.expectEq(
+    inlines.any(s -> s == RUi.MdLinkSpan("link", "https://skip.tools")),
+    true,
+    "link span parsed",
+  );
+
+  // Live split view: CodeEditor (left) and MarkdownView (right) sharing `doc`!
+  root = RUi.Split{
+    key => Some("live-split"),
+    axis => RUi.Const(Ui.HorizontalAxis()),
+    separation => RUi.Const(RUi.Percent(0.5)),
+    first => RUi.Const(RUi.CodeEditor{key => Some("src"), document => doc}),
+    second => RUi.Const(
+      RUi.markdownView{key => Some("preview"), document => doc},
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(800.0, 400.0),
+    MockSupport(),
+    "md-live",
+  );
+  context.update();
+
+  (_, blocksOpen) = RUi.parseMarkdownBlocks(context, doc);
+  T.expectEq(blocksOpen.size(), 7, "7 blocks parsed before fold");
+
+  // Fold the `## Code Sample` heading (line index 3) via its line IID:
+  // both MarkdownView and CodeEditor share the same fold state!
+  h2LineId = doc.unsafeLineIds(context)[3];
+  doc.toggleFold(context, h2LineId);
+  context.update();
+
+  (_, blocksFolded) = RUi.parseMarkdownBlocks(context, doc);
+  T.expectEq(
+    blocksFolded.size(),
+    3,
+    "folding ## Code Sample collapses quote/list/rule/code blocks",
+  );
+
+  // Editing line 0 in `doc` live-updates the shared MarkdownView immediately.
+  doc.buffer.setLine(context, 0, "# Updated Title");
+  context.update();
+  (_, blocksAfterEdit) = RUi.parseMarkdownBlocks(context, doc);
+  blocksAfterEdit[0] match {
+  | RUi.MdHeading(1, title, _, _) ->
+    T.expectEq(title, "Updated Title", "live MarkdownView reflects doc edit")
+  | _ -> T.fail("expected H1 heading")
+  };
+  _ = pipe
+}
+
+module end;

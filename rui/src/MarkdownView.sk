@@ -1,0 +1,553 @@
+module RUi;
+
+// ============================================================================
+// MarkdownView (Proportional Block Reader + Collapsible Sections + Embedded
+// Syntax-Highlighted Code Blocks, sharing a live `TextDocument`)
+// (PARITY.md section 1.2)
+// ============================================================================
+
+// Parsed Markdown block AST node.
+base class MdBlock {
+  children =
+  | MdHeading(level: Int, text: String, lineIndex: Int, lineId: Int)
+  | MdParagraph(text: String)
+  | MdBlockQuote(text: String)
+  | MdListItem(ordered: Bool, marker: String, text: String)
+  | MdCodeBlock(language: SyntaxLanguage, lines: Array<String>)
+  | MdRule()
+}
+
+// Inline Markdown span (plain, strong, emphasis, inline code, link).
+base class MdInlineSpan uses Hashable, Equality {
+  children =
+  | MdPlainSpan(text: String)
+  | MdStrongSpan(text: String)
+  | MdEmphasisSpan(text: String)
+  | MdCodeSpan(text: String)
+  | MdLinkSpan(label: String, url: String)
+}
+
+// Parses inline Markdown formatting (`code`, **bold**, *italic*, [label](url)).
+fun parseMarkdownInlines(text: String): Array<MdInlineSpan> {
+  chars = text.chars().collect(Array);
+  n = chars.size();
+  out = mutable Vector<MdInlineSpan>[];
+  plainStart = 0;
+  flushPlain = (endIdx: Int) -> {
+    if (endIdx > plainStart) {
+      out.push(MdPlainSpan(String::fromChars(chars.slice(plainStart, endIdx))))
+    }
+  };
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    if (c == '`') {
+      j = i + 1;
+      while (j < n && chars[j] != '`') !j = j + 1;
+      if (j < n) {
+        flushPlain(i);
+        out.push(MdCodeSpan(String::fromChars(chars.slice(i + 1, j))));
+        !i = j + 1;
+        !plainStart = i;
+        continue
+      }
+    };
+    if (c == '*' && i + 1 < n && chars[i + 1] == '*') {
+      j = i + 2;
+      while (j + 1 < n && !(chars[j] == '*' && chars[j + 1] == '*')) !j = j + 1;
+      if (j + 1 < n) {
+        flushPlain(i);
+        out.push(MdStrongSpan(String::fromChars(chars.slice(i + 2, j))));
+        !i = j + 2;
+        !plainStart = i;
+        continue
+      }
+    };
+    if (c == '*') {
+      j = i + 1;
+      while (j < n && chars[j] != '*') !j = j + 1;
+      if (j < n && j > i + 1) {
+        flushPlain(i);
+        out.push(MdEmphasisSpan(String::fromChars(chars.slice(i + 1, j))));
+        !i = j + 1;
+        !plainStart = i;
+        continue
+      }
+    };
+    if (c == '[') {
+      closeB = i + 1;
+      while (closeB < n && chars[closeB] != ']') !closeB = closeB + 1;
+      if (closeB + 1 < n && chars[closeB + 1] == '(') {
+        closeP = closeB + 2;
+        while (closeP < n && chars[closeP] != ')') !closeP = closeP + 1;
+        if (closeP < n) {
+          flushPlain(i);
+          lbl = String::fromChars(chars.slice(i + 1, closeB));
+          url = String::fromChars(chars.slice(closeB + 2, closeP));
+          out.push(MdLinkSpan(lbl, url));
+          !i = closeP + 1;
+          !plainStart = i;
+          continue
+        }
+      }
+    };
+    !i = i + 1
+  };
+  flushPlain(n);
+  out.toArray()
+}
+
+// Parses the visible lines of a `TextDocument` (honoring its `FoldingProjection`
+// so collapsed heading sections are omitted cleanly) into `MdBlock` elements.
+fun parseMarkdownBlocks(
+  context: mutable SKStore.Context,
+  doc: TextDocument,
+): (FoldingProjection, Array<MdBlock>) {
+  proj = doc.foldingProjection(context);
+  ids = doc.lineIds(context);
+  blocks = mutable Vector<MdBlock>[];
+  visCount = proj.visibleCount();
+  v = 0;
+
+  while (v < visCount) {
+    li = proj.visibleLines[v];
+    lid = ids[li];
+    raw = doc.lineById(context, lid);
+    trimmed = raw.trim();
+
+    if (trimmed.isEmpty()) {
+      !v = v + 1;
+      continue
+    };
+
+    // Fenced code block ```[lang]
+    if (trimmed.startsWith("```")) {
+      lang = parseFenceLanguage(trimmed);
+      codeLines = mutable Vector<String>[];
+      !v = v + 1;
+      while (v < visCount) {
+        cli = proj.visibleLines[v];
+        cLine = doc.lineById(context, ids[cli]);
+        if (cLine.trim().startsWith("```")) {
+          !v = v + 1;
+          break void
+        };
+        codeLines.push(cLine);
+        !v = v + 1
+      };
+      blocks.push(MdCodeBlock(lang, codeLines.toArray()));
+      continue
+    };
+
+    // Horizontal rule (---, ***, ___)
+    if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
+      blocks.push(MdRule());
+      !v = v + 1;
+      continue
+    };
+
+    // Heading (# .. ######)
+    if (trimmed.startsWith("#")) {
+      lvl = 0;
+      tChars = trimmed.chars().collect(Array);
+      while (lvl < tChars.size() && lvl < 6 && tChars[lvl] == '#') {
+        !lvl = lvl + 1
+      };
+      title = String::fromChars(tChars.slice(lvl, tChars.size())).trim();
+      blocks.push(MdHeading(lvl, title, li, lid));
+      !v = v + 1;
+      continue
+    };
+
+    // Blockquote (> ...)
+    if (trimmed.startsWith(">")) {
+      qLines = mutable Vector<String>[trimmed.stripPrefix(">").trim()];
+      !v = v + 1;
+      while (v < visCount) {
+        qli = proj.visibleLines[v];
+        ql = doc.lineById(context, ids[qli]).trim();
+        if (!ql.startsWith(">")) break void;
+        qLines.push(ql.stripPrefix(">").trim());
+        !v = v + 1
+      };
+      blocks.push(MdBlockQuote(qLines.toArray().join(" ")));
+      continue
+    };
+
+    // Unordered list item (- / * / +)
+    if (
+      trimmed.startsWith("- ") ||
+      trimmed.startsWith("* ") ||
+      trimmed.startsWith("+ ")
+    ) {
+      tChars = trimmed.chars().collect(Array);
+      body = String::fromChars(tChars.slice(2, tChars.size())).trim();
+      blocks.push(MdListItem(false, "•", body));
+      !v = v + 1;
+      continue
+    };
+
+    // Ordered list item (1. ...)
+    tChars = trimmed.chars().collect(Array);
+    orderedLen = 0;
+    while (
+      orderedLen < tChars.size() &&
+      orderedLen < 4 &&
+      tChars[orderedLen] >= '0' &&
+      tChars[orderedLen] <= '9'
+    ) {
+      !orderedLen = orderedLen + 1
+    };
+    if (
+      orderedLen > 0 &&
+      orderedLen + 1 < tChars.size() &&
+      tChars[orderedLen] == '.' &&
+      tChars[orderedLen + 1] == ' '
+    ) {
+      marker = String::fromChars(tChars.slice(0, orderedLen + 1));
+      body = String::fromChars(
+        tChars.slice(orderedLen + 2, tChars.size()),
+      ).trim();
+      blocks.push(MdListItem(true, marker, body));
+      !v = v + 1;
+      continue
+    };
+
+    // Paragraph: merge consecutive plain lines until blank or block starter.
+    pLines = mutable Vector<String>[trimmed];
+    !v = v + 1;
+    while (v < visCount) {
+      pli = proj.visibleLines[v];
+      pl = doc.lineById(context, ids[pli]).trim();
+      if (
+        pl.isEmpty() ||
+        pl.startsWith("#") ||
+        pl.startsWith("```") ||
+        pl.startsWith(">") ||
+        pl.startsWith("- ") ||
+        pl.startsWith("* ") ||
+        pl == "---"
+      ) {
+        break void
+      };
+      pLines.push(pl);
+      !v = v + 1
+    };
+    blocks.push(MdParagraph(pLines.toArray().join(" ")))
+  };
+  (proj, blocks.toArray())
+}
+
+// Renders parsed inline spans cleanly as a wrapping/horizontal inline view.
+private fun renderInlineNode(
+  key: String,
+  rawText: String,
+  baseSize: Float = 14.0,
+  onLinkClick: ?((mutable SKStore.Context, String) ~> void) = None(),
+): Node {
+  spans = parseMarkdownInlines(rawText);
+  if (spans.size() <= 1 && spans.maybeFirst() is Some(MdPlainSpan _)) {
+    return Text{
+      key => Some(key),
+      text => Const(rawText),
+      font => Const(Some(FontSpec{family => "sans", size => baseSize})),
+      wrapping => Const(TextWordWrap()),
+    }
+  };
+  nodes = spans.mapWithIndex((si, sp) ->
+    (sp match {
+    | MdPlainSpan(t) ->
+      Text{
+        key => Some(`sp-${si}`),
+        text => Const(t),
+        font => Const(Some(FontSpec{family => "sans", size => baseSize})),
+        wrapping => Const(TextWordWrap()),
+      }
+    | MdStrongSpan(t) ->
+      Text{
+        key => Some(`sp-${si}`),
+        text => Const(t),
+        font => Const(Some(FontSpec{family => "bold", size => baseSize})),
+        color => Const(Some(.Color::rgbaInt(15, 23, 42, 255))),
+      }
+    | MdEmphasisSpan(t) ->
+      Text{
+        key => Some(`sp-${si}`),
+        text => Const(t),
+        font => Const(Some(FontSpec{family => "sans", size => baseSize})),
+        color => Const(Some(.Color::rgbaInt(71, 85, 105, 255))),
+      }
+    | MdCodeSpan(t) ->
+      Decorated{
+        key => Some(`sp-${si}`),
+        decoration => Const(
+          BackgroundDec{
+            color => .Color::rgbaInt(241, 245, 249, 255),
+            padding => Geometry.Insets::fromLTRB(4.0, 1.0, 4.0, 1.0),
+            optRadius => Some(Px(4.0)),
+          },
+        ),
+        child => Const(
+          Text{
+            text => Const(t),
+            font => Const(
+              Some(FontSpec{family => "monospace", size => baseSize - 1.0}),
+            ),
+            color => Const(Some(.Color::rgbaInt(162, 28, 175, 255))),
+          },
+        ),
+      }
+    | MdLinkSpan(lbl, url) ->
+      Button{
+        key => Some(`sp-${si}`),
+        text => Const(lbl),
+        kind => Const(SubtleButton()),
+        mode => Const(BasicButtonMode()),
+        tooltip => Const(Some(url)),
+        onPress => onLinkClick.map(cb -> (ctx ~> cb(ctx, url))),
+      }
+    } : Node)
+  );
+  Wrap{
+    key => Some(key),
+    spacing => Const(2.0),
+    runSpacing => Const(2.0),
+    items => Const(NodeList::fromArray(nodes)),
+  }
+}
+
+// Proportional Markdown reader bound directly to a live `TextDocument`:
+// - Headings H1-H6 with interactive fold/unfold toggle button on foldable sections
+// - Word-wrapped paragraphs with inline bold/italic/code/link spans
+// - Bullet & numbered lists, blockquotes, horizontal rules
+// - Syntax-highlighted fenced code blocks (Skip & Markdown)
+// Can sit side-by-side with `CodeEditor` in a `Split` sharing the exact same
+// `TextDocument` for live preview.
+fun markdownView{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  document: TextDocument,
+  onLinkClick: ?((mutable SKStore.Context, String) ~> void) = None(),
+}: Node {
+  Component{
+    key,
+    parentData,
+    render => context ~> {
+      (proj, blocks) = parseMarkdownBlocks(context, document);
+      blockNodes = mutable Vector<Node>[];
+      for (bi in Range(0, blocks.size())) {
+        blk = blocks[bi];
+        blk match {
+        | MdHeading(level, title, lineIdx, lineId) ->
+          fontSize = level match {
+          | 1 -> 24.0
+          | 2 -> 20.0
+          | 3 -> 17.0
+          | 4 -> 15.0
+          | _ -> 14.0
+          };
+          isFoldable = proj.isFoldable(lineIdx);
+          isCollapsed = proj.isCollapsed(lineIdx);
+          rowItems = mutable Vector<Node>[];
+          if (isFoldable) {
+            rowItems.push(
+              Button{
+                key => Some(`fold-${lineId}`),
+                text => Const(if (isCollapsed) ">" else "v"),
+                kind => Const(SubtleButton()),
+                mode => Const(IconButtonMode(true)),
+                onPress => Some(ctx ~> {
+                  document.toggleFold(ctx, lineId);
+                  ctx.update()
+                }),
+              },
+            )
+          };
+          rowItems.push(
+            Text{
+              key => Some("title"),
+              text => Const(title),
+              font => Const(Some(FontSpec{family => "bold", size => fontSize})),
+              color => Const(Some(.Color::rgbaInt(15, 23, 42, 255))),
+              wrapping => Const(TextWordWrap()),
+            },
+          );
+          if (isCollapsed) {
+            hidden = proj.collapsedHiddenCount(lineIdx);
+            rowItems.push(
+              badgeView(
+                BadgePill(
+                  `+${hidden} lines`,
+                  Some(.Color::rgbaInt(226, 232, 240, 255)),
+                  Some(.Color::rgbaInt(71, 85, 105, 255)),
+                ),
+                Some("fold-pill"),
+              ),
+            )
+          };
+          blockNodes.push(
+            Flex{
+              key => Some(`md-h-${bi}`),
+              direction => Const(Ui.HorizontalAxis()),
+              crossAxisAlignment => Const(CrossCenter()),
+              gap => Const(6.0),
+              items => Const(NodeList::fromArray(rowItems.toArray())),
+            },
+          )
+        | MdParagraph(txt) ->
+          blockNodes.push(
+            renderInlineNode(`md-p-${bi}`, txt, 14.0, onLinkClick),
+          )
+        | MdBlockQuote(txt) ->
+          blockNodes.push(
+            Decorated{
+              key => Some(`md-q-${bi}`),
+              decoration => Const(
+                NestedDec(
+                  Array[
+                    BorderLineDec{
+                      insets => Geometry.Insets::only{left => 4.0},
+                      color => .Color::rgbaInt(148, 163, 184, 255),
+                    },
+                    BackgroundDec{
+                      color => .Color::rgbaInt(248, 250, 252, 255),
+                      padding => Geometry.Insets::fromLTRB(
+                        10.0,
+                        6.0,
+                        10.0,
+                        6.0,
+                      ),
+                    },
+                  ],
+                ),
+              ),
+              child => Const(
+                renderInlineNode(`md-qt-${bi}`, txt, 13.5, onLinkClick),
+              ),
+            },
+          )
+        | MdListItem(_, marker, txt) ->
+          blockNodes.push(
+            Flex{
+              key => Some(`md-li-${bi}`),
+              direction => Const(Ui.HorizontalAxis()),
+              crossAxisAlignment => Const(CrossStart()),
+              gap => Const(8.0),
+              items => Const(
+                NodeList::fromArray(
+                  Array[
+                    Padding{
+                      insets => Const(Geometry.Insets::only{left => 10.0}),
+                      child => Const(
+                        Text{
+                          text => Const(marker),
+                          color => Const(
+                            Some(.Color::rgbaInt(37, 99, 235, 255)),
+                          ),
+                        },
+                      ),
+                    },
+                    renderInlineNode(`md-lit-${bi}`, txt, 14.0, onLinkClick),
+                  ],
+                ),
+              ),
+            },
+          )
+        | MdCodeBlock(lang, codeLines) ->
+          lexState: LexState = LexNormal();
+          codeRows = mutable Vector<Node>[];
+          for (ci in Range(0, codeLines.size())) {
+            lineStr = codeLines[ci];
+            syn = tokenizeLine(lineStr, lang, lexState);
+            !lexState = syn.exitState;
+            lineChars = lineStr.chars().collect(Array);
+            if (syn.tokens.isEmpty()) {
+              codeRows.push(
+                Text{
+                  key => Some(`cl-${ci}`),
+                  text => Const(" "),
+                  font => Const(
+                    Some(FontSpec{family => "monospace", size => 13.0}),
+                  ),
+                },
+              )
+            } else {
+              theme = Theme::default();
+              tokNodes = syn.tokens.mapWithIndex((ti, tok) -> {
+                seg = String::fromChars(lineChars.slice(tok.start, tok.end));
+                (Text{
+                  key => Some(`t-${ti}`),
+                  text => Const(seg),
+                  font => Const(
+                    Some(FontSpec{family => "monospace", size => 13.0}),
+                  ),
+                  color => Const(Some(syntaxTokenColor(tok.kind, theme))),
+                } : Node)
+              });
+              codeRows.push(
+                Flex{
+                  key => Some(`cl-${ci}`),
+                  direction => Const(Ui.HorizontalAxis()),
+                  items => Const(NodeList::fromArray(tokNodes)),
+                },
+              )
+            }
+          };
+          blockNodes.push(
+            Decorated{
+              key => Some(`md-code-${bi}`),
+              decoration => Const(
+                BackgroundDec{
+                  color => .Color::rgbaInt(241, 245, 249, 255),
+                  padding => Geometry.Insets::all(10.0),
+                  optRadius => Some(Px(6.0)),
+                },
+              ),
+              child => Const(
+                Flex{
+                  direction => Const(Ui.VerticalAxis()),
+                  crossAxisAlignment => Const(CrossStart()),
+                  gap => Const(2.0),
+                  items => Const(NodeList::fromArray(codeRows.toArray())),
+                },
+              ),
+            },
+          )
+        | MdRule() ->
+          blockNodes.push(
+            Constrained{
+              key => Some(`md-hr-${bi}`),
+              constraints => Const(BoxConstraints(0.0, Float::inf, 1.0, 1.0)),
+              child => Const(
+                Shape{color => Const(.Color::rgbaInt(203, 213, 225, 255))},
+              ),
+            },
+          )
+        }
+      };
+
+      Scroll{
+        key => Some("md-scroll"),
+        axis => Const(Ui.VerticalAxis()),
+        child => Const(
+          Padding{
+            key => Some("md-pad"),
+            insets => Const(Geometry.Insets::all(14.0)),
+            child => Const(
+              Flex{
+                key => Some("md-body"),
+                direction => Const(Ui.VerticalAxis()),
+                crossAxisAlignment => Const(CrossStretch()),
+                mainAxisSize => Const(MainMin()),
+                gap => Const(10.0),
+                items => Const(NodeList::fromArray(blockNodes.toArray())),
+              },
+            ),
+          },
+        ),
+      }
+    },
+  }
+}
+
+module end;

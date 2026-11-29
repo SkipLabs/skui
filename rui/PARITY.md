@@ -63,39 +63,39 @@ Architecture decision:
 - **`CodeEditor`**: monospace O(1) grid view for large code/text files.
 - **`MarkdownView`**: proportional/block Markdown reader with fold & embedded highlighted code blocks (can share the same `TextDocument` in a live split view). *(WYSIWYG / hybrid editor deferred as a separate project built on `RUi`.)*
 
-- [ ] **Gutter, folding & scrollbar markers**:
-  - [ ] Line numbers gutter (auto width ≥ 3 digits, active line highlighted, toggleable)
-  - [ ] Dedicated annotation gutter (error/warning/info icons, breakpoints, git diff markers — keyed by stable line `IID`)
-  - [ ] Overview scrollbar markers (colored ticks along scrollbar track mapped from `AnnotationLayer`: errors, warnings, search hits, git changes)
-  - [ ] Block fold / unfold (`FoldingModel` with logical-line ↔ visible-row projection, fold chevrons in gutter, collapsed placeholder pill)
-  - [ ] Column limit vertical ruler (`columnsLimit`)
-  - [ ] Active line highlight & hovered line highlight
-  - [ ] Visible whitespace (`·` for spaces, `―→` for tab expansion, toggleable)
-- [ ] **Syntax highlighting & Skip / Markdown languages**:
-  - [ ] Incremental per-line tokenizer/lexer (`KToken`, `KNumber` hex/bin/float, `KBracket`, `KWhiteSpace`, `KSymbol`)
-  - [ ] Incremental multi-line block/bracket state propagation (`bracketsBuilder` / `bracketsChecker`, stopping when exit state is unchanged)
-  - [ ] Built-in Skip highlighter (`code/Skip.sk`: keywords, built-in types, `//` and `/* */` comments, `'...'`/`"..."` strings, `` `...${...}` `` nested template strings)
-  - [ ] Built-in Markdown syntax highlighting & section/fenced-block folding
-- [ ] **`MarkdownView` (read / preview + fold)**:
-  - [ ] Headings (H1–H6) with collapsible sections, paragraphs with word wrap, inline bold/italic/code/links, lists, blockquotes, horizontal rules, fenced code blocks with syntax highlighting
-  - [ ] Shared `TextDocument` binding (live preview side-by-side with `CodeEditor`)
-- [ ] **Indentation & line endings**:
-  - [ ] `Indentation` (`Space(n)` / `Tabulation(n)`) with display-column ↔ char-index tab-stop mapping
-  - [ ] `EndLine` (`CR`, `LF`, `CRLF`) preserved on Enter & serialization
-  - [ ] `Tab` / `Shift+Tab` indent & outdent (single line and multi-line selection)
-  - [ ] Focus traversal via `F2` / `Shift+F2` when editable (`Tab` reserved for indentation)
-- [~] **Advanced editing & persistence**:
-  - [ ] Patch-based `Undo` / `Redo`
-  - [ ] `Copy` / `Cut` / `Paste` (copy with empty selection copies current line)
-  - [ ] Line operations: `Ctrl+D` (duplicate selection/line), `Ctrl+T` (swap with previous line), `Ctrl+Shift+Up/Down` (move line), `Ctrl+U` / `Ctrl+Shift+U` (case)
-  - [ ] `Ctrl+G` Go-to-line dialog & viewport centering
-  - [ ] `StorePolicy` (`OnChange`, `OnSave` with `Ctrl+S`, `OnFocusLost`)
-  - [ ] Line-level diffing on external text updates (preserve line IDs / caret)
-- [~] **Mouse, scrolling, DnD & loading**:
-  - [ ] Double-click (word), triple-click (line), quadruple-click (all), multi-line drag selection
-  - [ ] Drag & Drop of selected text (`TrCopyOrMove` + drop caret indicator)
-  - [ ] Dual H/V overlay pill scrollbars + wheel (`±5` lines) + `Shift+wheel` (`±5` cols) + `PageUp` / `PageDown`
-  - [ ] Loading indicator while monospace font is loading
+- [x] **Gutter, folding & scrollbar markers (`rui/src/TextDocument.sk`, `rui/src/CodeEditor.sk`)**:
+  - [x] Line numbers gutter (auto width ≥ 3 digits, active line highlighted, toggleable)
+  - [x] Dedicated annotation gutter (`LineAnnotation`: error/warning/info/breakpoint/git diff markers — keyed by stable line `IID`)
+  - [x] Overview scrollbar markers (`OverviewMarker` colored ticks along overview scrollbar track mapped from `annotationsHdl`)
+  - [x] Block fold / unfold (`FoldingProjection` with logical-line ↔ visible-row projection, fold chevrons in gutter, collapsed `…+N` placeholder pill)
+  - [x] Column limit vertical ruler (`columnsLimit`)
+  - [x] Active line highlight & hovered line highlight
+  - [x] Visible whitespace (`renderMonospaceLine`: `·` for spaces, `―→` for tab expansion, toggleable)
+- [x] **Syntax highlighting & Skip / Markdown languages (`rui/src/Syntax.sk`)**:
+  - [x] Incremental per-line tokenizer/lexer (`TokKeyword`, `TokType`, `TokNumber` hex/bin/float, `TokBracket`, `TokWhitespace`, `TokOperator`, `TokString`, `TokComment`, Markdown tokens)
+  - [x] Incremental multi-line block/bracket state propagation (`LexState` + `TextDocument.rescanSyntaxFrom`, stopping immediately when exit state is unchanged)
+  - [x] Built-in Skip highlighter (`tokenizeSkipLine`: keywords, built-in types, `//` and `/* */` comments, `'...'`/`"..."` strings, `` `...${...}` `` nested template strings)
+  - [x] Built-in Markdown syntax highlighting (`tokenizeMarkdownLine`) & section/fenced-block folding (`detectFoldRegions`)
+- [x] **`MarkdownView` (`rui/src/MarkdownView.sk`, read / preview + fold)**:
+  - [x] Headings (H1–H6) with collapsible section fold buttons, paragraphs with word wrap, inline bold/italic/code/links (`parseMarkdownInlines`), bullet & numbered lists, blockquotes, horizontal rules, fenced code blocks with syntax highlighting
+  - [x] Shared `TextDocument` binding (live preview side-by-side with `CodeEditor` in a `Split`)
+- [x] **Indentation & line endings**:
+  - [x] `Indentation` (`IndentSpaces(n)` / `IndentTabs(n)`) with display-column ↔ char-index tab-stop mapping (`textColToDisplay` / `displayColToText`)
+  - [x] `EndLine` (`EndLineCR`, `EndLineLF`, `EndLineCRLF`) auto-detected & preserved on serialization
+  - [x] `Tab` / `Shift+Tab` indent & outdent (single line and multi-line selection)
+  - [x] Focus traversal via `F2` / `Shift+F2` when editable (`Tab` reserved for indentation in `Pipeline.sk`)
+- [x] **Advanced editing & persistence**:
+  - [x] Patch-based `Undo` / `Redo` (`DocPatch` + `DocHistoryFile`)
+  - [x] `Copy` / `Cut` / `Paste` (copy with empty selection copies current line)
+  - [x] Line operations: `Ctrl+D` (duplicate selection/line), `Ctrl+T` (swap with previous line), `Ctrl+Shift+Up/Down` (move line), `Ctrl+U` / `Ctrl+Shift+U` (case)
+  - [x] `Ctrl+G` Go-to-line callback (`onGoToLineRequest`) & viewport centering (`codeEditorGoToLine`)
+  - [x] `StorePolicy` (`StoreOnChange`, `StoreOnSave` with `Ctrl+S`, `StoreOnFocusLost`)
+  - [x] Line-level prefix/suffix diffing on external text updates (`applyExternalText`, preserving unchanged line IDs & annotations)
+- [x] **Mouse, scrolling, DnD & loading**:
+  - [x] Double-click (word), triple-click (line), quadruple-click (all), multi-line drag selection
+  - [x] Drag & Drop of selected text (`TransferModes::copyOrMove` + `optDropPos` target caret)
+  - [x] Overview scrollbar + wheel (`±5` lines) + `Shift+wheel` (`±5` cols) + `PageUp` / `PageDown`
+  - [x] Loading indicator while monospace font is loading (`CodeEditor.fontLoading`)
 
 ---
 
