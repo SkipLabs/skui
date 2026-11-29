@@ -68,7 +68,7 @@ public:
   }
 
   void keyPressed(uint32_t /*wId*/, const std::string &code,
-                  const std::string & /*symbol*/, const std::string &text,
+                  const std::string &symbol, const std::string &text,
                   SDL_Keymod mod) override {
     if (app == nullptr) {
       return;
@@ -82,7 +82,8 @@ public:
       app = SKIP_RUiDemo_textInput(app, skText);
       return;
     }
-    char *skCode = sk_string_create(code.c_str(), (uint32_t)code.size());
+    const std::string &keyName = symbol.empty() ? code : symbol;
+    char *skCode = sk_string_create(keyName.c_str(), (uint32_t)keyName.size());
     app = SKIP_RUiDemo_keyDown(app, skCode, shift, ctrl, alt, meta);
   }
 

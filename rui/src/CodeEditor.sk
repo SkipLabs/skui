@@ -97,14 +97,21 @@ fun reduceCodeEditor(
   blinkId = `code-blink:${id}`;
 
   hasPolicy = (p: StorePolicy) -> ce.storePolicies.contains(p);
+  proj = doc.unsafeFoldingProjection(context);
+  visTotal = Math.max(1, proj.visibleCount());
 
-  posFromPoint = (pt: Geometry.Offset) -> {
-    relY = Math.max(0.0, pt.dy - (rect.top + 6.0));
-    lIdx = Math.clamp(
+  logicalLineAtY = (y: Float) -> {
+    relY = Math.max(0.0, y - (rect.top + 6.0));
+    vRow = Math.clamp(
       st.scrollLine + Math.floor(relY / lineH).toInt(),
       0,
-      lineCount - 1,
+      visTotal - 1,
     );
+    proj.visibleToLogical(vRow)
+  };
+
+  posFromPoint = (pt: Geometry.Offset) -> {
+    lIdx = logicalLineAtY(pt.dy);
     relX = Math.max(0.0, pt.dx - (rect.left + 6.0 + gutterW));
     dispCol = st.scrollCol + Math.round(relX / charW).toInt();
     lStr = doc.unsafeLineAt(context, lIdx);
@@ -113,10 +120,11 @@ fun reduceCodeEditor(
   };
 
   ensureVisible = (targetLine: Int, targetCol: Int) -> {
-    nextScL = if (targetLine < st.scrollLine) {
-      targetLine
-    } else if (targetLine >= st.scrollLine + pageRows) {
-      Math.max(0, targetLine - pageRows + 1)
+    vRow = proj.logicalToVisible(targetLine);
+    nextScL = if (vRow < st.scrollLine) {
+      vRow
+    } else if (vRow >= st.scrollLine + pageRows) {
+      Math.max(0, vRow - pageRows + 1)
     } else {
       st.scrollLine
     };
@@ -219,12 +227,7 @@ fun reduceCodeEditor(
 
   event match {
   | PointerMove{position} ->
-    relY = Math.max(0.0, position.dy - (rect.top + 6.0));
-    hLine = Math.clamp(
-      st.scrollLine + Math.floor(relY / lineH).toInt(),
-      0,
-      lineCount - 1,
-    );
+    hLine = logicalLineAtY(position.dy);
     if (st.selecting) {
       p = posFromPoint(position);
       Reduced(
@@ -262,12 +265,7 @@ fun reduceCodeEditor(
       position.dx >= foldLeft &&
       position.dx <= foldLeft + foldW
     ) {
-      relY = Math.max(0.0, position.dy - (rect.top + 6.0));
-      lIdx = Math.clamp(
-        st.scrollLine + Math.floor(relY / lineH).toInt(),
-        0,
-        lineCount - 1,
-      );
+      lIdx = logicalLineAtY(position.dy);
       lid = ids[lIdx];
       return Reduced(
         st,
