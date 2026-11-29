@@ -1,0 +1,1216 @@
+module RCss;
+
+// ============================================================================
+// RCss — Strict Deterministic CSS Parser & Shorthand Desugarer (`Parser.sk`)
+//
+// Enforces the determinism contract at parse time:
+// - Rejects `!important` with `ForbiddenImportant`
+// - Rejects combinators (descendant, `>`, `+`, `~`), `#id`, `:has()` with
+//   `UnsupportedSelector`
+// - Rejects duplicate atomic properties inside the same rule block (even via
+//   overlapping shorthands like `padding` + `padding-left`) with
+//   `DuplicatePropertyInRule`
+// - Desugars shorthands (`padding`, `margin`, `gap`, `border-width`,
+//   `border-color`, `border-radius`, `border`) into typed atomic properties
+// - Parses `@layer`, `@container`, `@media`, `var(--token, fallback)`,
+//   hex/rgb/rgba/named colors, lengths (`px`, `%`, `rem`, `em`, `vw`, `vh`),
+//   and `box-shadow`.
+// ============================================================================
+
+class ParseResult(rules: Array<StyleRule>, diagnostics: Array<CssDiagnostic>) {
+  fun isOk(): Bool {
+    this.diagnostics.isEmpty()
+  }
+}
+
+// ---- Color parser (hex, rgb/rgba, common CSS named colors) ----
+
+private fun clampByte(v: Int): Int {
+  if (v < 0) 0 else if (v > 255) 255 else v
+}
+
+private fun hexDigitVal(c: Char): ?Int {
+  code = c.code();
+  if (code >= '0'.code() && code <= '9'.code()) {
+    Some(code - '0'.code())
+  } else if (code >= 'a'.code() && code <= 'f'.code()) {
+    Some(10 + code - 'a'.code())
+  } else if (code >= 'A'.code() && code <= 'F'.code()) {
+    Some(10 + code - 'A'.code())
+  } else {
+    None()
+  }
+}
+
+private fun parseHexByte(a: Char, b: Char): ?Int {
+  (hexDigitVal(a), hexDigitVal(b)) match {
+  | (Some(hi), Some(lo)) -> Some(hi * 16 + lo)
+  | _ -> None()
+  }
+}
+
+fun parseRgbaColor(raw: String): ?RgbaColor {
+  s = raw.trim().lowercase();
+  if (s.startsWith("#")) {
+    chars = s.chars().collect(Array);
+    n = chars.size();
+    if (n == 4 || n == 5) {
+      r = hexDigitVal(chars[1]).map(v -> v * 17);
+      g = hexDigitVal(chars[2]).map(v -> v * 17);
+      b = hexDigitVal(chars[3]).map(v -> v * 17);
+      a = if (n == 5) hexDigitVal(chars[4]).map(v -> v * 17) else Some(255);
+      return (r, g, b, a) match {
+      | (Some(rv), Some(gv), Some(bv), Some(av)) ->
+        Some(RgbaColor(rv, gv, bv, av))
+      | _ -> None()
+      }
+    } else if (n == 7 || n == 9) {
+      r = parseHexByte(chars[1], chars[2]);
+      g = parseHexByte(chars[3], chars[4]);
+      b = parseHexByte(chars[5], chars[6]);
+      a = if (n == 9) parseHexByte(chars[7], chars[8]) else Some(255);
+      return (r, g, b, a) match {
+      | (Some(rv), Some(gv), Some(bv), Some(av)) ->
+        Some(RgbaColor(rv, gv, bv, av))
+      | _ -> None()
+      }
+    };
+    return None()
+  };
+  if ((s.startsWith("rgb(") || s.startsWith("rgba(")) && s.endsWith(")")) {
+    start = if (s.startsWith("rgba(")) 5 else 4;
+    chars = s.chars().collect(Array);
+    inner = String::fromChars(chars.slice(start, chars.size() - 1));
+    parts = inner.split(",").map(p -> p.trim());
+    if (parts.size() == 3 || parts.size() == 4) {
+      r = parts[0].toFloatOption();
+      g = parts[1].toFloatOption();
+      b = parts[2].toFloatOption();
+      a = if (parts.size() == 4) {
+        parts[3].toFloatOption().map(v ->
+          if (v <= 1.0) Math.round(v * 255.0).toInt() else v.toInt()
+        )
+      } else {
+        Some(255)
+      };
+      return (r, g, b, a) match {
+      | (Some(rv), Some(gv), Some(bv), Some(av)) ->
+        Some(
+          RgbaColor(
+            clampByte(rv.toInt()),
+            clampByte(gv.toInt()),
+            clampByte(bv.toInt()),
+            clampByte(av),
+          ),
+        )
+      | _ -> None()
+      }
+    };
+    return None()
+  };
+  s match {
+  | "transparent" -> Some(RgbaColor(0, 0, 0, 0))
+  | "black" -> Some(RgbaColor(0, 0, 0, 255))
+  | "white" -> Some(RgbaColor(255, 255, 255, 255))
+  | "red" -> Some(RgbaColor(255, 0, 0, 255))
+  | "green" -> Some(RgbaColor(0, 128, 0, 255))
+  | "blue" -> Some(RgbaColor(0, 0, 255, 255))
+  | "gray" | "grey" -> Some(RgbaColor(128, 128, 128, 255))
+  | "orange" -> Some(RgbaColor(255, 165, 0, 255))
+  | "yellow" -> Some(RgbaColor(255, 255, 0, 255))
+  | "purple" -> Some(RgbaColor(128, 0, 128, 255))
+  | "cyan" -> Some(RgbaColor(0, 255, 255, 255))
+  | _ -> None()
+  }
+}
+
+// ---- Value parser ----
+
+fun parseLengthValue(raw: String): ?CssValue {
+  s = raw.trim().lowercase();
+  if (s == "0") return Some(ValLength(0.0, UnitPx()));
+  suffixes: Array<(String, LengthUnit)> = Array[
+    ("px", UnitPx()),
+    ("%", UnitPercent()),
+    ("rem", UnitRem()),
+    ("em", UnitEm()),
+    ("vw", UnitVw()),
+    ("vh", UnitVh()),
+  ];
+  for (pair in suffixes) {
+    (suf, unit) = pair;
+    if (s.endsWith(suf) && s.length() > suf.length()) {
+      chars = s.chars().collect(Array);
+      numStr = String::fromChars(chars.slice(0, chars.size() - suf.length()));
+      numStr.toFloatOption() match {
+      | Some(v) -> return Some(ValLength(v, unit))
+      | None() -> void
+      }
+    }
+  };
+  None()
+}
+
+// Splits a CSS value expression by top-level whitespace (respecting parentheses
+// and quotes).
+private fun splitCssTokens(raw: String): Array<String> {
+  chars = raw.chars().collect(Array);
+  n = chars.size();
+  out = mutable Vector<String>[];
+  i = 0;
+  while (i < n) {
+    while (i < n && isSpace(chars[i])) !i = i + 1;
+    if (i >= n) break void;
+    start = i;
+    depth = 0;
+    inQuote: ?Char = None();
+    while (i < n) {
+      c = chars[i];
+      inQuote match {
+      | Some(q) ->
+        if (c == '\\' && i + 1 < n) {
+          !i = i + 2;
+          continue
+        };
+        if (c == q) !inQuote = None();
+        !i = i + 1
+      | None() ->
+        if (c == '"' || c == '\'') {
+          !inQuote = Some(c);
+          !i = i + 1
+        } else if (c == '(') {
+          !depth = depth + 1;
+          !i = i + 1
+        } else if (c == ')') {
+          !depth = max(0, depth - 1);
+          !i = i + 1
+        } else if (depth == 0 && isSpace(c)) {
+          break void
+        } else {
+          !i = i + 1
+        }
+      }
+    };
+    out.push(String::fromChars(chars.slice(start, i)))
+  };
+  out.toArray()
+}
+
+private fun isSpace(c: Char): Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+private fun isIdentChar(c: Char): Bool {
+  code = c.code();
+  (code >= 'a'.code() && code <= 'z'.code()) ||
+    (code >= 'A'.code() && code <= 'Z'.code()) ||
+    (code >= '0'.code() && code <= '9'.code()) ||
+    c == '-' ||
+    c == '_'
+}
+
+fun parseVarExpr(raw: String): ?CssValue {
+  s = raw.trim();
+  if (!s.startsWith("var(") || !s.endsWith(")")) return None();
+  chars = s.chars().collect(Array);
+  inner = String::fromChars(chars.slice(4, chars.size() - 1)).trim();
+  // Find first top-level comma for optional fallback.
+  iChars = inner.chars().collect(Array);
+  depth = 0;
+  commaIdx = -1;
+  for (i in Range(0, iChars.size())) {
+    c = iChars[i];
+    if (c == '(') !depth = depth + 1 else if (c == ')') {
+      !depth = max(0, depth - 1)
+    } else if (c == ',' && depth == 0) {
+      !commaIdx = i;
+      break void
+    }
+  };
+  if (commaIdx < 0) {
+    if (!inner.startsWith("--") || inner.length() <= 2) return None();
+    Some(ValVar(inner, None()))
+  } else {
+    tok = String::fromChars(iChars.slice(0, commaIdx)).trim();
+    if (!tok.startsWith("--") || tok.length() <= 2) return None();
+    fbRaw = String::fromChars(iChars.slice(commaIdx + 1, iChars.size())).trim();
+    fbVal = parseSingleValue(fbRaw);
+    fbVal.map(fb -> ValVar(tok, Some(fb)))
+  }
+}
+
+fun parseSingleValue(raw: String): ?CssValue {
+  s = raw.trim();
+  if (s.isEmpty()) return None();
+  lower = s.lowercase();
+  if (lower == "inherit") return Some(ValInherit());
+  if (lower == "initial") return Some(ValInitial());
+  if (lower.startsWith("var(")) return parseVarExpr(s);
+  if (
+    (s.startsWith("\"") && s.endsWith("\"") && s.length() >= 2) ||
+    (s.startsWith("'") && s.endsWith("'") && s.length() >= 2)
+  ) {
+    chars = s.chars().collect(Array);
+    return Some(ValString(String::fromChars(chars.slice(1, chars.size() - 1))))
+  };
+  parseRgbaColor(s) match {
+  | Some(c) -> return Some(ValColor(c))
+  | None() -> void
+  };
+  parseLengthValue(s) match {
+  | Some(l) -> return Some(l)
+  | None() -> void
+  };
+  s.toFloatOption() match {
+  | Some(n) -> return Some(ValNumber(n))
+  | None() -> void
+  };
+  Some(ValKeyword(lower))
+}
+
+private fun parseShadowValue(raw: String): ?CssValue {
+  s = raw.trim();
+  if (s.lowercase() == "none") return Some(ValKeyword("none"));
+  if (s.lowercase().startsWith("var(")) return parseVarExpr(s);
+  toks = splitCssTokens(s);
+  if (toks.size() < 3) return None();
+  lengths = mutable Vector<Float>[];
+  optColor: ?RgbaColor = None();
+  for (t in toks) {
+    parseRgbaColor(t) match {
+    | Some(c) -> !optColor = Some(c)
+    | None() ->
+      parseLengthValue(t) match {
+      | Some(ValLength(v, _)) -> lengths.push(v)
+      | _ -> return None()
+      }
+    }
+  };
+  if (lengths.size() < 2) return None();
+  ox = lengths[0];
+  oy = lengths[1];
+  blur = if (lengths.size() >= 3) lengths[2] else 0.0;
+  spread = if (lengths.size() >= 4) lengths[3] else 0.0;
+  col = optColor.default(RgbaColor(0, 0, 0, 64));
+  Some(ValShadow(ShadowSpec(ox, oy, blur, spread, col)))
+}
+
+// Expands 1..4 CSS box values into (top, right, bottom, left).
+private fun expandBoxValues(
+  raw: String,
+): ?(CssValue, CssValue, CssValue, CssValue) {
+  toks = splitCssTokens(raw);
+  if (toks.isEmpty() || toks.size() > 4) return None();
+  vals = mutable Vector<CssValue>[];
+  for (t in toks) {
+    parseSingleValue(t) match {
+    | Some(v) -> vals.push(v)
+    | None() -> return None()
+    }
+  };
+  vals.size() match {
+  | 1 -> Some((vals[0], vals[0], vals[0], vals[0]))
+  | 2 -> Some((vals[0], vals[1], vals[0], vals[1]))
+  | 3 -> Some((vals[0], vals[1], vals[2], vals[1]))
+  | 4 -> Some((vals[0], vals[1], vals[2], vals[3]))
+  | _ -> None()
+  }
+}
+
+// Desugars a declaration `(name, rawValue)` into 1 or more atomic `CssDecl`s.
+// Rejects `!important` and unknown properties deterministically.
+private fun desugarDeclaration(
+  name: String,
+  rawVal: String,
+  loc: SourceLoc,
+  diags: mutable Vector<CssDiagnostic>,
+): Array<CssDecl> {
+  trimmedVal = rawVal.trim();
+  if (trimmedVal.lowercase().contains("!important")) {
+    diags.push(
+      CssDiagnostic(
+        ForbiddenImportant(),
+        "`!important` is forbidden in RCss for deterministic styling.",
+        loc,
+        None(),
+        Some(name),
+        Some("Use `@layer override` or a `--token` instead of `!important`."),
+      ),
+    );
+    return Array[]
+  };
+  lowerName = name.trim().lowercase();
+  if (lowerName == "padding") {
+    return expandBoxValues(trimmedVal) match {
+    | Some((t, r, b, l)) ->
+      Array[
+        CssDecl(PropPaddingTop(), t, loc),
+        CssDecl(PropPaddingRight(), r, loc),
+        CssDecl(PropPaddingBottom(), b, loc),
+        CssDecl(PropPaddingLeft(), l, loc),
+      ]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid padding shorthand '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("padding"),
+        ),
+      );
+      Array[]
+    }
+  };
+  if (lowerName == "margin") {
+    return expandBoxValues(trimmedVal) match {
+    | Some((t, r, b, l)) ->
+      Array[
+        CssDecl(PropMarginTop(), t, loc),
+        CssDecl(PropMarginRight(), r, loc),
+        CssDecl(PropMarginBottom(), b, loc),
+        CssDecl(PropMarginLeft(), l, loc),
+      ]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid margin shorthand '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("margin"),
+        ),
+      );
+      Array[]
+    }
+  };
+  if (lowerName == "gap") {
+    toks = splitCssTokens(trimmedVal);
+    if (toks.size() == 1) {
+      return parseSingleValue(toks[0]) match {
+      | Some(v) ->
+        Array[CssDecl(PropRowGap(), v, loc), CssDecl(PropColumnGap(), v, loc)]
+      | None() ->
+        diags.push(
+          CssDiagnostic(
+            InvalidValue(),
+            `Invalid gap value '${trimmedVal}'`,
+            loc,
+            None(),
+            Some("gap"),
+          ),
+        );
+        Array[]
+      }
+    } else if (toks.size() == 2) {
+      return (parseSingleValue(toks[0]), parseSingleValue(toks[1])) match {
+      | (Some(rg), Some(cg)) ->
+        Array[CssDecl(PropRowGap(), rg, loc), CssDecl(PropColumnGap(), cg, loc)]
+      | _ ->
+        diags.push(
+          CssDiagnostic(
+            InvalidValue(),
+            `Invalid gap value '${trimmedVal}'`,
+            loc,
+            None(),
+            Some("gap"),
+          ),
+        );
+        Array[]
+      }
+    };
+    diags.push(
+      CssDiagnostic(
+        InvalidValue(),
+        `Invalid gap value '${trimmedVal}'`,
+        loc,
+        None(),
+        Some("gap"),
+      ),
+    );
+    return Array[]
+  };
+  if (lowerName == "border-radius") {
+    return expandBoxValues(trimmedVal) match {
+    | Some((tl, tr, br, bl)) ->
+      Array[
+        CssDecl(PropBorderTopLeftRadius(), tl, loc),
+        CssDecl(PropBorderTopRightRadius(), tr, loc),
+        CssDecl(PropBorderBottomRightRadius(), br, loc),
+        CssDecl(PropBorderBottomLeftRadius(), bl, loc),
+      ]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid border-radius '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("border-radius"),
+        ),
+      );
+      Array[]
+    }
+  };
+  if (lowerName == "border-width") {
+    return expandBoxValues(trimmedVal) match {
+    | Some((t, r, b, l)) ->
+      Array[
+        CssDecl(PropBorderTopWidth(), t, loc),
+        CssDecl(PropBorderRightWidth(), r, loc),
+        CssDecl(PropBorderBottomWidth(), b, loc),
+        CssDecl(PropBorderLeftWidth(), l, loc),
+      ]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid border-width '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("border-width"),
+        ),
+      );
+      Array[]
+    }
+  };
+  if (lowerName == "border-color") {
+    return expandBoxValues(trimmedVal) match {
+    | Some((t, r, b, l)) ->
+      Array[
+        CssDecl(PropBorderTopColor(), t, loc),
+        CssDecl(PropBorderRightColor(), r, loc),
+        CssDecl(PropBorderBottomColor(), b, loc),
+        CssDecl(PropBorderLeftColor(), l, loc),
+      ]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid border-color '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("border-color"),
+        ),
+      );
+      Array[]
+    }
+  };
+  if (lowerName == "border") {
+    toks = splitCssTokens(trimmedVal);
+    optW: ?CssValue = None();
+    optC: ?CssValue = None();
+    for (t in toks) {
+      tl = t.lowercase();
+      if (tl == "solid" || tl == "dashed" || tl == "dotted" || tl == "none") {
+        if (tl == "none") !optW = Some(ValLength(0.0, UnitPx()));
+        continue
+      };
+      parseLengthValue(t) match {
+      | Some(lv) -> !optW = Some(lv)
+      | None() ->
+        parseVarExpr(t) match {
+        | Some(vv) -> if (optC.isNone()) !optC = Some(vv) else !optW = Some(vv)
+        | None() ->
+          parseRgbaColor(t) match {
+          | Some(cv) -> !optC = Some(ValColor(cv))
+          | None() -> void
+          }
+        }
+      }
+    };
+    out = mutable Vector<CssDecl>[];
+    optW.each(w -> {
+      out.push(CssDecl(PropBorderTopWidth(), w, loc));
+      out.push(CssDecl(PropBorderRightWidth(), w, loc));
+      out.push(CssDecl(PropBorderBottomWidth(), w, loc));
+      out.push(CssDecl(PropBorderLeftWidth(), w, loc))
+    });
+    optC.each(c -> {
+      out.push(CssDecl(PropBorderTopColor(), c, loc));
+      out.push(CssDecl(PropBorderRightColor(), c, loc));
+      out.push(CssDecl(PropBorderBottomColor(), c, loc));
+      out.push(CssDecl(PropBorderLeftColor(), c, loc))
+    });
+    if (out.isEmpty()) {
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid border shorthand '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("border"),
+        ),
+      )
+    };
+    return out.toArray()
+  };
+
+  CssProperty::parseAtomic(name.trim()) match {
+  | None() ->
+    diags.push(
+      CssDiagnostic(
+        UnknownProperty(),
+        `Unknown CSS property '${name.trim()}'`,
+        loc,
+        None(),
+        Some(name.trim()),
+      ),
+    );
+    Array[]
+  | Some(prop) ->
+    parsed = prop match {
+    | PropBoxShadow() -> parseShadowValue(trimmedVal)
+    | _ -> parseSingleValue(trimmedVal)
+    };
+    parsed match {
+    | Some(v) -> Array[CssDecl(prop, v, loc)]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid value '${trimmedVal}' for property '${prop}'`,
+          loc,
+          None(),
+          Some(prop.cssName()),
+        ),
+      );
+      Array[]
+    }
+  }
+}
+
+// ---- Local Selector Parser ----
+
+// Parses a single strictly local selector. Rejects combinators (whitespace,
+// `>`, `+`, `~`), `#id`, `:has()`, `:nth-child()`, etc.
+fun parseLocalSelector(
+  raw: String,
+  loc: SourceLoc,
+  diags: mutable Vector<CssDiagnostic>,
+): ?LocalSelector {
+  s = raw.trim();
+  if (s.isEmpty()) return None();
+  chars = s.chars().collect(Array);
+  n = chars.size();
+
+  // Check for forbidden combinators or `#id` outside attribute brackets.
+  inBrackets = false;
+  inQuote: ?Char = None();
+  for (i in Range(0, n)) {
+    c = chars[i];
+    inQuote match {
+    | Some(q) ->
+      if (c == q) !inQuote = None();
+      continue
+    | None() -> void
+    };
+    if (c == '"' || c == '\'') {
+      !inQuote = Some(c);
+      continue
+    };
+    if (c == '[') {
+      !inBrackets = true;
+      continue
+    };
+    if (c == ']') {
+      !inBrackets = false;
+      continue
+    };
+    if (!inBrackets) {
+      if (isSpace(c) || c == '>' || c == '+' || c == '~') {
+        diags.push(
+          CssDiagnostic(
+            UnsupportedSelector(),
+            `Combinator '${c}' is forbidden in RCss selector '${s}'`,
+            loc,
+            None(),
+            None(),
+            Some(
+              "Use local classes, component scoping, `--tokens`, or `::part(...)` instead of ancestor/sibling combinators.",
+            ),
+          ),
+        );
+        return None()
+      };
+      if (c == '#') {
+        diags.push(
+          CssDiagnostic(
+            UnsupportedSelector(),
+            `ID selector '#' is forbidden in RCss selector '${s}'`,
+            loc,
+            None(),
+            None(),
+            Some("Use a class or `@layer override` instead of `#id`."),
+          ),
+        );
+        return None()
+      }
+    }
+  };
+
+  tag: ?String = None();
+  classes = mutable Vector<String>[];
+  attrs = mutable Vector<AttrMatch>[];
+  part: ?String = None();
+  states = StateMask::none;
+
+  i = 0;
+  // Optional leading tag or `*`.
+  if (i < n && chars[i] == '*') {
+    !i = i + 1
+  } else if (i < n && isIdentChar(chars[i])) {
+    start = i;
+    while (i < n && isIdentChar(chars[i])) !i = i + 1;
+    !tag = Some(String::fromChars(chars.slice(start, i)).lowercase())
+  };
+
+  while (i < n) {
+    c = chars[i];
+    if (c == '.') {
+      !i = i + 1;
+      start = i;
+      while (i < n && isIdentChar(chars[i])) !i = i + 1;
+      if (i == start) {
+        diags.push(
+          CssDiagnostic(
+            SyntaxError(),
+            `Expected class name after '.' in selector '${s}'`,
+            loc,
+          ),
+        );
+        return None()
+      };
+      classes.push(String::fromChars(chars.slice(start, i)))
+    } else if (c == '[') {
+      !i = i + 1;
+      start = i;
+      while (i < n && chars[i] != '=' && chars[i] != ']') !i = i + 1;
+      attrName = String::fromChars(chars.slice(start, i)).trim();
+      optVal: ?String = None();
+      if (i < n && chars[i] == '=') {
+        !i = i + 1;
+        vStart = i;
+        while (i < n && chars[i] != ']') !i = i + 1;
+        rawV = String::fromChars(chars.slice(vStart, i)).trim();
+        unq = if (
+          (rawV.startsWith("\"") &&
+            rawV.endsWith("\"") &&
+            rawV.length() >= 2) ||
+          (rawV.startsWith("'") && rawV.endsWith("'") && rawV.length() >= 2)
+        ) {
+          vc = rawV.chars().collect(Array);
+          String::fromChars(vc.slice(1, vc.size() - 1))
+        } else {
+          rawV
+        };
+        !optVal = Some(unq)
+      };
+      if (i >= n || chars[i] != ']') {
+        diags.push(
+          CssDiagnostic(SyntaxError(), `Unclosed '[' in selector '${s}'`, loc),
+        );
+        return None()
+      };
+      !i = i + 1;
+      attrs.push(AttrMatch(attrName, optVal))
+    } else if (c == ':' && i + 1 < n && chars[i + 1] == ':') {
+      !i = i + 2;
+      start = i;
+      while (i < n && isIdentChar(chars[i])) !i = i + 1;
+      pseudoEl = String::fromChars(chars.slice(start, i)).lowercase();
+      if (pseudoEl == "part" && i < n && chars[i] == '(') {
+        !i = i + 1;
+        pStart = i;
+        while (i < n && chars[i] != ')') !i = i + 1;
+        if (i >= n) {
+          diags.push(
+            CssDiagnostic(
+              SyntaxError(),
+              `Unclosed '::part(' in selector '${s}'`,
+              loc,
+            ),
+          );
+          return None()
+        };
+        !part = Some(String::fromChars(chars.slice(pStart, i)).trim());
+        !i = i + 1
+      } else {
+        diags.push(
+          CssDiagnostic(
+            UnsupportedSelector(),
+            `Unsupported pseudo-element '::${pseudoEl}' in '${s}'`,
+            loc,
+            None(),
+            None(),
+            Some("Only `::part(name)` is supported in RCss."),
+          ),
+        );
+        return None()
+      }
+    } else if (c == ':') {
+      !i = i + 1;
+      start = i;
+      while (i < n && isIdentChar(chars[i])) !i = i + 1;
+      pName = String::fromChars(chars.slice(start, i));
+      if (i < n && chars[i] == '(') {
+        diags.push(
+          CssDiagnostic(
+            UnsupportedSelector(),
+            `Functional pseudo-class ':${pName}(...)' is forbidden in RCss`,
+            loc,
+            None(),
+            None(),
+            Some(
+              "Avoid `:has()`/`:nth-child()` to preserve O(1) SKStore isolation.",
+            ),
+          ),
+        );
+        return None()
+      };
+      StateMask::fromPseudoName(pName) match {
+      | Some(mask) -> !states = states.union(mask)
+      | None() ->
+        diags.push(
+          CssDiagnostic(
+            UnsupportedSelector(),
+            `Unknown or unsupported pseudo-class ':${pName}' in '${s}'`,
+            loc,
+          ),
+        );
+        return None()
+      }
+    } else {
+      diags.push(
+        CssDiagnostic(
+          SyntaxError(),
+          `Unexpected character '${c}' in selector '${s}'`,
+          loc,
+        ),
+      );
+      return None()
+    }
+  };
+
+  Some(
+    LocalSelector{
+      tag,
+      classes => classes.toArray().sorted(),
+      attrs => attrs.toArray().sorted(),
+      part,
+      states,
+    },
+  )
+}
+
+// ---- @container / @media query parser ----
+
+private fun parseQueryCondition(
+  raw: String,
+  base: QueryCondition,
+  loc: SourceLoc,
+  diags: mutable Vector<CssDiagnostic>,
+): QueryCondition {
+  cond = base;
+  // Split on `and` clauses, stripping outer parens.
+  parts = raw.split("and");
+  for (part in parts) {
+    t = part.trim();
+    if (t.startsWith("(") && t.endsWith(")") && t.length() >= 2) {
+      tc = t.chars().collect(Array);
+      !t = String::fromChars(tc.slice(1, tc.size() - 1)).trim()
+    };
+    if (t.isEmpty()) continue;
+    kv = t.split(":");
+    if (kv.size() != 2) {
+      diags.push(
+        CssDiagnostic(SyntaxError(), `Invalid query clause '${t}'`, loc),
+      );
+      continue
+    };
+    k = kv[0].trim().lowercase();
+    v = kv[1].trim().lowercase();
+    k match {
+    | "min-width" ->
+      parseLengthValue(v) match {
+      | Some(ValLength(px, _)) -> !cond = cond with {minWidth => Some(px)}
+      | _ ->
+        diags.push(
+          CssDiagnostic(InvalidValue(), `Invalid min-width '${v}'`, loc),
+        )
+      }
+    | "max-width" ->
+      parseLengthValue(v) match {
+      | Some(ValLength(px, _)) -> !cond = cond with {maxWidth => Some(px)}
+      | _ ->
+        diags.push(
+          CssDiagnostic(InvalidValue(), `Invalid max-width '${v}'`, loc),
+        )
+      }
+    | "min-height" ->
+      parseLengthValue(v) match {
+      | Some(ValLength(px, _)) -> !cond = cond with {minHeight => Some(px)}
+      | _ ->
+        diags.push(
+          CssDiagnostic(InvalidValue(), `Invalid min-height '${v}'`, loc),
+        )
+      }
+    | "max-height" ->
+      parseLengthValue(v) match {
+      | Some(ValLength(px, _)) -> !cond = cond with {maxHeight => Some(px)}
+      | _ ->
+        diags.push(
+          CssDiagnostic(InvalidValue(), `Invalid max-height '${v}'`, loc),
+        )
+      }
+    | "prefers-color-scheme" ->
+      if (v == "dark") {
+        !cond = cond with {prefersDark => Some(true)}
+      } else if (v == "light") {
+        !cond = cond with {prefersDark => Some(false)}
+      } else {
+        diags.push(
+          CssDiagnostic(
+            InvalidValue(),
+            `Invalid prefers-color-scheme '${v}'`,
+            loc,
+          ),
+        )
+      }
+    | _ ->
+      diags.push(
+        CssDiagnostic(
+          UnsupportedSelector(),
+          `Unsupported query feature '${k}'`,
+          loc,
+        ),
+      )
+    }
+  };
+  cond
+}
+
+// ---- Recursive-descent stylesheet parser ----
+
+private mutable class ParserState(
+  chars: Array<Char>,
+  sourceName: String,
+  scope: ?String,
+  mutable pos: Int = 0,
+  mutable line: Int = 1,
+  mutable col: Int = 1,
+  mutable nextRuleSeq: Int = 1,
+  rules: mutable Vector<StyleRule> = mutable Vector[],
+  diags: mutable Vector<CssDiagnostic> = mutable Vector[],
+) {
+  readonly fun eof(): Bool {
+    this.pos >= this.chars.size()
+  }
+
+  readonly fun loc(): SourceLoc {
+    SourceLoc(this.line, this.col, this.sourceName)
+  }
+
+  mutable fun advance(): Char {
+    c = this.chars[this.pos];
+    this.!pos = this.pos + 1;
+    if (c == '\n') {
+      this.!line = this.line + 1;
+      this.!col = 1
+    } else {
+      this.!col = this.col + 1
+    };
+    c
+  }
+
+  mutable fun skipWsAndComments(): void {
+    while (!this.eof()) {
+      c = this.chars[this.pos];
+      if (isSpace(c)) {
+        _ = this.advance()
+      } else if (
+        c == '/' &&
+        this.pos + 1 < this.chars.size() &&
+        this.chars[this.pos + 1] == '*'
+      ) {
+        _ = this.advance();
+        _ = this.advance();
+        while (!this.eof()) {
+          if (
+            this.chars[this.pos] == '*' &&
+            this.pos + 1 < this.chars.size() &&
+            this.chars[this.pos + 1] == '/'
+          ) {
+            _ = this.advance();
+            _ = this.advance();
+            break void
+          };
+          _ = this.advance()
+        }
+      } else {
+        break void
+      }
+    }
+  }
+
+  mutable fun readUntil(stop1: Char, stop2: Char = '\0'): String {
+    out = mutable Vector<Char>[];
+    inQuote: ?Char = None();
+    while (!this.eof()) {
+      c = this.chars[this.pos];
+      inQuote match {
+      | Some(q) ->
+        out.push(this.advance());
+        if (c == q) !inQuote = None()
+      | None() ->
+        if (c == '"' || c == '\'') {
+          !inQuote = Some(c);
+          out.push(this.advance())
+        } else if (c == stop1 || (stop2 != '\0' && c == stop2)) {
+          break void
+        } else {
+          out.push(this.advance())
+        }
+      }
+    };
+    String::fromChars(out.toArray())
+  }
+
+  mutable fun parseBlockItems(
+    layer: CssLayer,
+    query: QueryCondition,
+    stopAtClosingBrace: Bool,
+  ): void {
+    loop {
+      this.skipWsAndComments();
+      if (this.eof()) break void;
+      if (stopAtClosingBrace && this.chars[this.pos] == '}') {
+        _ = this.advance();
+        break void
+      };
+      itemLoc = this.loc();
+      if (this.chars[this.pos] == '@') {
+        _ = this.advance();
+        header = this.readUntil('{', ';').trim();
+        if (this.eof()) {
+          this.diags.push(
+            CssDiagnostic(
+              SyntaxError(),
+              `Unexpected end of input in '@${header}'`,
+              itemLoc,
+            ),
+          );
+          break void
+        };
+        delim = this.advance();
+        if (delim == ';') continue;
+        // Split at-rule keyword from arguments.
+        hChars = header.chars().collect(Array);
+        sp = 0;
+        while (sp < hChars.size() && !isSpace(hChars[sp])) !sp = sp + 1;
+        atName = String::fromChars(hChars.slice(0, sp)).lowercase();
+        atArg = String::fromChars(hChars.slice(sp, hChars.size())).trim();
+        if (atName == "layer") {
+          CssLayer::parse(atArg) match {
+          | Some(nextLayer) -> this.parseBlockItems(nextLayer, query, true)
+          | None() ->
+            this.diags.push(
+              CssDiagnostic(
+                SyntaxError(),
+                `Unknown @layer '${atArg}' (expected defaults|theme|component|override)`,
+                itemLoc,
+              ),
+            );
+            this.parseBlockItems(layer, query, true)
+          }
+        } else if (atName == "container" || atName == "media") {
+          nextQ = parseQueryCondition(atArg, query, itemLoc, this.diags);
+          this.parseBlockItems(layer, nextQ, true)
+        } else {
+          this.diags.push(
+            CssDiagnostic(
+              UnsupportedSelector(),
+              `Unsupported at-rule '@${atName}'`,
+              itemLoc,
+            ),
+          );
+          this.parseBlockItems(layer, query, true)
+        }
+      } else {
+        selHeader = this.readUntil('{').trim();
+        if (this.eof()) {
+          if (!selHeader.isEmpty()) {
+            this.diags.push(
+              CssDiagnostic(
+                SyntaxError(),
+                `Expected '{' after selector '${selHeader}'`,
+                itemLoc,
+              ),
+            )
+          };
+          break void
+        };
+        _ = this.advance(); // consume '{'
+        decls = this.parseDeclarations();
+        // Support comma-separated selector lists (`.a, .b { ... }`), each
+        // producing its own independent deterministic `StyleRule`.
+        selParts = selHeader.split(",");
+        for (sp in selParts) {
+          parseLocalSelector(sp, itemLoc, this.diags).each(sel -> {
+            seq = this.nextRuleSeq;
+            this.!nextRuleSeq = seq + 1;
+            prefix = if (this.sourceName.isEmpty()) "css" else this.sourceName;
+            ruleId = `${prefix}#${seq}`;
+            this.rules.push(
+              StyleRule{
+                id => ruleId,
+                scope => this.scope,
+                layer,
+                selector => sel,
+                query,
+                declarations => decls,
+                loc => itemLoc,
+              },
+            )
+          })
+        }
+      }
+    }
+  }
+
+  mutable fun parseDeclarations(): Array<CssDecl> {
+    out = mutable Vector<CssDecl>[];
+    seen = mutable Map<CssProperty, SourceLoc>[];
+    loop {
+      this.skipWsAndComments();
+      if (this.eof()) break void;
+      if (this.chars[this.pos] == '}') {
+        _ = this.advance();
+        break void
+      };
+      dLoc = this.loc();
+      name = this.readUntil(':', '}').trim();
+      if (this.eof()) break void;
+      if (this.chars[this.pos] == '}') {
+        _ = this.advance();
+        if (!name.isEmpty()) {
+          this.diags.push(
+            CssDiagnostic(
+              SyntaxError(),
+              `Missing ':' in declaration '${name}'`,
+              dLoc,
+            ),
+          )
+        };
+        break void
+      };
+      _ = this.advance(); // consume ':'
+      rawVal = this.readUntil(';', '}').trim();
+      if (!this.eof() && this.chars[this.pos] == ';') {
+        _ = this.advance()
+      };
+      expanded = desugarDeclaration(name, rawVal, dLoc, this.diags);
+      for (d in expanded) {
+        seen.maybeGet(d.property) match {
+        | Some(prevLoc) ->
+          this.diags.push(
+            CssDiagnostic(
+              DuplicatePropertyInRule(),
+              `Property '${
+                d.property
+              }' declared more than once in the same rule`,
+              d.loc,
+              Some(prevLoc),
+              Some(d.property.cssName()),
+              Some(
+                "Remove the duplicate declaration or split overrides into a higher @layer.",
+              ),
+            ),
+          )
+        | None() ->
+          seen.set(d.property, d.loc);
+          out.push(d)
+        }
+      }
+    };
+    out.toArray()
+  }
+}
+
+// Parses a deterministic RCss stylesheet into typed `StyleRule`s + diagnostics.
+fun parseStyleSheet(
+  source: String,
+  sourceName: String = "sheet.rcss",
+  scope: ?String = None(),
+  defaultLayer: CssLayer = LayerComponent(),
+): ParseResult {
+  st = mutable ParserState(source.chars().collect(Array), sourceName, scope);
+  st.parseBlockItems(defaultLayer, QueryCondition::always, false);
+  ParseResult(st.rules.toArray(), st.diags.toArray())
+}
+
+// ---- Typed Skip Builder API (produces the exact same `StyleRule` IR) ----
+
+fun rule{
+  id: String,
+  scope: ?String = None(),
+  layer: CssLayer = LayerComponent(),
+  tag: ?String = None(),
+  classes: Array<String> = Array[],
+  attrs: Array<AttrMatch> = Array[],
+  part: ?String = None(),
+  states: StateMask = StateMask::none,
+  query: QueryCondition = QueryCondition::always,
+  declarations: Array<CssDecl> = Array[],
+  loc: SourceLoc = SourceLoc(),
+}: StyleRule {
+  StyleRule{
+    id,
+    scope,
+    layer,
+    selector => LocalSelector{
+      tag,
+      classes => classes.sorted(),
+      attrs => attrs.sorted(),
+      part,
+      states,
+    },
+    query,
+    declarations,
+    loc,
+  }
+}
+
+fun decl(
+  property: CssProperty,
+  value: CssValue,
+  loc: SourceLoc = SourceLoc(),
+): CssDecl {
+  CssDecl(property, value, loc)
+}
+
+fun px(v: Float): CssValue {
+  ValLength(v, UnitPx())
+}
+
+fun pct(v: Float): CssValue {
+  ValLength(v, UnitPercent())
+}
+
+fun rem(v: Float): CssValue {
+  ValLength(v, UnitRem())
+}
+
+fun rgba(r: Int, g: Int, b: Int, a: Int = 255): CssValue {
+  ValColor(RgbaColor(r, g, b, a))
+}
+
+fun varRef(token: String, fallback: ?CssValue = None()): CssValue {
+  ValVar(token, fallback)
+}
+
+fun kw(keyword: String): CssValue {
+  ValKeyword(keyword)
+}
+
+module end;
