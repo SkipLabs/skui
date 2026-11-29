@@ -248,6 +248,7 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropCursor()
   | PropTextDecoration()
   | PropZIndex()
+  | PropTransition()
 
   fun plane(): CssPlane {
     this match {
@@ -299,7 +300,8 @@ base class CssProperty uses Hashable, Orderable, Show {
     | PropBoxShadow()
     | PropCursor()
     | PropTextDecoration()
-    | PropZIndex() ->
+    | PropZIndex()
+    | PropTransition() ->
       PaintPlane()
     }
   }
@@ -401,6 +403,7 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropCursor() -> "cursor"
   | PropTextDecoration() -> "text-decoration"
   | PropZIndex() -> "z-index"
+  | PropTransition() -> "transition"
 
   fun toString(): String {
     this.cssName()
@@ -458,6 +461,7 @@ base class CssProperty uses Hashable, Orderable, Show {
     | "cursor" -> Some(PropCursor())
     | "text-decoration" -> Some(PropTextDecoration())
     | "z-index" -> Some(PropZIndex())
+    | "transition" -> Some(PropTransition())
     | _ -> None()
     }
   }
@@ -510,8 +514,61 @@ class ShadowSpec(
   }
 }
 
-// Deterministic AST for `calc(...)` expressions (`+`, `-`, `*`, `/`, nested
-// parens, and `var(--token)` operands).
+// Declarative easing curves & transition specs (`transition: background-color 200ms ease-out`).
+base class EasingKind uses Hashable, Orderable, Show {
+  children =
+  | EaseLinear()
+  | EaseIn()
+  | EaseOut()
+  | EaseInOut()
+
+  fun sample(rawT: Float): Float {
+    t = if (rawT < 0.0) 0.0 else if (rawT > 1.0) 1.0 else rawT;
+    this match {
+    | EaseLinear() -> t
+    | EaseIn() -> t * t
+    | EaseOut() -> 1.0 - (1.0 - t) * (1.0 - t)
+    | EaseInOut() ->
+      if (t < 0.5) 2.0 * t * t else 1.0 - 2.0 * (1.0 - t) * (1.0 - t)
+    }
+  }
+
+  fun toString(): String
+  | EaseLinear() -> "linear"
+  | EaseIn() -> "ease-in"
+  | EaseOut() -> "ease-out"
+  | EaseInOut() -> "ease-in-out"
+
+  static fun parse(s: String): ?EasingKind {
+    s.trim().lowercase() match {
+    | "linear" -> Some(EaseLinear())
+    | "ease-in" -> Some(EaseIn())
+    | "ease-out" | "ease" -> Some(EaseOut())
+    | "ease-in-out" -> Some(EaseInOut())
+    | _ -> None()
+    }
+  }
+}
+
+class TransitionSpec(
+  propertyName: String,
+  durationMs: Float,
+  easing: EasingKind = EaseOut(),
+  delayMs: Float = 0.0,
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    if (this.delayMs > 0.0) {
+      `${this.propertyName} ${this.durationMs}ms ${this.easing} ${
+        this.delayMs
+      }ms`
+    } else {
+      `${this.propertyName} ${this.durationMs}ms ${this.easing}`
+    }
+  }
+}
+
+// Deterministic AST for `calc(...)`, `min(...)`, `max(...)`, and `clamp(...)`
+// expressions (`+`, `-`, `*`, `/`, nested parens, and `var(--token)` operands).
 base class CalcOp uses Hashable, Orderable, Show {
   children =
   | CalcAdd()
@@ -526,12 +583,25 @@ base class CalcOp uses Hashable, Orderable, Show {
   | CalcDiv() -> "/"
 }
 
+base class CalcFnKind uses Hashable, Orderable, Show {
+  children =
+  | CalcFnMin()
+  | CalcFnMax()
+  | CalcFnClamp()
+
+  fun toString(): String
+  | CalcFnMin() -> "min"
+  | CalcFnMax() -> "max"
+  | CalcFnClamp() -> "clamp"
+}
+
 base class CalcExpr uses Hashable, Orderable, Show {
   children =
   | CalcNumber(value: Float)
   | CalcLength(value: Float, unit: LengthUnit = UnitPx())
   | CalcVar(token: String, fallback: ?CssValue = None())
   | CalcBin(op: CalcOp, left: CalcExpr, right: CalcExpr)
+  | CalcFn(kind: CalcFnKind, args: Array<CalcExpr>)
 
   fun toString(): String
   | CalcNumber(n) -> `${n}`
@@ -542,6 +612,7 @@ base class CalcExpr uses Hashable, Orderable, Show {
     | None() -> `var(${t})`
     }
   | CalcBin(op, l, r) -> `(${l} ${op} ${r})`
+  | CalcFn(kind, args) -> `${kind}(${args.map(a -> a.toString()).join(", ")})`
 
   // Evaluates a unit-free or mixed-unit `CalcExpr` to pixels given layout
   // metrics (percentage basis, inherited font-size for `em`, root font-size
@@ -581,6 +652,36 @@ base class CalcExpr uses Hashable, Orderable, Show {
         }
       | _ -> None()
       }
+    | CalcFn(kind, args) ->
+      if (args.isEmpty()) return None();
+      vals = mutable Vector<Float>[];
+      for (a in args) {
+        a.evaluatePx(percentBasis, emPx, remPx, vwPx, vhPx) match {
+        | Some(v) -> vals.push(v)
+        | None() -> return None()
+        }
+      };
+      kind match {
+      | CalcFnMin() ->
+        m = vals[0];
+        for (i in Range(1, vals.size())) {
+          if (vals[i] < m) !m = vals[i]
+        };
+        Some(m)
+      | CalcFnMax() ->
+        m = vals[0];
+        for (i in Range(1, vals.size())) {
+          if (vals[i] > m) !m = vals[i]
+        };
+        Some(m)
+      | CalcFnClamp() ->
+        if (vals.size() != 3) return None();
+        lo = vals[0];
+        pref = vals[1];
+        hi = vals[2];
+        clamped = if (pref < lo) lo else if (pref > hi) hi else pref;
+        Some(clamped)
+      }
     }
   }
 }
@@ -594,6 +695,7 @@ base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   | ValColor(color: RgbaColor)
   | ValString(value: String)
   | ValShadow(shadow: ShadowSpec)
+  | ValTransitions(items: Array<TransitionSpec>)
   | ValVar(token: String, fallback: ?CssValue = None())
   | ValInherit()
   | ValInitial()
@@ -613,6 +715,7 @@ base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   | ValColor(c) -> c.toString()
   | ValString(s) -> `"${s}"`
   | ValShadow(sh) -> sh.toString()
+  | ValTransitions(items) -> items.map(t -> t.toString()).join(", ")
   | ValVar(t, optFb) ->
     optFb match {
     | Some(fb) -> `var(${t}, ${fb})`

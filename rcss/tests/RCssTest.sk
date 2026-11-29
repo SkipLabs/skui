@@ -674,4 +674,117 @@ fun calcConstantFoldingVariablesMixedUnitsAndDiagnostics(): void {
   )
 }
 
+@test
+fun mathFunctionsEmRemResolutionAndTransitions(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "math-em-trans");
+
+  eng.setRootToken(ctx, "--root-font-size", RCss.px(16.0));
+  eng.setRootToken(ctx, "--gap", RCss.px(12.0));
+
+  parseDiags = eng.addStyleSheet(
+    ctx,
+    `
+      .section {
+        font-size: 1.25rem;
+      }
+      .card {
+        font-size: 1.5em;
+        padding: 1em 2rem;
+        width: clamp(200px, 50%, 600px);
+        min-width: min(120px, var(--gap) * 8);
+        max-width: max(300px, 20rem);
+        transition: background-color 200ms ease-out, opacity 0.15s linear 50ms;
+      }
+    `,
+    "modern.rcss",
+  );
+  T.expectEq(parseDiags.size(), 0);
+
+  eng.setNode(ctx, RCss.StyledNode{id => "sec", classes => Array["section"]});
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "card",
+      parentId => Some("sec"),
+      classes => Array["card"],
+    },
+  );
+  ctx.update();
+
+  // 1. `sec` font-size = 1.25rem * 16px = 20px.
+  secL = eng.unsafeLayoutStyle(ctx, "sec");
+  T.expectEq(secL.get(RCss.PropFontSize()), Some(RCss.px(20.0)));
+
+  // 2. `card` font-size = 1.5em * 20px (parent) = 30px;
+  //    padding-top = 1em * 30px (own font-size) = 30px;
+  //    padding-left = 2rem * 16px (root font-size) = 32px;
+  //    min-width = min(120px, 96px) -> folded to 96px;
+  //    max-width = max(300px, 320px) -> folded to 320px!
+  cardL = eng.unsafeLayoutStyle(ctx, "card");
+  T.expectTrue(cardL.isOk());
+  T.expectEq(cardL.get(RCss.PropFontSize()), Some(RCss.px(30.0)));
+  T.expectEq(cardL.get(RCss.PropPaddingTop()), Some(RCss.px(30.0)));
+  T.expectEq(cardL.get(RCss.PropPaddingLeft()), Some(RCss.px(32.0)));
+  T.expectEq(cardL.get(RCss.PropMinWidth()), Some(RCss.px(96.0)));
+  T.expectEq(cardL.get(RCss.PropMaxWidth()), Some(RCss.px(320.0)));
+
+  // 3. `clamp(200px, 50%, 600px)` stays symbolic and evaluates cleanly for any container width.
+  cardL.get(RCss.PropWidth()) match {
+  | Some(RCss.ValCalc(expr)) ->
+    T.expectEq(expr.evaluatePx(300.0), Some(200.0));
+    T.expectEq(expr.evaluatePx(800.0), Some(400.0));
+    T.expectEq(expr.evaluatePx(1600.0), Some(600.0))
+  | other -> invariant_violation(`Expected ValCalc for clamp(), got ${other}`)
+  };
+
+  // 4. Updating `--root-font-size` from 16px -> 20px updates `rem` & cascading `em` incrementally!
+  eng.setRootToken(ctx, "--root-font-size", RCss.px(20.0));
+  ctx.update();
+  // sec = 1.25 * 20 = 25px; card font-size = 1.5 * 25 = 37.5px; padding-left = 2 * 20 = 40px.
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "sec").get(RCss.PropFontSize()),
+    Some(RCss.px(25.0)),
+  );
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "card").get(RCss.PropFontSize()),
+    Some(RCss.px(37.5)),
+  );
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "card").get(RCss.PropPaddingLeft()),
+    Some(RCss.px(40.0)),
+  );
+
+  // 5. Transitions parsed on PaintPlane + pure easing interpolation.
+  cardP = eng.unsafePaintStyle(ctx, "card");
+  cardP.get(RCss.PropTransition()) match {
+  | Some(RCss.ValTransitions(items)) ->
+    T.expectEq(items.size(), 2);
+    T.expectEq(items[0].propertyName, "background-color");
+    T.expectEq(items[0].durationMs, 200.0);
+    T.expectEq(items[0].easing, RCss.EaseOut());
+    T.expectEq(items[1].propertyName, "opacity");
+    T.expectEq(items[1].durationMs, 150.0);
+    T.expectEq(items[1].easing, RCss.EaseLinear());
+    T.expectEq(items[1].delayMs, 50.0)
+  | other -> invariant_violation(`Expected ValTransitions, got ${other}`)
+  };
+
+  midCol = RCss.interpolateCssValue(
+    RCss.rgba(0, 0, 0, 255),
+    RCss.rgba(100, 200, 50, 255),
+    0.5,
+    RCss.EaseLinear(),
+  );
+  T.expectEq(midCol, RCss.rgba(50, 100, 25, 255));
+  midLen = RCss.interpolateCssValue(
+    RCss.px(10.0),
+    RCss.px(30.0),
+    0.5,
+    RCss.EaseOut(),
+  );
+  // EaseOut(0.5) = 1 - 0.25 = 0.75 -> 10 + 20 * 0.75 = 25px.
+  T.expectEq(midLen, RCss.px(25.0))
+}
+
 module end;

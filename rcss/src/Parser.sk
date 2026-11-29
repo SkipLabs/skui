@@ -451,8 +451,14 @@ private mutable class CalcParser(tokens: Array<CalcTok>, mutable pos: Int = 0) {
     | CTAtom(text) ->
       this.!pos = this.pos + 1;
       lower = text.lowercase();
-      if (lower.startsWith("calc(") && lower.endsWith(")")) {
-        parseCalcExpr(text) match {
+      if (
+        (lower.startsWith("calc(") ||
+          lower.startsWith("min(") ||
+          lower.startsWith("max(") ||
+          lower.startsWith("clamp(")) &&
+        lower.endsWith(")")
+      ) {
+        parseMathFnExpr(text) match {
         | Some(ValCalc(e)) -> Some(e)
         | _ -> None()
         }
@@ -477,20 +483,132 @@ private mutable class CalcParser(tokens: Array<CalcTok>, mutable pos: Int = 0) {
   }
 }
 
-fun parseCalcExpr(raw: String): ?CssValue {
-  s = raw.trim();
-  lower = s.lowercase();
-  if (!lower.startsWith("calc(") || !s.endsWith(")")) return None();
-  chars = s.chars().collect(Array);
-  inner = String::fromChars(chars.slice(5, chars.size() - 1)).trim();
-  if (inner.isEmpty()) return None();
-  tokenizeCalc(inner).flatMap(toks -> {
+// Splits a comma-separated argument list at parenthesis depth 0.
+private fun splitTopLevelCommas(raw: String): Array<String> {
+  chars = raw.chars().collect(Array);
+  n = chars.size();
+  out = mutable Vector<String>[];
+  start = 0;
+  depth = 0;
+  for (i in Range(0, n)) {
+    c = chars[i];
+    if (c == '(') {
+      !depth = depth + 1
+    } else if (c == ')') {
+      !depth = max(0, depth - 1)
+    } else if (c == ',' && depth == 0) {
+      out.push(String::fromChars(chars.slice(start, i)).trim());
+      !start = i + 1
+    }
+  };
+  if (start <= n) {
+    tail = String::fromChars(chars.slice(start, n)).trim();
+    if (!tail.isEmpty()) out.push(tail)
+  };
+  out.toArray()
+}
+
+private fun parseCalcInner(inner: String): ?CalcExpr {
+  t = inner.trim();
+  if (t.isEmpty()) return None();
+  tokenizeCalc(t).flatMap(toks -> {
     if (toks.isEmpty()) return None();
     p = mutable CalcParser(toks);
-    p.parseAddSub().flatMap(expr ->
-      if (p.eof()) Some(ValCalc(expr)) else None()
-    )
+    p.parseAddSub().flatMap(expr -> if (p.eof()) Some(expr) else None())
   })
+}
+
+fun parseCalcExpr(raw: String): ?CssValue {
+  parseMathFnExpr(raw)
+}
+
+// Parses `calc(...)`, `min(a, b, ...)`, `max(a, b, ...)`, and
+// `clamp(min, preferred, max)`.
+fun parseMathFnExpr(raw: String): ?CssValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (!s.endsWith(")")) return None();
+  chars = s.chars().collect(Array);
+  if (lower.startsWith("calc(")) {
+    inner = String::fromChars(chars.slice(5, chars.size() - 1));
+    return parseCalcInner(inner).map(e -> ValCalc(e))
+  };
+  (optKind, prefixLen) = if (lower.startsWith("min(")) {
+    (Some((CalcFnMin() : CalcFnKind)), 4)
+  } else if (lower.startsWith("max(")) {
+    (Some((CalcFnMax() : CalcFnKind)), 4)
+  } else if (lower.startsWith("clamp(")) {
+    (Some((CalcFnClamp() : CalcFnKind)), 6)
+  } else {
+    ((None() : ?CalcFnKind), 0)
+  };
+  optKind.flatMap(kind -> {
+    inner = String::fromChars(chars.slice(prefixLen, chars.size() - 1)).trim();
+    if (inner.isEmpty()) return None();
+    argStrs = splitTopLevelCommas(inner);
+    if (kind is CalcFnClamp _ && argStrs.size() != 3) return None();
+    if (argStrs.size() < 2) return None();
+    args = mutable Vector<CalcExpr>[];
+    for (a in argStrs) {
+      parseCalcInner(a) match {
+      | Some(e) -> args.push(e)
+      | None() -> return None()
+      }
+    };
+    Some(ValCalc(CalcFn(kind, args.toArray())))
+  })
+}
+
+private fun parseDurationMs(raw: String): ?Float {
+  s = raw.trim().lowercase();
+  if (s.endsWith("ms") && s.length() > 2) {
+    chars = s.chars().collect(Array);
+    String::fromChars(chars.slice(0, chars.size() - 2)).toFloatOption()
+  } else if (s.endsWith("s") && s.length() > 1) {
+    chars = s.chars().collect(Array);
+    String::fromChars(chars.slice(0, chars.size() - 1))
+      .toFloatOption()
+      .map(sec -> sec * 1000.0)
+  } else {
+    None()
+  }
+}
+
+private fun parseTransitionValue(raw: String): ?CssValue {
+  s = raw.trim();
+  if (s.lowercase() == "none") return Some(ValTransitions(Array[]));
+  if (s.lowercase().startsWith("var(")) return parseVarExpr(s);
+  entries = splitTopLevelCommas(s);
+  if (entries.isEmpty()) return None();
+  out = mutable Vector<TransitionSpec>[];
+  for (entry in entries) {
+    toks = splitCssTokens(entry);
+    if (toks.size() < 2) return None();
+    propName = toks[0].lowercase();
+    if (propName != "all" && CssProperty::parseAtomic(propName).isNone()) {
+      return None()
+    };
+    durOpt: ?Float = None();
+    delay = 0.0;
+    easing: EasingKind = EaseOut();
+    for (i in Range(1, toks.size())) {
+      t = toks[i];
+      parseDurationMs(t) match {
+      | Some(ms) -> if (durOpt.isNone()) !durOpt = Some(ms) else !delay = ms
+      | None() ->
+        EasingKind::parse(t) match {
+        | Some(ek) -> !easing = ek
+        | None() -> return None()
+        }
+      }
+    };
+    durOpt match {
+    | Some(durMs) if (durMs >= 0.0) ->
+      out.push(TransitionSpec(propName, durMs, easing, delay))
+    | _ -> return None()
+    }
+  };
+  Some(ValTransitions(out.toArray()))
 }
 
 fun parseSingleValue(raw: String): ?CssValue {
@@ -500,7 +618,14 @@ fun parseSingleValue(raw: String): ?CssValue {
   if (lower == "inherit") return Some(ValInherit());
   if (lower == "initial") return Some(ValInitial());
   if (lower.startsWith("var(")) return parseVarExpr(s);
-  if (lower.startsWith("calc(")) return parseCalcExpr(s);
+  if (
+    lower.startsWith("calc(") ||
+    lower.startsWith("min(") ||
+    lower.startsWith("max(") ||
+    lower.startsWith("clamp(")
+  ) {
+    return parseMathFnExpr(s)
+  };
   if (
     (s.startsWith("\"") && s.endsWith("\"") && s.length() >= 2) ||
     (s.startsWith("'") && s.endsWith("'") && s.length() >= 2)
@@ -816,6 +941,7 @@ private fun desugarDeclaration(
   | Some(prop) ->
     parsed = prop match {
     | PropBoxShadow() -> parseShadowValue(trimmedVal)
+    | PropTransition() -> parseTransitionValue(trimmedVal)
     | _ -> parseSingleValue(trimmedVal)
     };
     parsed match {
