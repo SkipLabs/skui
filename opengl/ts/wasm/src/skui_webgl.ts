@@ -207,6 +207,24 @@ interface ToWasm {
     program: int,
     ctxId: int,
   ): Nullable<ptr<Internal.String>>;
+  SKIP_GL_setClip(
+    left: number,
+    top: number,
+    right: number,
+    bottom: number,
+    radius: number,
+    enabled: boolean,
+    ctxId: int,
+  ): void;
+  SKIP_GL_setDepth(z: number, ctxId: int): void;
+  SKIP_GL_applyDrawState(
+    clipRectLoc: int,
+    clipRadiusLoc: int,
+    clipEnabledLoc: int,
+    clipHeightLoc: int,
+    depthLoc: int,
+    ctxId: int,
+  ): void;
 }
 
 interface Webgl extends Environment {
@@ -224,11 +242,15 @@ export class LinksImpl implements Links {
   }
 
   complete(utils: Utils, exports: object) {
-    const exported = exports as Exported;
+    const exported = exports as Partial<Exported>;
     this.factory.utils = utils;
-    this.factory.render = exported.SKIP_SKUIGL_performFrame.bind(exported);
-    this.factory.setGlContext =
-      exported.SKIP_SKUIGL_setWindowContext.bind(exported);
+    if (exported.SKIP_SKUIGL_performFrame) {
+      this.factory.render = exported.SKIP_SKUIGL_performFrame.bind(exported);
+    }
+    if (exported.SKIP_SKUIGL_setWindowContext) {
+      this.factory.setGlContext =
+        exported.SKIP_SKUIGL_setWindowContext.bind(exported);
+    }
     const env = this.env as Webgl;
     env.start = (wId: int) =>
       this.factory.createContext(wId).then((ctx) => ctx.id);
@@ -392,6 +414,11 @@ class Manager implements ToWasmManager {
       this.factory,
     );
     toWasm.SKIP_GL_getProgramInfoLog = this.factory.getProgramInfoLog.bind(
+      this.factory,
+    );
+    toWasm.SKIP_GL_setClip = this.factory.setClip.bind(this.factory);
+    toWasm.SKIP_GL_setDepth = this.factory.setDepth.bind(this.factory);
+    toWasm.SKIP_GL_applyDrawState = this.factory.applyDrawState.bind(
       this.factory,
     );
     return links;
@@ -680,6 +707,18 @@ class ToConsole implements ToWasmManager {
       valuesPtr: ptr<Internal.Array<Internal.Float>>,
       ctxId: int,
     ) => console.log(["uniform4fv", location, count, valuesPtr, ctxId]);
+    toWasm.SKIP_GL_uniform3fv = (
+      location: int,
+      count: int,
+      valuesPtr: ptr<Internal.Array<Internal.Float>>,
+      ctxId: int,
+    ) => console.log(["uniform3fv", location, count, valuesPtr, ctxId]);
+    toWasm.SKIP_GL_uniform2fv = (
+      location: int,
+      count: int,
+      valuesPtr: ptr<Internal.Array<Internal.Float>>,
+      ctxId: int,
+    ) => console.log(["uniform2fv", location, count, valuesPtr, ctxId]);
     toWasm.SKIP_GL_uniform1fv = (
       location: int,
       count: int,
@@ -735,6 +774,34 @@ class ToConsole implements ToWasmManager {
       console.log(["getProgramInfoLog", program, ctxId]);
       return null;
     };
+    toWasm.SKIP_GL_setClip = (
+      left: number,
+      top: number,
+      right: number,
+      bottom: number,
+      radius: number,
+      enabled: boolean,
+      ctxId: int,
+    ) => console.log(["setClip", left, top, right, bottom, radius, enabled, ctxId]);
+    toWasm.SKIP_GL_setDepth = (z: number, ctxId: int) =>
+      console.log(["setDepth", z, ctxId]);
+    toWasm.SKIP_GL_applyDrawState = (
+      clipRectLoc: int,
+      clipRadiusLoc: int,
+      clipEnabledLoc: int,
+      clipHeightLoc: int,
+      depthLoc: int,
+      ctxId: int,
+    ) =>
+      console.log([
+        "applyDrawState",
+        clipRectLoc,
+        clipRadiusLoc,
+        clipEnabledLoc,
+        clipHeightLoc,
+        depthLoc,
+        ctxId,
+      ]);
     return null;
   };
 }

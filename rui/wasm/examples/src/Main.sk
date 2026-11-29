@@ -1,0 +1,34 @@
+module RUiWasmDemo;
+
+// Minimal WASM32 cdylib entry point for the `@skui/rui-wasm` browser demo.
+// Registers Roboto + RobotoMono fonts into `RUi.FontStore` and creates a
+// `RUiWasm.WasmApp` directly from the JSON UI description provided by JS.
+
+fun initDemoFonts(
+  context: mutable SKStore.Context,
+  fonts: RUi.FontStore,
+): void {
+  fonts.registerBytes(context, "sans", Base64.decode(Roboto.regularB64()));
+  fonts.registerBytes(context, "bold", Base64.decode(Roboto.boldB64()));
+  fonts.registerBytes(
+    context,
+    "monospace",
+    Base64.decode(RobotoMono.regularB64()),
+  )
+}
+
+@wasm_export("SKIP_RUiWasmDemo_create")
+fun createDemoApp(
+  rootJsonStr: String,
+  width: UInt32,
+  height: UInt32,
+): RUiWasm.WasmApp {
+  RUiWasm.wasmInit(rootJsonStr, width, height, initDemoFonts)
+}
+
+@export("skui_rui_wasm_demo")
+fun entry(): void {
+  void
+}
+
+module end;

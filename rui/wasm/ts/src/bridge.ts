@@ -277,6 +277,24 @@ export class RUiWasmBridge implements Links, ToWasmImports {
     return this.appPtr;
   }
 
+  getUtils(): Utils {
+    return this.utils;
+  }
+
+  getExports(): RUiWasmExports & Record<string, any> {
+    return this.exports as RUiWasmExports & Record<string, any>;
+  }
+
+  setRoot(node: NodeDesc): void {
+    if (this.appPtr == null) return;
+    this.appPtr = this.exports.SKIP_RUiWasm_setProp(
+      this.appPtr,
+      this.utils.exportString("root"),
+      this.utils.exportString("root"),
+      this.utils.exportString(JSON.stringify(node)),
+    );
+  }
+
   // ---- JS -> WASM handle & picture registration ----
 
   registerCallback(scope: string, fn: (...args: any[]) => any): int {
