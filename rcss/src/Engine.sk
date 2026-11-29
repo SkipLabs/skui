@@ -48,6 +48,35 @@ base class SelectorBucket extends SKStore.Key {
   }
 }
 
+// Per-(NodeId, CssProperty) key for lazy typographic / explicit `inherit`
+// propagation along the `parentId` chain (e.g. `color`, `font-family`,
+// `font-size`, `font-weight`, `line-height`, `text-align`, `cursor`, or any
+// property with explicit `inherit`).
+class NodePropKey(nodeId: String, prop: CssProperty) extends SKStore.Key {
+  fun toString(): String {
+    `${this.nodeId}#${this.prop}`
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | o @ NodePropKey _ -> (this.nodeId, this.prop).compare((o.nodeId, o.prop))
+    | _ -> this.getClassName().compare(other.getClassName())
+    }
+  }
+}
+
+// One resolved optional value for a single inherited property key.
+class OptCssValueFile(optValue: ?CssValue) extends SKStore.File uses Equality {
+  const none: OptCssValueFile = OptCssValueFile(None());
+
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ OptCssValueFile _ -> x
+    | _ -> invariant_violation("RCss: expected OptCssValueFile")
+    }
+  }
+}
+
 // Per-(NodeId, TokenName) key for lazy custom-property (`--*`) inheritance.
 class NodeTokenKey(nodeId: String, token: String) extends SKStore.Key {
   fun toString(): String {
@@ -334,6 +363,9 @@ class StyleEngine private (
   ruleIndexHdl: SKStore.EHandle<SelectorBucket, RuleRefFile>,
   matchedRulesHdl: SKStore.EHandle<SKStore.SID, MatchedRulesFile>,
   resolvedTokensHdl: SKStore.LHandle<NodeTokenKey, ResolvedTokenFile>,
+  localLayoutHdl: SKStore.EHandle<SKStore.SID, ResolvedPlaneStyle>,
+  localPaintHdl: SKStore.EHandle<SKStore.SID, ResolvedPlaneStyle>,
+  inheritedPropHdl: SKStore.LHandle<NodePropKey, OptCssValueFile>,
   layoutStyleHdl: SKStore.EHandle<SKStore.SID, ResolvedPlaneStyle>,
   paintStyleHdl: SKStore.EHandle<SKStore.SID, ResolvedPlaneStyle>,
 ) {
@@ -582,25 +614,153 @@ class StyleEngine private (
       )
     };
 
-    // Stage 4: Layout plane (isolated from paint-only state transitions).
+    // Stage 4a: Local layout & paint planes (before ancestor inheritance).
+    localLayoutHdl = nodesHdl.map(
+      SKStore.SID::keyType,
+      ResolvedPlaneStyle::type,
+      context,
+      baseDir.sub("local-layout-style"),
+      (ctx, writer, key, _values) ~> {
+        writer.set(key, buildPlane(ctx, key, LayoutPlane()))
+      },
+    );
+
+    localPaintHdl = nodesHdl.map(
+      SKStore.SID::keyType,
+      ResolvedPlaneStyle::type,
+      context,
+      baseDir.sub("local-paint-style"),
+      (ctx, writer, key, _values) ~> {
+        writer.set(key, buildPlane(ctx, key, PaintPlane()))
+      },
+    );
+
+    // Stage 4b: Lazy per-(nodeId, property) inheritance along `parentId`!
+    // Uses `EHandle.getArrayFilter` on `localLayoutHdl` / `localPaintHdl`
+    // projecting ONLY `key.prop`:
+    //   - Changing `background-color` on a parent NEVER invalidates a child's
+    //     inherited `color`!
+    //   - Changing `padding` on a parent NEVER invalidates a child's
+    //     inherited `font-size`!
+    //   - Explicit `ValInitial()` resets to `prop.initialValue()` (stops
+    //     inheritance); explicit `ValInherit()` inherits even non-inherited
+    //     properties from the parent.
+    inheritedPropHdl = SKStore.LHandle::create(
+      NodePropKey::keyType,
+      OptCssValueFile::type,
+      context,
+      baseDir.sub("inherited-prop"),
+      (ctx, self, key) ~> {
+        prop = key.prop;
+        nKey = SKStore.SID(key.nodeId);
+        planeHdl = prop.plane() match {
+        | LayoutPlane() -> localLayoutHdl
+        | _ -> localPaintHdl
+        };
+        projected = planeHdl.getArrayFilter(ctx, nKey, st ~>
+          OptCssValueFile(st.get(prop))
+        );
+        localVal = projected.maybeFirst().flatMap(f -> f.optValue);
+        localVal match {
+        | Some(ValInitial()) -> Array[OptCssValueFile(prop.initialValue())]
+        | Some(ValInherit()) ->
+          nodesHdl.maybeGet(ctx, nKey).flatMap(n -> n.parentId) match {
+          | Some(pid) ->
+            Array[
+              self
+                .maybeGet(ctx, NodePropKey(pid, prop))
+                .default(OptCssValueFile::none),
+            ]
+          | None() -> Array[OptCssValueFile(prop.initialValue())]
+          }
+        | Some(concrete) -> Array[OptCssValueFile(Some(concrete))]
+        | None() ->
+          if (prop.isInherited()) {
+            nodesHdl.maybeGet(ctx, nKey).flatMap(n -> n.parentId) match {
+            | Some(pid) ->
+              Array[
+                self
+                  .maybeGet(ctx, NodePropKey(pid, prop))
+                  .default(OptCssValueFile::none),
+              ]
+            | None() -> Array[OptCssValueFile::none]
+            }
+          } else {
+            Array[OptCssValueFile::none]
+          }
+        }
+      },
+    );
+
+    // Helper: merges a node's local plane style with inherited typographic /
+    // cursor properties (and resolves any explicit `inherit` / `initial` on
+    // any property).
+    finalizePlane = (
+      ctx: mutable SKStore.Context,
+      key: SKStore.SID,
+      plane: CssPlane,
+      localHdl: SKStore.EHandle<SKStore.SID, ResolvedPlaneStyle>,
+    ) ~> {
+      node = nodesHdl.get(ctx, key);
+      local = localHdl.maybeGet(ctx, key).default(ResolvedPlaneStyle::empty);
+      merged = mutable Map<CssProperty, CssValue>[];
+      // 1. Copy local declarations, resolving explicit `inherit` / `initial`.
+      for (prop => val in local.values) {
+        resolvedVal: ?CssValue = val match {
+        | ValInitial() -> prop.initialValue()
+        | ValInherit() ->
+          node.parentId.flatMap(pid ->
+            inheritedPropHdl.maybeGet(ctx, NodePropKey(pid, prop)).flatMap(f ->
+              f.optValue
+            )
+          )
+        | other -> Some(other)
+        };
+        resolvedVal.each(v -> merged.set(prop, v))
+      };
+      // 2. Pull inherited properties for this plane only when not set locally
+      //    (and not suppressed by a local conflict diagnostic on that prop).
+      conflictProps = mutable Set<String>[];
+      for (d in local.diagnostics) {
+        if (d.code is PropertyConflict _) {
+          d.optProperty.each(p -> conflictProps.add(p))
+        }
+      };
+      node.parentId.each(pid -> {
+        for (prop in CssProperty::inheritedForPlane(plane)) {
+          if (
+            !local.values.containsKey(prop) &&
+            !conflictProps.contains(prop.cssName())
+          ) {
+            inheritedPropHdl
+              .maybeGet(ctx, NodePropKey(pid, prop))
+              .flatMap(f -> f.optValue)
+              .each(v -> merged.set(prop, v))
+          }
+        }
+      });
+      ResolvedPlaneStyle(merged.chill(), local.diagnostics)
+    };
+
+    // Stage 5: Final Layout plane (local + inherited font/text layout props).
     layoutStyleHdl = nodesHdl.map(
       SKStore.SID::keyType,
       ResolvedPlaneStyle::type,
       context,
       baseDir.sub("layout-style"),
       (ctx, writer, key, _values) ~> {
-        writer.set(key, buildPlane(ctx, key, LayoutPlane()))
+        writer.set(key, finalizePlane(ctx, key, LayoutPlane(), localLayoutHdl))
       },
     );
 
-    // Stage 5: Paint plane (recomputes only affected nodes on hover/token).
+    // Stage 6: Final Paint plane (local + inherited `color` & `cursor`).
     paintStyleHdl = nodesHdl.map(
       SKStore.SID::keyType,
       ResolvedPlaneStyle::type,
       context,
       baseDir.sub("paint-style"),
       (ctx, writer, key, _values) ~> {
-        writer.set(key, buildPlane(ctx, key, PaintPlane()))
+        writer.set(key, finalizePlane(ctx, key, PaintPlane(), localPaintHdl))
       },
     );
 
@@ -614,6 +774,9 @@ class StyleEngine private (
       ruleIndexHdl,
       matchedRulesHdl,
       resolvedTokensHdl,
+      localLayoutHdl,
+      localPaintHdl,
+      inheritedPropHdl,
       layoutStyleHdl,
       paintStyleHdl,
     )

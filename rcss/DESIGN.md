@@ -58,10 +58,14 @@ Derived SKStore Stages (all strictly per-key incremental, zero `pre/` dirs):
                         (inherits lazily along `parentId` chain; editing `--accent` wakes ONLY readers of `--accent`)
   4. matchedRulesHdl  : NodeId -> MatchedRuleSet
                         (matches rules against node metadata + container metrics, independent of transient `:hover`!)
-  5. layoutStyleHdl   : NodeId -> ResolvedLayoutStyle
-                        (atomic layout properties + conflicts; immune to paint-only `:hover` changes!)
-  6. paintStyleHdl    : NodeId -> ResolvedPaintStyle
-                        (atomic paint properties + conflicts; changing `:hover` wakes ONLY `paintStyleHdl[nodeId]`!)
+  5. localLayoutHdl / localPaintHdl : NodeId -> ResolvedPlaneStyle
+                        (local declarations + conflict checks before ancestor inheritance)
+  6. inheritedPropHdl : Lazy (NodeId, CssProperty) -> OptCssValueFile
+                        (uses `EHandle.getArrayFilter` projecting ONLY that property so changing `background-color` on a parent NEVER invalidates a child's inherited `color`, and changing `padding` NEVER invalidates inherited `font-size`!)
+  7. layoutStyleHdl   : NodeId -> ResolvedLayoutStyle
+                        (local + inherited `font-family`/`font-size`/`font-weight`/`line-height`/`text-align` + `inherit`/`initial`)
+  8. paintStyleHdl    : NodeId -> ResolvedPaintStyle
+                        (local + inherited `color`/`cursor` + `inherit`/`initial`; `:hover` on non-inherited bg wakes ONLY hovered node + explicit `inherit` children!)
 ```
 
 ### Why This Splitting Matters
