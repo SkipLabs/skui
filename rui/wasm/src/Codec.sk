@@ -17,6 +17,7 @@ class DecodeContext(
   handles: HandleStore,
   pictures: PictureStore,
   dialogs: RUi.DialogStore,
+  widgets: WidgetRegistry,
 )
 
 // ---- Low-level JSON helpers ----
@@ -493,6 +494,106 @@ fun decodeBadge(optRaw: ?JSON.Value): ?RUi.BadgeSpec {
       )
     | None() -> RUi.BadgeDot(objGet(o, "color").map(decodeColor))
     }
+  })
+}
+
+fun decodeSyntaxLanguage(v: JSON.Value): RUi.SyntaxLanguage {
+  v match {
+  | JSON.String("skip") -> RUi.SkipLanguage()
+  | JSON.String("markdown")
+  | JSON.String("md") ->
+    RUi.MarkdownLanguage()
+  | _ -> RUi.PlainLanguage()
+  }
+}
+
+fun decodeAnnotationKind(v: JSON.Value): RUi.AnnotationKind {
+  v match {
+  | JSON.String("error") -> RUi.AnnotError()
+  | JSON.String("warning") -> RUi.AnnotWarning()
+  | JSON.String("info") -> RUi.AnnotInfo()
+  | JSON.String("breakpoint") -> RUi.AnnotBreakpoint()
+  | JSON.String("git-add") -> RUi.AnnotGitAdd()
+  | JSON.String("git-modified") -> RUi.AnnotGitModified()
+  | JSON.String("git-delete") -> RUi.AnnotGitDelete()
+  | _ -> RUi.AnnotSearchHit()
+  }
+}
+
+fun decodeTabMode(v: JSON.Value): RUi.TabMode {
+  v match {
+  | JSON.String("flat")
+  | JSON.IntNumber(1) ->
+    RUi.FlatTabMode()
+  | _ -> RUi.BasicTabMode()
+  }
+}
+
+fun decodeTabSide(v: JSON.Value): RUi.TabSide {
+  v match {
+  | JSON.String("bottom")
+  | JSON.IntNumber(1) ->
+    RUi.TabSideBottom()
+  | JSON.String("left")
+  | JSON.IntNumber(2) ->
+    RUi.TabSideLeft()
+  | JSON.String("right")
+  | JSON.IntNumber(3) ->
+    RUi.TabSideRight()
+  | _ -> RUi.TabSideTop()
+  }
+}
+
+fun decodeTextAlign(v: JSON.Value): RUi.TextAlign {
+  v match {
+  | JSON.String("center") -> RUi.TextAlignCenter()
+  | JSON.String("right") -> RUi.TextAlignRight()
+  | JSON.String("justify") -> RUi.TextAlignJustify()
+  | _ -> RUi.TextAlignLeft()
+  }
+}
+
+fun decodeTreeItem(raw: JSON.Value): ?RUi.TreeItem {
+  jsonAsOptObject(raw).map(o -> {
+    id = o.maybeGetString("id").default("");
+    label = o.maybeGetString("label").default(id);
+    childNodes = jsonAsArray(
+      objGet(o, "children").default(JSON.Null()),
+    ).filterMap(decodeTreeItem);
+    RUi.TreeItem{
+      id,
+      label,
+      nodes => childNodes,
+      badge => decodeBadge(objGet(o, "badge")),
+      tooltip => o.maybeGetString("tooltip"),
+    }
+  })
+}
+
+fun decodeTableColumn(raw: JSON.Value): ?RUi.TableColumn {
+  jsonAsOptObject(raw).map(o -> {
+    title = o.maybeGetString("title").default("");
+    width = objGet(o, "width").map(x -> jsonAsFloat(x, 120.0)).default(120.0);
+    sortable = objGet(o, "sortable").map(x -> jsonAsBool(x)).default(false);
+    align = objGet(o, "align")
+      .map(decodeTextAlign)
+      .default(RUi.TextAlignLeft());
+    policy: ?RUi.TableColumnWidth = objGet(o, "flex") match {
+    | Some(fv) -> Some(RUi.FlexColWidth(Math.max(1, jsonAsInt(fv, 1))))
+    | None() ->
+      objGet(o, "percent").map(pv -> RUi.PercentColWidth(jsonAsFloat(pv, 25.0)))
+    };
+    RUi.TableColumn(title, width, policy, sortable, align)
+  })
+}
+
+fun decodeTableRow(raw: JSON.Value): ?RUi.TableRow {
+  jsonAsOptObject(raw).map(o -> {
+    id = o.maybeGetString("id").default("");
+    cells = jsonAsArray(objGet(o, "cells").default(JSON.Null())).map(c ->
+      jsonAsString(c)
+    );
+    RUi.TableRow(id, cells)
   })
 }
 
@@ -1191,6 +1292,335 @@ fun decodeNode(
           optPic match {
           | Some(pic) ->
             RUi.ImageView{key => Some("view"), picture => RUi.Const(Some(pic))}
+          | None() -> emptyNode()
+          }
+        },
+      }
+
+    | "tabs" ->
+      stateId = fields.maybeGetString("stateId").default(key.default("tabs"));
+      mode = objGet(fields, "mode")
+        .map(decodeTabMode)
+        .default(RUi.BasicTabMode());
+      side = objGet(fields, "side")
+        .map(decodeTabSide)
+        .default(RUi.TabSideTop());
+      scrollable = objGet(fields, "scrollable")
+        .map(x -> jsonAsBool(x))
+        .default(false);
+      tabKind: RUi.TabBarKind = if (scrollable) {
+        RUi.ScrollableTabs()
+      } else {
+        RUi.FixedTabs()
+      };
+      placeholder = fields.maybeGetString("placeholder").default("");
+      gap = objGet(fields, "gap").map(x -> jsonAsFloat(x, 8.0)).default(8.0);
+      onCloseTab = objGet(fields, "onCloseTab").flatMap(decodeFnRef).map(ref -> {
+        (s, fid) = ref;
+        (ctx: mutable SKStore.Context, tid: String) ~> {
+          _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.String(tid)])
+        }
+      });
+      specs = jsonAsArray(
+        objGet(fields, "tabs").default(JSON.Null()),
+      ).filterMap(item ->
+        jsonAsOptObject(item).map(to -> {
+          tid = to.maybeGetString("id").default("");
+          RUi.TabSpec{
+            id => tid,
+            label => to.maybeGetString("label").default(tid),
+            content => decodeChildNode(
+              dctx,
+              objGet(to, "content"),
+              `${scopeHint}/tab-${tid}`,
+            ),
+            loading => objGet(to, "loading")
+              .map(x -> jsonAsBool(x))
+              .default(false),
+            tooltip => to.maybeGetString("tooltip"),
+            discriminant => to.maybeGetString("discriminant"),
+            badge => decodeBadge(objGet(to, "badge")),
+            closable => objGet(to, "closable")
+              .map(x -> jsonAsBool(x))
+              .default(false),
+            pinned => objGet(to, "pinned")
+              .map(x -> jsonAsBool(x))
+              .default(false),
+            disabled => objGet(to, "disabled")
+              .map(x -> jsonAsBool(x))
+              .default(false),
+          }
+        })
+      );
+      RUi.Component{
+        key => Some(key.default(`tabs-${stateId}`)),
+        parentData,
+        render => ctx ~> {
+          dctx.widgets.getTabs(ctx, stateId) match {
+          | Some(st) ->
+            RUi.tabs{
+              key => Some("inner"),
+              tabs => specs,
+              activeProp => st.activeProp,
+              state => Some(st),
+              kind => tabKind,
+              mode,
+              side,
+              placeholder,
+              onCloseTab,
+              gap,
+            }
+          | None() -> emptyNode()
+          }
+        },
+      }
+
+    | "dropdown" ->
+      stateId = fields
+        .maybeGetString("stateId")
+        .default(key.default("dropdown"));
+      placeholder = fields.maybeGetString("placeholder").default("Select...");
+      menuWidth = objGet(fields, "menuWidth")
+        .map(x -> jsonAsFloat(x, 200.0))
+        .default(200.0);
+      itemHeight = objGet(fields, "itemHeight")
+        .map(x -> jsonAsFloat(x, 36.0))
+        .default(36.0);
+      onSelect = objGet(fields, "onSelect").flatMap(decodeFnRef).map(ref -> {
+        (s, fid) = ref;
+        (ctx: mutable SKStore.Context, oid: String) ~> {
+          _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.String(oid)])
+        }
+      });
+      opts = jsonAsArray(
+        objGet(fields, "options").default(JSON.Null()),
+      ).filterMap(item ->
+        jsonAsOptObject(item).map(oo -> {
+          oid = oo.maybeGetString("id").default("");
+          RUi.DropdownOption(
+            oid,
+            oo.maybeGetString("label").default(oid),
+            None(),
+            oo.maybeGetString("shortcut"),
+            oo.maybeGetString("tooltip"),
+            objGet(oo, "disabled").map(x -> jsonAsBool(x)).default(false),
+            objGet(oo, "separatorBefore")
+              .map(x -> jsonAsBool(x))
+              .default(false),
+          )
+        })
+      );
+      RUi.Component{
+        key => Some(key.default(`dd-${stateId}`)),
+        parentData,
+        render => ctx ~> {
+          dctx.widgets.getDropdown(ctx, stateId) match {
+          | Some(binding) ->
+            RUi.dropdown{
+              key => Some("inner"),
+              options => opts,
+              selectedProp => binding.selectedProp,
+              openProp => binding.openProp,
+              placeholder,
+              menuWidth,
+              itemHeight,
+              onSelect,
+            }
+          | None() -> emptyNode()
+          }
+        },
+      }
+
+    | "tree" ->
+      stateId = fields.maybeGetString("stateId").default(key.default("tree"));
+      rowHeight = objGet(fields, "rowHeight")
+        .map(x -> jsonAsFloat(x, 32.0))
+        .default(32.0);
+      indentPx = objGet(fields, "indentPx")
+        .map(x -> jsonAsFloat(x, 18.0))
+        .default(18.0);
+      onActivate = objGet(fields, "onActivate").flatMap(decodeFnRef).map(ref -> {
+        (s, fid) = ref;
+        (ctx: mutable SKStore.Context, nid: String) ~> {
+          _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.String(nid)])
+        }
+      });
+      rootsVal = decodeValue(
+        dctx,
+        objGet(fields, "roots"),
+        (Array[] : Array<RUi.TreeItem>),
+        v ~> jsonAsArray(v).filterMap(decodeTreeItem),
+      );
+      RUi.Component{
+        key => Some(key.default(`tree-${stateId}`)),
+        parentData,
+        render => ctx ~> {
+          dctx.widgets.getTree(ctx, stateId) match {
+          | Some(st) ->
+            RUi.treeView{
+              key => Some("inner"),
+              roots => rootsVal,
+              state => st,
+              rowHeight,
+              indentPx,
+              onActivate,
+            }
+          | None() -> emptyNode()
+          }
+        },
+      }
+
+    | "table" ->
+      stateId = fields.maybeGetString("stateId").default(key.default("table"));
+      rowHeight = objGet(fields, "rowHeight")
+        .map(x -> jsonAsFloat(x, 32.0))
+        .default(32.0);
+      showOddEven = objGet(fields, "showOddEven")
+        .map(x -> jsonAsBool(x, true))
+        .default(true);
+      showSeparators = objGet(fields, "showSeparators")
+        .map(x -> jsonAsBool(x, true))
+        .default(true);
+      showCheckboxes = objGet(fields, "showCheckboxes")
+        .map(x -> jsonAsBool(x))
+        .default(false);
+      placeholder = fields.maybeGetString("placeholder").default("");
+      cols = jsonAsArray(
+        objGet(fields, "columns").default(JSON.Null()),
+      ).filterMap(decodeTableColumn);
+      rowsVal = decodeValue(
+        dctx,
+        objGet(fields, "rows"),
+        (Array[] : Array<RUi.TableRow>),
+        v ~> jsonAsArray(v).filterMap(decodeTableRow),
+      );
+      RUi.Component{
+        key => Some(key.default(`tbl-${stateId}`)),
+        parentData,
+        render => ctx ~> {
+          dctx.widgets.getTable(ctx, stateId) match {
+          | Some(binding) ->
+            RUi.tableView{
+              key => Some("inner"),
+              columns => cols,
+              rows => rowsVal,
+              selectedRowProp => binding.selectedRowProp,
+              sortProp => Some(binding.sortProp),
+              checkedRowsProp => if (showCheckboxes) {
+                Some(binding.checkedRowsProp)
+              } else {
+                None()
+              },
+              showOddEven,
+              showSeparators,
+              rowHeight,
+              placeholder,
+            }
+          | None() -> emptyNode()
+          }
+        },
+      }
+
+    | "code-editor" ->
+      docId = fields.maybeGetString("documentId").default(key.default("doc"));
+      onSave = objGet(fields, "onSave").flatMap(decodeFnRef).map(ref -> {
+        (s, fid) = ref;
+        (ctx: mutable SKStore.Context, txt: String) ~> {
+          _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.String(txt)])
+        }
+      });
+      RUi.Component{
+        key => Some(key.default(`ce-${docId}`)),
+        parentData,
+        render => ctx ~> {
+          dctx.widgets.getDocument(ctx, docId) match {
+          | Some(doc) ->
+            RUi.CodeEditor{
+              key => Some("inner"),
+              document => doc,
+              enabled => decodeValue(
+                dctx,
+                objGet(fields, "enabled"),
+                true,
+                x ~> jsonAsBool(x, true),
+              ),
+              readOnly => decodeValue(
+                dctx,
+                objGet(fields, "readOnly"),
+                false,
+                x ~> jsonAsBool(x, false),
+              ),
+              lineHeight => decodeValue(
+                dctx,
+                objGet(fields, "lineHeight"),
+                20.0,
+                x ~> jsonAsFloat(x, 20.0),
+              ),
+              showLineNumbers => decodeValue(
+                dctx,
+                objGet(fields, "showLineNumbers"),
+                true,
+                x ~> jsonAsBool(x, true),
+              ),
+              showAnnotationGutter => decodeValue(
+                dctx,
+                objGet(fields, "showAnnotationGutter"),
+                true,
+                x ~> jsonAsBool(x, true),
+              ),
+              showFoldGutter => decodeValue(
+                dctx,
+                objGet(fields, "showFoldGutter"),
+                true,
+                x ~> jsonAsBool(x, true),
+              ),
+              showOverviewScrollbar => decodeValue(
+                dctx,
+                objGet(fields, "showOverviewScrollbar"),
+                true,
+                x ~> jsonAsBool(x, true),
+              ),
+              showWhitespace => decodeValue(
+                dctx,
+                objGet(fields, "showWhitespace"),
+                false,
+                x ~> jsonAsBool(x, false),
+              ),
+              columnsLimit => decodeValue(
+                dctx,
+                objGet(fields, "columnsLimit"),
+                (Some(80) : ?Int),
+                v ~>
+                  v match {
+                  | JSON.Null() -> None()
+                  | _ -> Some(jsonAsInt(v, 80))
+                  }
+                ,
+              ),
+              onSave,
+            }
+          | None() -> emptyNode()
+          }
+        },
+      }
+
+    | "markdown-view" ->
+      docId = fields.maybeGetString("documentId").default(key.default("doc"));
+      onLinkClick = objGet(fields, "onLinkClick")
+        .flatMap(decodeFnRef)
+        .map(ref -> {
+          (s, fid) = ref;
+          (ctx: mutable SKStore.Context, url: String) ~> {
+            _ = dctx.handles.invoke(ctx, s, fid, Array[JSON.String(url)])
+          }
+        });
+      RUi.Component{
+        key => Some(key.default(`md-${docId}`)),
+        parentData,
+        render => ctx ~> {
+          dctx.widgets.getDocument(ctx, docId) match {
+          | Some(doc) ->
+            RUi.markdownView{key => Some("inner"), document => doc, onLinkClick}
           | None() -> emptyNode()
           }
         },

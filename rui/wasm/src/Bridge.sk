@@ -18,6 +18,7 @@ class WasmApp(
   scopes: ScopeStore,
   pictures: PictureStore,
   dialogs: RUi.DialogStore,
+  widgets: WidgetRegistry,
   pipeline: RUi.Pipeline,
   renderer: GLRender.ReactiveRenderer<RUi.ElementId>,
   lastTick: Int,
@@ -38,7 +39,8 @@ class WasmApp(
     scopes = ScopeStore::create(ctx, handles, prefix);
     pictures = PictureStore::create(ctx, prefix, onRequestResize);
     dialogs = RUi.DialogStore::create(ctx, prefix);
-    dctx = DecodeContext(scopes, handles, pictures, dialogs);
+    widgets = WidgetRegistry::create(ctx, prefix);
+    dctx = DecodeContext(scopes, handles, pictures, dialogs, widgets);
     // Root tree stored in a reactive prop so JS can replace or update the
     // root description cleanly without recreating the pipeline.
     _ = scopes.createProp(ctx, "root", rootJson, Some("root"));
@@ -80,6 +82,7 @@ class WasmApp(
       scopes,
       pictures,
       dialogs,
+      widgets,
       pipeline,
       renderer,
       -1,
@@ -218,6 +221,7 @@ class WasmApp(
       this.handles,
       this.pictures,
       this.dialogs,
+      this.widgets,
     );
     decodeDialogSpec(dctx, raw) match {
     | Some(spec) ->
@@ -228,6 +232,112 @@ class WasmApp(
       this with {context => ctx.clone()}
     | None() -> this
     }
+  }
+
+  // ---- Composite Widget State API (Documents, Tabs, Tree, Table, Dropdown) ----
+
+  fun createDocument(
+    id: String,
+    initialText: String = "",
+    language: RUi.SyntaxLanguage = RUi.PlainLanguage(),
+    indentation: RUi.Indentation = RUi.IndentSpaces(2),
+  ): WasmApp {
+    ctx = this.context.mclone();
+    _ = this.widgets.createDocument(
+      ctx,
+      id,
+      initialText,
+      language,
+      indentation,
+    );
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun setDocumentText(id: String, text: String): WasmApp {
+    ctx = this.context.mclone();
+    this.widgets.unsafeGetDocument(ctx, id).each(doc ->
+      doc.applyExternalText(ctx, text)
+    );
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun getDocumentText(id: String): String {
+    this.widgets.unsafeGetDocument(this.context, id)
+      .map(doc -> doc.unsafeText(this.context))
+      .default("")
+  }
+
+  fun addDocumentAnnotation(
+    id: String,
+    lineIndex: Int,
+    kind: RUi.AnnotationKind,
+    message: String = "",
+  ): WasmApp {
+    ctx = this.context.mclone();
+    this.widgets.unsafeGetDocument(ctx, id).each(doc -> {
+      ids = doc.unsafeLineIds(ctx);
+      if (lineIndex >= 0 && lineIndex < ids.size()) {
+        doc.addAnnotation(
+          ctx,
+          ids[lineIndex],
+          RUi.LineAnnotation(kind, message),
+        )
+      }
+    });
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun createTabs(
+    id: String,
+    initialIds: Array<String>,
+    initialActive: String,
+    initialPinned: Array<String> = Array[],
+  ): WasmApp {
+    ctx = this.context.mclone();
+    _ = this.widgets.createTabs(
+      ctx,
+      id,
+      initialIds,
+      initialActive,
+      initialPinned,
+    );
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun activateTab(id: String, tabId: String): WasmApp {
+    ctx = this.context.mclone();
+    this.widgets.unsafeGetTabs(ctx, id).each(st -> st.activate(ctx, tabId));
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun createTree(
+    id: String,
+    initiallyExpanded: Array<String> = Array[],
+    allowMultiple: Bool = false,
+  ): WasmApp {
+    ctx = this.context.mclone();
+    _ = this.widgets.createTree(ctx, id, initiallyExpanded, allowMultiple);
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun createTable(id: String, initialSelected: ?String = None()): WasmApp {
+    ctx = this.context.mclone();
+    _ = this.widgets.createTable(ctx, id, initialSelected);
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
+  fun createDropdown(id: String, initialSelected: String = ""): WasmApp {
+    ctx = this.context.mclone();
+    _ = this.widgets.createDropdown(ctx, id, initialSelected);
+    ctx.update();
+    this with {context => ctx.clone()}
   }
 
   // ---- Window & Input Event Dispatch ----

@@ -243,4 +243,134 @@ fun codecRenderableFnButtonClickAndDialogInPipeline(): void {
   )
 }
 
+@test
+fun codecCompositeWidgetsTabsDropdownTreeTableEditorAndMarkdown(): void {
+  rootJson = JSON.decode(
+    `{
+      "type": "tabs",
+      "fields": {
+        "key": "main-tabs",
+        "stateId": "demo-tabs",
+        "tabs": [
+          {
+            "id": "editor",
+            "label": "README.md",
+            "pinned": true,
+            "badge": {"text": "LIVE"},
+            "content": {
+              "type": "split",
+              "fields": {
+                "first": {
+                  "type": "code-editor",
+                  "fields": {"documentId": "md-doc"}
+                },
+                "second": {
+                  "type": "markdown-view",
+                  "fields": {"documentId": "md-doc"}
+                }
+              }
+            }
+          },
+          {
+            "id": "data",
+            "label": "Data",
+            "content": {
+              "type": "flex",
+              "fields": {
+                "vertical": true,
+                "gap": 8,
+                "children": [
+                  {
+                    "type": "dropdown",
+                    "fields": {
+                      "stateId": "demo-dd",
+                      "options": [
+                        {"id": "a", "label": "Alpha"},
+                        {"id": "b", "label": "Beta"}
+                      ]
+                    }
+                  },
+                  {
+                    "type": "tree",
+                    "fields": {
+                      "stateId": "demo-tree",
+                      "roots": [
+                        {
+                          "id": "src",
+                          "label": "src",
+                          "children": [
+                            {"id": "main", "label": "Main.sk"}
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "type": "table",
+                    "fields": {
+                      "stateId": "demo-tbl",
+                      "columns": [
+                        {"title": "Name", "width": 120, "sortable": true},
+                        {"title": "Role", "flex": 1}
+                      ],
+                      "rows": [
+                        {"id": "r1", "cells": ["Alice", "Maintainer"]},
+                        {"id": "r2", "cells": ["Bob", "Reviewer"]}
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }`,
+  );
+
+  app = RUiWasm.WasmApp::create(
+    rootJson,
+    1000,
+    700,
+    (_ctx, _fonts) ~> void,
+    makeTestSupport(),
+    "composite-test",
+  );
+  !app = app.createDocument(
+    "md-doc",
+    "# Live Heading\nHello from WASM",
+    RUi.MarkdownLanguage(),
+  );
+  !app = app.addDocumentAnnotation("md-doc", 0, RUi.AnnotGitAdd(), "added");
+  !app = app.createTabs(
+    "demo-tabs",
+    Array["editor", "data"],
+    "editor",
+    Array["editor"],
+  );
+  !app = app.createDropdown("demo-dd", "a");
+  !app = app.createTree("demo-tree", Array["src"]);
+  !app = app.createTable("demo-tbl", Some("r1"));
+
+  // Active tab = editor: Live Markdown heading rendered alongside CodeEditor.
+  sem1 = app.pipeline.semanticsTree(app.context);
+  T.expectTrue(hasSemanticsLabel(sem1, "README.md"));
+  T.expectTrue(hasSemanticsLabel(sem1, "Live Heading"));
+
+  // Live document update propagates to MarkdownView without rebuilding pipeline.
+  !app = app.setDocumentText("md-doc", "# Updated Title\nBody");
+  T.expectEq(app.getDocumentText("md-doc"), "# Updated Title\nBody");
+  sem2 = app.pipeline.semanticsTree(app.context);
+  T.expectTrue(hasSemanticsLabel(sem2, "Updated Title"));
+
+  // Switch active tab to "data" -> Dropdown, Tree (expanded), and Table render.
+  !app = app.activateTab("demo-tabs", "data");
+  sem3 = app.pipeline.semanticsTree(app.context);
+  T.expectTrue(hasSemanticsLabel(sem3, "Alpha"));
+  T.expectTrue(hasSemanticsLabel(sem3, "- src"));
+  T.expectTrue(hasSemanticsLabel(sem3, "  Main.sk"));
+  T.expectTrue(hasSemanticsLabel(sem3, "Alice"));
+  T.expectTrue(hasSemanticsLabel(sem3, "Maintainer"))
+}
+
 module end;

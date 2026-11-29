@@ -696,4 +696,287 @@ class PictureStore private (
   }
 }
 
+// ============================================================================
+// 4. Composite Widget State Registry (`WidgetRegistry`)
+//
+// Stores strongly-typed SKStore state objects (`TextDocument`, `TabsState`,
+// `TreeState`, `TableBinding`, `DropdownBinding`) keyed by string id in
+// SKStore input directories so `Codec.decodeNode` stays 100% pure (zero
+// writes inside `Component.render`!) while giving JS full reactive access to
+// `CodeEditor`, `MarkdownView`, `Tabs`, `Tree`, `Table`, and `Dropdown`.
+// ============================================================================
+
+class DocumentFile(doc: RUi.TextDocument) extends SKStore.File {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ DocumentFile _ -> x
+    | _ -> invariant_violation("RUiWasm: expected DocumentFile")
+    }
+  }
+}
+
+class TabsStateFile(state: RUi.TabsState) extends SKStore.File {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ TabsStateFile _ -> x
+    | _ -> invariant_violation("RUiWasm: expected TabsStateFile")
+    }
+  }
+}
+
+class TreeStateFile(state: RUi.TreeState) extends SKStore.File {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ TreeStateFile _ -> x
+    | _ -> invariant_violation("RUiWasm: expected TreeStateFile")
+    }
+  }
+}
+
+class TableBinding(
+  selectedRowProp: RUi.Prop<?String>,
+  sortProp: RUi.Prop<?RUi.TableSort>,
+  checkedRowsProp: RUi.Prop<Array<String>>,
+) extends SKStore.File {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ TableBinding _ -> x
+    | _ -> invariant_violation("RUiWasm: expected TableBinding")
+    }
+  }
+}
+
+class DropdownBinding(
+  selectedProp: RUi.Prop<String>,
+  openProp: RUi.Prop<Bool>,
+) extends SKStore.File {
+  static fun type(obj: SKStore.File): this {
+    obj match {
+    | x @ DropdownBinding _ -> x
+    | _ -> invariant_violation("RUiWasm: expected DropdownBinding")
+    }
+  }
+}
+
+class WidgetRegistry private (
+  private prefix: String,
+  private docsHdl: SKStore.EHandle<SKStore.SID, DocumentFile>,
+  private tabsHdl: SKStore.EHandle<SKStore.SID, TabsStateFile>,
+  private treesHdl: SKStore.EHandle<SKStore.SID, TreeStateFile>,
+  private tablesHdl: SKStore.EHandle<SKStore.SID, TableBinding>,
+  private dropdownsHdl: SKStore.EHandle<SKStore.SID, DropdownBinding>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String = "wasm",
+  ): WidgetRegistry {
+    baseDir = RUi.stageDir(prefix, "widgets");
+    docsHdl = RUi.makeInputDir(
+      SKStore.SID::keyType,
+      DocumentFile::type,
+      context,
+      baseDir.sub("docs"),
+      Array[],
+      true,
+    );
+    tabsHdl = RUi.makeInputDir(
+      SKStore.SID::keyType,
+      TabsStateFile::type,
+      context,
+      baseDir.sub("tabs"),
+      Array[],
+      true,
+    );
+    treesHdl = RUi.makeInputDir(
+      SKStore.SID::keyType,
+      TreeStateFile::type,
+      context,
+      baseDir.sub("trees"),
+      Array[],
+      true,
+    );
+    tablesHdl = RUi.makeInputDir(
+      SKStore.SID::keyType,
+      TableBinding::type,
+      context,
+      baseDir.sub("tables"),
+      Array[],
+      true,
+    );
+    dropdownsHdl = RUi.makeInputDir(
+      SKStore.SID::keyType,
+      DropdownBinding::type,
+      context,
+      baseDir.sub("dropdowns"),
+      Array[],
+      true,
+    );
+    WidgetRegistry(prefix, docsHdl, tabsHdl, treesHdl, tablesHdl, dropdownsHdl)
+  }
+
+  // ---- Documents (`CodeEditor` / `MarkdownView`) ----
+
+  fun createDocument(
+    context: mutable SKStore.Context,
+    id: String,
+    initialText: String = "",
+    language: RUi.SyntaxLanguage = RUi.PlainLanguage(),
+    indentation: RUi.Indentation = RUi.IndentSpaces(2),
+  ): RUi.TextDocument {
+    doc = RUi.TextDocument::create(
+      context,
+      `${this.prefix}-doc-${id}`,
+      initialText,
+      language,
+      indentation,
+    );
+    RUi.writeValue(context, this.docsHdl, SKStore.SID(id), DocumentFile(doc));
+    doc
+  }
+
+  fun getDocument(
+    context: mutable SKStore.Context,
+    id: String,
+  ): ?RUi.TextDocument {
+    this.docsHdl.maybeGet(context, SKStore.SID(id)).map(f -> f.doc)
+  }
+
+  fun unsafeGetDocument(
+    context: readonly SKStore.Context,
+    id: String,
+  ): ?RUi.TextDocument {
+    this.docsHdl.unsafeMaybeGet(context, SKStore.SID(id)).map(f -> f.doc)
+  }
+
+  // ---- TabsState ----
+
+  fun createTabs(
+    context: mutable SKStore.Context,
+    id: String,
+    initialIds: Array<String>,
+    initialActive: String,
+    initialPinned: Array<String> = Array[],
+  ): RUi.TabsState {
+    st = RUi.TabsState::create(
+      context,
+      `${this.prefix}-tabs-${id}`,
+      initialIds,
+      initialActive,
+      initialPinned,
+    );
+    RUi.writeValue(context, this.tabsHdl, SKStore.SID(id), TabsStateFile(st));
+    st
+  }
+
+  fun getTabs(context: mutable SKStore.Context, id: String): ?RUi.TabsState {
+    this.tabsHdl.maybeGet(context, SKStore.SID(id)).map(f -> f.state)
+  }
+
+  fun unsafeGetTabs(
+    context: readonly SKStore.Context,
+    id: String,
+  ): ?RUi.TabsState {
+    this.tabsHdl.unsafeMaybeGet(context, SKStore.SID(id)).map(f -> f.state)
+  }
+
+  // ---- TreeState ----
+
+  fun createTree(
+    context: mutable SKStore.Context,
+    id: String,
+    initiallyExpanded: Array<String> = Array[],
+    allowMultiple: Bool = false,
+  ): RUi.TreeState {
+    st = RUi.TreeState::create(
+      context,
+      `${this.prefix}-tree-${id}`,
+      initiallyExpanded,
+      allowMultiple,
+    );
+    RUi.writeValue(context, this.treesHdl, SKStore.SID(id), TreeStateFile(st));
+    st
+  }
+
+  fun getTree(context: mutable SKStore.Context, id: String): ?RUi.TreeState {
+    this.treesHdl.maybeGet(context, SKStore.SID(id)).map(f -> f.state)
+  }
+
+  fun unsafeGetTree(
+    context: readonly SKStore.Context,
+    id: String,
+  ): ?RUi.TreeState {
+    this.treesHdl.unsafeMaybeGet(context, SKStore.SID(id)).map(f -> f.state)
+  }
+
+  // ---- TableBinding ----
+
+  fun createTable(
+    context: mutable SKStore.Context,
+    id: String,
+    initialSelected: ?String = None(),
+  ): TableBinding {
+    sel = RUi.Prop::create(
+      context,
+      `${this.prefix}-tbl-${id}-sel`,
+      initialSelected,
+    );
+    srt = RUi.Prop::create(
+      context,
+      `${this.prefix}-tbl-${id}-sort`,
+      (None() : ?RUi.TableSort),
+    );
+    chk = RUi.Prop::create(
+      context,
+      `${this.prefix}-tbl-${id}-chk`,
+      (Array[] : Array<String>),
+    );
+    binding = TableBinding(sel, srt, chk);
+    RUi.writeValue(context, this.tablesHdl, SKStore.SID(id), binding);
+    binding
+  }
+
+  fun getTable(context: mutable SKStore.Context, id: String): ?TableBinding {
+    this.tablesHdl.maybeGet(context, SKStore.SID(id))
+  }
+
+  fun unsafeGetTable(
+    context: readonly SKStore.Context,
+    id: String,
+  ): ?TableBinding {
+    this.tablesHdl.unsafeMaybeGet(context, SKStore.SID(id))
+  }
+
+  // ---- DropdownBinding ----
+
+  fun createDropdown(
+    context: mutable SKStore.Context,
+    id: String,
+    initialSelected: String = "",
+  ): DropdownBinding {
+    sel = RUi.Prop::create(
+      context,
+      `${this.prefix}-dd-${id}-sel`,
+      initialSelected,
+    );
+    openP = RUi.Prop::create(context, `${this.prefix}-dd-${id}-open`, false);
+    binding = DropdownBinding(sel, openP);
+    RUi.writeValue(context, this.dropdownsHdl, SKStore.SID(id), binding);
+    binding
+  }
+
+  fun getDropdown(
+    context: mutable SKStore.Context,
+    id: String,
+  ): ?DropdownBinding {
+    this.dropdownsHdl.maybeGet(context, SKStore.SID(id))
+  }
+
+  fun unsafeGetDropdown(
+    context: readonly SKStore.Context,
+    id: String,
+  ): ?DropdownBinding {
+    this.dropdownsHdl.unsafeMaybeGet(context, SKStore.SID(id))
+  }
+}
+
 module end;
