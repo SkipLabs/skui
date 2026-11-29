@@ -124,8 +124,8 @@ fun activeAppKey(): String {
 @wasm_export("SKIP_RUiWasm_init")
 fun wasmInit(
   rootJsonStr: String,
-  width: Int,
-  height: Int,
+  width: UInt32,
+  height: UInt32,
   fontsInit: (mutable SKStore.Context, RUi.FontStore) ~> void,
 ): WasmApp {
   pos = SKStore.newSkuiObstack();
@@ -133,8 +133,8 @@ fun wasmInit(
   support = SKUIGL.DrawableSupport(wasmPictureToTexturable);
   app = WasmApp::create(
     rootJson,
-    width,
-    height,
+    width.toInt(),
+    height.toInt(),
     fontsInit,
     support,
     "wasm",
@@ -164,18 +164,18 @@ fun wasmCreateCombine(
   name: String,
   depsJson: String,
   combineScope: String,
-  combineId: Int,
+  combineId: UInt32,
   optWriteScope: ?String,
-  writeId: Int,
+  writeId: UInt32,
 ): WasmApp {
   pos = SKStore.newSkuiObstack();
   deps = jsonAsArray(JSON.decode(depsJson)).filterMap(v -> decodePropRef(v));
-  optWId = if (writeId > 0) Some(writeId) else None();
+  optWId = if (writeId.toInt() > 0) Some(writeId.toInt()) else None();
   (next, _n) = app.createCombine(
     scope,
     deps,
     combineScope,
-    combineId,
+    combineId.toInt(),
     optWriteScope,
     optWId,
     Some(name),
@@ -220,12 +220,12 @@ fun wasmUnregisterHandle(app: WasmApp, scope: String, id: UInt32): WasmApp {
 fun wasmRegisterPicture(
   app: WasmApp,
   id: UInt32,
-  width: Int,
-  height: Int,
+  width: UInt32,
+  height: UInt32,
 ): WasmApp {
   pos = SKStore.newSkuiObstack();
-  pic = WasmPicture::make(id, width, height);
-  next = app.registerPicture(id.toInt(), width, height, pic);
+  pic = WasmPicture::make(id, width.toInt(), height.toInt());
+  next = app.registerPicture(id.toInt(), width.toInt(), height.toInt(), pic);
   SKStore.destroySkuiObstackWithValue(pos, next)
 }
 
@@ -240,8 +240,8 @@ fun wasmUnregisterPicture(app: WasmApp, id: UInt32): WasmApp {
 fun wasmPictureResized(
   app: WasmApp,
   pictureId: UInt32,
-  width: Int,
-  height: Int,
+  width: UInt32,
+  height: UInt32,
   resultId: UInt32,
   optError: ?String,
 ): WasmApp {
@@ -249,8 +249,8 @@ fun wasmPictureResized(
   optRes = if (resultId.toInt() > 0) Some(resultId.toInt()) else None();
   next = app.completePictureResize(
     pictureId.toInt(),
-    width,
-    height,
+    width.toInt(),
+    height.toInt(),
     optRes,
     optError,
   );
@@ -305,14 +305,14 @@ fun wasmGetDocumentText(app: WasmApp, id: String): String {
 fun wasmAddDocumentAnnotation(
   app: WasmApp,
   id: String,
-  lineIndex: Int,
+  lineIndex: UInt32,
   kind: String,
   message: String,
 ): WasmApp {
   pos = SKStore.newSkuiObstack();
   next = app.addDocumentAnnotation(
     id,
-    lineIndex,
+    lineIndex.toInt(),
     decodeAnnotationKind(JSON.String(kind)),
     message,
   );
@@ -373,9 +373,9 @@ fun wasmCreateDropdown(
 }
 
 @wasm_export("SKIP_RUiWasm_resize")
-fun wasmResize(app: WasmApp, width: Int, height: Int): WasmApp {
+fun wasmResize(app: WasmApp, width: UInt32, height: UInt32): WasmApp {
   pos = SKStore.newSkuiObstack();
-  next = app.resize(width, height);
+  next = app.resize(width.toInt(), height.toInt());
   SKStore.destroySkuiObstackWithValue(pos, next)
 }
 
@@ -383,13 +383,13 @@ fun wasmResize(app: WasmApp, width: Int, height: Int): WasmApp {
 fun wasmFrame(
   app: WasmApp,
   cid: UInt32,
-  width: Int,
-  height: Int,
+  width: UInt32,
+  height: UInt32,
   ratio: UInt32,
   frames: UInt32,
 ): WasmApp {
   pos = SKStore.newSkuiObstack();
-  next = app.renderFrame(cid, width, height, ratio, frames);
+  next = app.renderFrame(cid, width.toInt(), height.toInt(), ratio, frames);
   SKStore.destroySkuiObstackWithValue(pos, next)
 }
 
@@ -418,7 +418,7 @@ fun wasmPointerButton(
   ctrl: Bool,
   alt: Bool,
   meta: Bool,
-  clickCount: Int,
+  clickCount: UInt32,
 ): WasmApp {
   btn: RUi.PointerButton = button.toInt() match {
   | 1 -> RUi.PointerMiddle()
@@ -432,7 +432,7 @@ fun wasmPointerButton(
       position => pos,
       button => btn,
       modifiers => mods,
-      clickCount,
+      clickCount => clickCount.toInt(),
     }
   } else {
     RUi.PointerUp{position => pos, button => btn, modifiers => mods}
