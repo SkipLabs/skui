@@ -365,6 +365,228 @@ private fun simplifyCalcExpr(
       }
     | _ -> None()
     }
+  | CalcFn(kind, args) ->
+    simpArgs = mutable Vector<CalcExpr>[];
+    for (a in args) {
+      simplifyCalcExpr(a, prop, loc, resolveToken, visited, diags) match {
+      | Some(sa) -> simpArgs.push(sa)
+      | None() -> return None()
+      }
+    };
+    arr = simpArgs.toArray();
+    if (arr.isEmpty()) return None();
+    // Fold immediately if all arguments are concrete numbers or share the same length unit.
+    allNums = arr.all(a -> a is CalcNumber _);
+    if (allNums) {
+      nums = arr.map(a -> (a as CalcNumber _).value);
+      res = kind match {
+      | CalcFnMin() ->
+        m = nums[0];
+        for (i in Range(1, nums.size())) if (nums[i] < m) !m = nums[i];
+        m
+      | CalcFnMax() ->
+        m = nums[0];
+        for (i in Range(1, nums.size())) if (nums[i] > m) !m = nums[i];
+        m
+      | CalcFnClamp() ->
+        if (nums.size() != 3) return None();
+        if (nums[1] < nums[0]) nums[0] else if (nums[1] > nums[2]) {
+          nums[2]
+        } else {
+          nums[1]
+        }
+      };
+      return Some(CalcNumber(res))
+    };
+    firstUnitOpt: ?LengthUnit = arr[0] match {
+    | CalcLength(_, u) -> Some(u)
+    | _ -> None()
+    };
+    firstUnitOpt match {
+    | Some(
+      u0,
+    ) if (
+      arr.all(a ->
+        a match {
+        | CalcLength(_, u) -> u == u0
+        | CalcNumber(0.0) -> true
+        | _ -> false
+        }
+      )
+    ) ->
+      vals = arr.map(a ->
+        a match {
+        | CalcLength(v, _) -> v
+        | _ -> 0.0
+        }
+      );
+      res = kind match {
+      | CalcFnMin() ->
+        m = vals[0];
+        for (i in Range(1, vals.size())) if (vals[i] < m) !m = vals[i];
+        m
+      | CalcFnMax() ->
+        m = vals[0];
+        for (i in Range(1, vals.size())) if (vals[i] > m) !m = vals[i];
+        m
+      | CalcFnClamp() ->
+        if (vals.size() != 3) return None();
+        if (vals[1] < vals[0]) vals[0] else if (vals[1] > vals[2]) {
+          vals[2]
+        } else {
+          vals[1]
+        }
+      };
+      Some(CalcLength(res, u0))
+    | _ -> Some(CalcFn(kind, arr))
+    }
+  }
+}
+
+// Resolves `em` and `rem` lengths (including inside `ValCalc`) into concrete
+// `px` against the node's resolved `emPx` and the root `remPx`.
+private fun resolveFontRelativeCalc(
+  expr: CalcExpr,
+  emPx: Float,
+  remPx: Float,
+): CalcExpr {
+  expr match {
+  | CalcLength(v, UnitEm()) -> CalcLength(v * emPx, UnitPx())
+  | CalcLength(v, UnitRem()) -> CalcLength(v * remPx, UnitPx())
+  | CalcBin(op, l, r) ->
+    rl = resolveFontRelativeCalc(l, emPx, remPx);
+    rr = resolveFontRelativeCalc(r, emPx, remPx);
+    // Refold px-px binary ops created by resolving em/rem.
+    (op, rl, rr) match {
+    | (CalcAdd(), CalcLength(a, UnitPx()), CalcLength(b, UnitPx())) ->
+      CalcLength(a + b, UnitPx())
+    | (CalcSub(), CalcLength(a, UnitPx()), CalcLength(b, UnitPx())) ->
+      CalcLength(a - b, UnitPx())
+    | (CalcMul(), CalcLength(a, UnitPx()), CalcNumber(b)) ->
+      CalcLength(a * b, UnitPx())
+    | (CalcMul(), CalcNumber(a), CalcLength(b, UnitPx())) ->
+      CalcLength(a * b, UnitPx())
+    | (CalcDiv(), CalcLength(a, UnitPx()), CalcNumber(b)) if (b != 0.0) ->
+      CalcLength(a / b, UnitPx())
+    | _ -> CalcBin(op, rl, rr)
+    }
+  | CalcFn(kind, args) ->
+    rArgs = args.map(a -> resolveFontRelativeCalc(a, emPx, remPx));
+    if (rArgs.all(a -> a is CalcLength(_, UnitPx()))) {
+      vals = rArgs.map(a -> (a as CalcLength _).value);
+      res = kind match {
+      | CalcFnMin() ->
+        m = vals[0];
+        for (i in Range(1, vals.size())) if (vals[i] < m) !m = vals[i];
+        m
+      | CalcFnMax() ->
+        m = vals[0];
+        for (i in Range(1, vals.size())) if (vals[i] > m) !m = vals[i];
+        m
+      | CalcFnClamp() ->
+        if (vals.size() != 3) return CalcFn(kind, rArgs);
+        if (vals[1] < vals[0]) vals[0] else if (vals[1] > vals[2]) {
+          vals[2]
+        } else {
+          vals[1]
+        }
+      };
+      CalcLength(res, UnitPx())
+    } else {
+      CalcFn(kind, rArgs)
+    }
+  | other -> other
+  }
+}
+
+private fun hasFontRelativeUnit(val: CssValue): Bool {
+  val match {
+  | ValLength(_, UnitEm())
+  | ValLength(_, UnitRem()) ->
+    true
+  | ValCalc(e) -> calcHasFontRelativeUnit(e)
+  | _ -> false
+  }
+}
+
+private fun calcHasFontRelativeUnit(expr: CalcExpr): Bool {
+  expr match {
+  | CalcLength(_, UnitEm())
+  | CalcLength(_, UnitRem()) ->
+    true
+  | CalcBin(_, l, r) -> calcHasFontRelativeUnit(l) || calcHasFontRelativeUnit(r)
+  | CalcFn(_, args) -> args.any(calcHasFontRelativeUnit)
+  | _ -> false
+  }
+}
+
+private fun resolveFontRelativeValue(
+  val: CssValue,
+  emPx: Float,
+  remPx: Float,
+): CssValue {
+  val match {
+  | ValLength(v, UnitEm()) -> ValLength(v * emPx, UnitPx())
+  | ValLength(v, UnitRem()) -> ValLength(v * remPx, UnitPx())
+  | ValCalc(e) ->
+    resolveFontRelativeCalc(e, emPx, remPx) match {
+    | CalcLength(v, u) -> ValLength(v, u)
+    | CalcNumber(n) -> ValNumber(n)
+    | other -> ValCalc(other)
+    }
+  | other -> other
+  }
+}
+
+// Pure interpolation helper for animating between two resolved `CssValue`s
+// at raw progress `t in [0.0, 1.0]` using `easing`.
+fun interpolateCssValue(
+  from: CssValue,
+  to: CssValue,
+  rawT: Float,
+  easing: EasingKind = EaseOut(),
+): CssValue {
+  t = easing.sample(rawT);
+  if (t <= 0.0) return from;
+  if (t >= 1.0) return to;
+  (from, to) match {
+  | (ValNumber(a), ValNumber(b)) -> ValNumber(a + (b - a) * t)
+  | (ValLength(a, u1), ValLength(b, u2)) if (u1 == u2) ->
+    ValLength(a + (b - a) * t, u1)
+  | (ValColor(c1), ValColor(c2)) ->
+    lerpByte = (x: Int, y: Int) -> {
+      v = Math.round(x.toFloat() + (y - x).toFloat() * t).toInt();
+      if (v < 0) 0 else if (v > 255) 255 else v
+    };
+    ValColor(
+      RgbaColor(
+        lerpByte(c1.r, c2.r),
+        lerpByte(c1.g, c2.g),
+        lerpByte(c1.b, c2.b),
+        lerpByte(c1.a, c2.a),
+      ),
+    )
+  | (ValShadow(s1), ValShadow(s2)) ->
+    lerpF = (x: Float, y: Float) -> x + (y - x) * t;
+    lerpByte = (x: Int, y: Int) -> {
+      v = Math.round(x.toFloat() + (y - x).toFloat() * t).toInt();
+      if (v < 0) 0 else if (v > 255) 255 else v
+    };
+    ValShadow(
+      ShadowSpec(
+        lerpF(s1.offsetX, s2.offsetX),
+        lerpF(s1.offsetY, s2.offsetY),
+        lerpF(s1.blur, s2.blur),
+        lerpF(s1.spread, s2.spread),
+        RgbaColor(
+          lerpByte(s1.color.r, s2.color.r),
+          lerpByte(s1.color.g, s2.color.g),
+          lerpByte(s1.color.b, s2.color.b),
+          lerpByte(s1.color.a, s2.color.a),
+        ),
+      ),
+    )
+  | _ -> if (t < 0.5) from else to
   }
 }
 
@@ -829,7 +1051,43 @@ class StyleEngine private (
             ]
           | None() -> Array[OptCssValueFile(prop.initialValue())]
           }
-        | Some(concrete) -> Array[OptCssValueFile(Some(concrete))]
+        | Some(concrete) ->
+          // When `font-size` itself is expressed in `em` / `rem` (e.g.
+          // `font-size: 1.5em` or `1.25rem`), resolve it against the parent's
+          // `font-size` (for `em`) and root font-size (for `rem`) so child
+          // nodes inherit concrete pixels cleanly!
+          resolved = if (
+            prop is PropFontSize _ &&
+            hasFontRelativeUnit(concrete)
+          ) {
+            remPx = rootTokensHdl
+              .maybeGet(ctx, SKStore.SID("--root-font-size"))
+              .flatMap(v ->
+                v match {
+                | ValLength(px, UnitPx()) -> Some(px)
+                | _ -> None()
+                }
+              )
+              .default(14.0);
+            parentEmPx = nodesHdl
+              .maybeGet(ctx, nKey)
+              .flatMap(n -> n.parentId)
+              .flatMap(pid ->
+                self.maybeGet(ctx, NodePropKey(pid, PropFontSize()))
+              )
+              .flatMap(f -> f.optValue)
+              .flatMap(v ->
+                v match {
+                | ValLength(px, UnitPx()) -> Some(px)
+                | _ -> None()
+                }
+              )
+              .default(remPx);
+            resolveFontRelativeValue(concrete, parentEmPx, remPx)
+          } else {
+            concrete
+          };
+          Array[OptCssValueFile(Some(resolved))]
         | None() ->
           if (prop.isInherited()) {
             nodesHdl.maybeGet(ctx, nKey).flatMap(n -> n.parentId) match {
@@ -849,8 +1107,9 @@ class StyleEngine private (
     );
 
     // Helper: merges a node's local plane style with inherited typographic /
-    // cursor properties (and resolves any explicit `inherit` / `initial` on
-    // any property).
+    // cursor properties, resolves explicit `inherit`/`initial`, and resolves
+    // `em`/`rem` lengths lazily (only reading `font-size` when a property on
+    // this plane actually uses `em` or `rem`, keeping SKStore dependencies tight!).
     finalizePlane = (
       ctx: mutable SKStore.Context,
       key: SKStore.SID,
@@ -895,7 +1154,52 @@ class StyleEngine private (
           }
         }
       });
-      ResolvedPlaneStyle(merged.chill(), local.diagnostics)
+      // 3. Resolve `em` / `rem` units if any property on this plane uses them.
+      needsFontRel = false;
+      for (_p => v in merged) {
+        if (hasFontRelativeUnit(v)) {
+          !needsFontRel = true;
+          break void
+        }
+      };
+      if (needsFontRel) {
+        remPx = rootTokensHdl
+          .maybeGet(ctx, SKStore.SID("--root-font-size"))
+          .flatMap(v ->
+            v match {
+            | ValLength(px, UnitPx()) -> Some(px)
+            | _ -> None()
+            }
+          )
+          .default(14.0);
+        // Resolve own `font-size` first (its `em` refers to parent font-size).
+        ownFontSizePx = inheritedPropHdl
+          .maybeGet(ctx, NodePropKey(node.id, PropFontSize()))
+          .flatMap(f -> f.optValue)
+          .flatMap(v ->
+            v match {
+            | ValLength(px, UnitPx()) -> Some(px)
+            | _ -> None()
+            }
+          )
+          .default(remPx);
+        resolvedMap = mutable Map<CssProperty, CssValue>[];
+        for (prop => v in merged) {
+          if (prop is PropFontSize _) {
+            resolvedMap.set(prop, ValLength(ownFontSizePx, UnitPx()))
+          } else if (hasFontRelativeUnit(v)) {
+            resolvedMap.set(
+              prop,
+              resolveFontRelativeValue(v, ownFontSizePx, remPx),
+            )
+          } else {
+            resolvedMap.set(prop, v)
+          }
+        };
+        ResolvedPlaneStyle(resolvedMap.chill(), local.diagnostics)
+      } else {
+        ResolvedPlaneStyle(merged.chill(), local.diagnostics)
+      }
     };
 
     // Stage 5: Final Layout plane (local + inherited font/text layout props).
