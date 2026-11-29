@@ -239,6 +239,260 @@ fun parseVarExpr(raw: String): ?CssValue {
   }
 }
 
+// ---- Strict recursive-descent `calc(...)` parser ----
+
+private base class CalcTok {
+  children =
+  | CTPlus()
+  | CTMinus()
+  | CTStar()
+  | CTSlash()
+  | CTLParen()
+  | CTRParen()
+  | CTAtom(text: String)
+}
+
+private fun tokenizeCalc(raw: String): ?Array<CalcTok> {
+  chars = raw.chars().collect(Array);
+  n = chars.size();
+  out = mutable Vector<CalcTok>[];
+  i = 0;
+  while (i < n) {
+    while (i < n && isSpace(chars[i])) !i = i + 1;
+    if (i >= n) break void;
+    c = chars[i];
+    if (c == '+') {
+      // Unary `+` before a number if at start or after operator/`(`.
+      prevIsOp =
+        out.isEmpty() ||
+        (out[out.size() - 1] match {
+        | CTPlus()
+        | CTMinus()
+        | CTStar()
+        | CTSlash()
+        | CTLParen() ->
+          true
+        | _ -> false
+        });
+      if (
+        prevIsOp &&
+        i + 1 < n &&
+        ((chars[i + 1].code() >= '0'.code() &&
+          chars[i + 1].code() <= '9'.code()) ||
+          chars[i + 1] == '.')
+      ) {
+        start = i;
+        !i = i + 1;
+        while (
+          i < n &&
+          !isSpace(chars[i]) &&
+          chars[i] != ')' &&
+          chars[i] != '(' &&
+          chars[i] != '*' &&
+          chars[i] != '/'
+        ) {
+          !i = i + 1
+        };
+        out.push(CTAtom(String::fromChars(chars.slice(start, i))))
+      } else {
+        out.push(CTPlus());
+        !i = i + 1
+      }
+    } else if (c == '-') {
+      // Unary `-` before a number (e.g. `-12px`) if at start or after op/`(`.
+      prevIsOp =
+        out.isEmpty() ||
+        (out[out.size() - 1] match {
+        | CTPlus()
+        | CTMinus()
+        | CTStar()
+        | CTSlash()
+        | CTLParen() ->
+          true
+        | _ -> false
+        });
+      if (
+        prevIsOp &&
+        i + 1 < n &&
+        ((chars[i + 1].code() >= '0'.code() &&
+          chars[i + 1].code() <= '9'.code()) ||
+          chars[i + 1] == '.')
+      ) {
+        start = i;
+        !i = i + 1;
+        while (
+          i < n &&
+          !isSpace(chars[i]) &&
+          chars[i] != ')' &&
+          chars[i] != '(' &&
+          chars[i] != '*' &&
+          chars[i] != '/'
+        ) {
+          !i = i + 1
+        };
+        out.push(CTAtom(String::fromChars(chars.slice(start, i))))
+      } else {
+        out.push(CTMinus());
+        !i = i + 1
+      }
+    } else if (c == '*') {
+      out.push(CTStar());
+      !i = i + 1
+    } else if (c == '/') {
+      out.push(CTSlash());
+      !i = i + 1
+    } else if (c == '(') {
+      out.push(CTLParen());
+      !i = i + 1
+    } else if (c == ')') {
+      out.push(CTRParen());
+      !i = i + 1
+    } else {
+      // Read `var(...)` / `calc(...)` as one atom (balanced parens) or a number/length.
+      start = i;
+      depth = 0;
+      while (i < n) {
+        ch = chars[i];
+        if (ch == '(') {
+          !depth = depth + 1;
+          !i = i + 1
+        } else if (ch == ')') {
+          if (depth == 0) break void;
+          !depth = depth - 1;
+          !i = i + 1;
+          if (depth == 0) break void
+        } else if (
+          depth == 0 &&
+          (isSpace(ch) || ch == '+' || ch == '-' || ch == '*' || ch == '/')
+        ) {
+          break void
+        } else {
+          !i = i + 1
+        }
+      };
+      if (depth != 0) return None();
+      out.push(CTAtom(String::fromChars(chars.slice(start, i))))
+    }
+  };
+  Some(out.toArray())
+}
+
+private mutable class CalcParser(tokens: Array<CalcTok>, mutable pos: Int = 0) {
+  readonly fun eof(): Bool {
+    this.pos >= this.tokens.size()
+  }
+
+  mutable fun parseAddSub(): ?CalcExpr {
+    left = this.parseMulDiv() match {
+    | Some(e) -> e
+    | None() -> return None()
+    };
+    while (!this.eof()) {
+      this.tokens[this.pos] match {
+      | CTPlus() ->
+        this.!pos = this.pos + 1;
+        this.parseMulDiv() match {
+        | Some(r) -> !left = CalcBin(CalcAdd(), left, r)
+        | None() -> return None()
+        }
+      | CTMinus() ->
+        this.!pos = this.pos + 1;
+        this.parseMulDiv() match {
+        | Some(r) -> !left = CalcBin(CalcSub(), left, r)
+        | None() -> return None()
+        }
+      | _ -> break void
+      }
+    };
+    Some(left)
+  }
+
+  mutable fun parseMulDiv(): ?CalcExpr {
+    left = this.parsePrimary() match {
+    | Some(e) -> e
+    | None() -> return None()
+    };
+    while (!this.eof()) {
+      this.tokens[this.pos] match {
+      | CTStar() ->
+        this.!pos = this.pos + 1;
+        this.parsePrimary() match {
+        | Some(r) -> !left = CalcBin(CalcMul(), left, r)
+        | None() -> return None()
+        }
+      | CTSlash() ->
+        this.!pos = this.pos + 1;
+        this.parsePrimary() match {
+        | Some(r) -> !left = CalcBin(CalcDiv(), left, r)
+        | None() -> return None()
+        }
+      | _ -> break void
+      }
+    };
+    Some(left)
+  }
+
+  mutable fun parsePrimary(): ?CalcExpr {
+    if (this.eof()) return None();
+    this.tokens[this.pos] match {
+    | CTLParen() ->
+      this.!pos = this.pos + 1;
+      inner = this.parseAddSub() match {
+      | Some(e) -> e
+      | None() -> return None()
+      };
+      if (this.eof()) return None();
+      this.tokens[this.pos] match {
+      | CTRParen() ->
+        this.!pos = this.pos + 1;
+        Some(inner)
+      | _ -> None()
+      }
+    | CTAtom(text) ->
+      this.!pos = this.pos + 1;
+      lower = text.lowercase();
+      if (lower.startsWith("calc(") && lower.endsWith(")")) {
+        parseCalcExpr(text) match {
+        | Some(ValCalc(e)) -> Some(e)
+        | _ -> None()
+        }
+      } else if (lower.startsWith("var(")) {
+        parseVarExpr(text) match {
+        | Some(ValVar(tok, fb)) -> Some(CalcVar(tok, fb))
+        | _ -> None()
+        }
+      } else {
+        // Note: pure `0` inside calc is treated as number `0.0` (CSS spec).
+        text.toFloatOption() match {
+        | Some(n) -> Some(CalcNumber(n))
+        | None() ->
+          parseLengthValue(text) match {
+          | Some(ValLength(v, u)) -> Some(CalcLength(v, u))
+          | _ -> None()
+          }
+        }
+      }
+    | _ -> None()
+    }
+  }
+}
+
+fun parseCalcExpr(raw: String): ?CssValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (!lower.startsWith("calc(") || !s.endsWith(")")) return None();
+  chars = s.chars().collect(Array);
+  inner = String::fromChars(chars.slice(5, chars.size() - 1)).trim();
+  if (inner.isEmpty()) return None();
+  tokenizeCalc(inner).flatMap(toks -> {
+    if (toks.isEmpty()) return None();
+    p = mutable CalcParser(toks);
+    p.parseAddSub().flatMap(expr ->
+      if (p.eof()) Some(ValCalc(expr)) else None()
+    )
+  })
+}
+
 fun parseSingleValue(raw: String): ?CssValue {
   s = raw.trim();
   if (s.isEmpty()) return None();
@@ -246,6 +500,7 @@ fun parseSingleValue(raw: String): ?CssValue {
   if (lower == "inherit") return Some(ValInherit());
   if (lower == "initial") return Some(ValInitial());
   if (lower.startsWith("var(")) return parseVarExpr(s);
+  if (lower.startsWith("calc(")) return parseCalcExpr(s);
   if (
     (s.startsWith("\"") && s.endsWith("\"") && s.length() >= 2) ||
     (s.startsWith("'") && s.endsWith("'") && s.length() >= 2)
@@ -1207,6 +1462,10 @@ fun rgba(r: Int, g: Int, b: Int, a: Int = 255): CssValue {
 
 fun varRef(token: String, fallback: ?CssValue = None()): CssValue {
   ValVar(token, fallback)
+}
+
+fun calc(expr: CalcExpr): CssValue {
+  ValCalc(expr)
 }
 
 fun kw(keyword: String): CssValue {
