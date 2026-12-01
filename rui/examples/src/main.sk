@@ -5,13 +5,50 @@ module RUiDemo;
 // sorting, MSDF text via Roboto, custom lit materials, and pure event
 // reducers).
 
-class App(
-  context: SKStore.Context,
+// The demo state lives in the global SKStore context (persistent heap), as in
+// the framework applications: the host wraps each call in its own obstack and
+// destroys it afterwards, so nothing is kept from one event to the next.
+class DemoState(
   pipeline: RUi.Pipeline,
   renderer: GLRender.ReactiveRenderer<RUi.ElementId>,
-  lastTick: Int,
+) extends SKStore.File
+
+// Draw list of the current tick, recomputed only when an update changes it.
+class DemoSlots(
   slots: Array<GLRender.RenderSlot<RUi.ElementId>>,
-)
+) extends SKStore.File
+
+const demoStateGlobal: String = "RUiDemo.State";
+const demoSlotsGlobal: String = "RUiDemo.Slots";
+
+fun demoState(context: readonly SKStore.Context): DemoState {
+  context.getGlobal(demoStateGlobal) match {
+  | Some(state @ DemoState _) -> state
+  | _ -> invariant_violation("ruidemo is not initialized")
+  }
+}
+
+fun demoSlots(
+  context: readonly SKStore.Context,
+): Array<GLRender.RenderSlot<RUi.ElementId>> {
+  context.getGlobal(demoSlotsGlobal) match {
+  | Some(slots @ DemoSlots _) -> slots.slots
+  | _ -> Array[]
+  }
+}
+
+fun refreshSlots(context: mutable SKStore.Context, state: DemoState): void {
+  slots = state.pipeline.visibleSlots(context).map(s ->
+    GLRender.RenderSlot(
+      s.id,
+      s.offset,
+      s.depth.order,
+      s.depth.z,
+      s.optClip.map(c -> GLRender.Clip(c.rect, c.radius)),
+    )
+  );
+  context.setGlobal(demoSlotsGlobal, DemoSlots(slots))
+}
 
 const demoShowcase: Int = 0;
 const demoList: Int = 1;
@@ -1470,71 +1507,60 @@ fun buildEditorDemo(
   )
 }
 
+// The host creates and destroys the obstack around each of these calls.
 @cpp_export("SKIP_RUiDemo_init")
-fun initApp(demoId: Int, width: Int, height: Int): App {
-  pos = SKStore.newSkuiObstack();
-  context = SKStore.Context::create{}.mclone();
-  pipeline = if (demoId == demoList) {
-    buildListDemo(context, width, height)
-  } else if (demoId == demoSurfaces) {
-    buildSurfacesDemo(context, width, height)
-  } else if (demoId == demoControls) {
-    buildControlsDemo(context, width, height)
-  } else if (demoId == demoEditor) {
-    buildEditorDemo(context, width, height)
-  } else {
-    buildShowcase(context, width, height)
-  };
-  renderer = GLRender.ReactiveRenderer::create(
-    RUi.ElementId::keyType,
-    context,
-    pipeline.paintHdl,
-    p ~> p.drawables,
-    RUi.stageDir("demo", "gl"),
-  );
-  context.update();
-  app = App(context.clone(), pipeline, renderer, -1, Array[]);
-  SKStore.destroySkuiObstackWithValue(pos, app)
+fun initApp(demoId: Int, width: Int, height: Int): void {
+  SKStore.gContextInit(SKStore.Context::create{});
+  SKStore.Context::withoutGc(context ~> {
+    pipeline = if (demoId == demoList) {
+      buildListDemo(context, width, height)
+    } else if (demoId == demoSurfaces) {
+      buildSurfacesDemo(context, width, height)
+    } else if (demoId == demoControls) {
+      buildControlsDemo(context, width, height)
+    } else if (demoId == demoEditor) {
+      buildEditorDemo(context, width, height)
+    } else {
+      buildShowcase(context, width, height)
+    };
+    renderer = GLRender.ReactiveRenderer::create(
+      RUi.ElementId::keyType,
+      context,
+      pipeline.paintHdl,
+      p ~> p.drawables,
+      RUi.stageDir("demo", "gl"),
+    );
+    context.update();
+    state = DemoState(pipeline, renderer);
+    context.setGlobal(demoStateGlobal, state);
+    refreshSlots(context, state)
+  })
 }
 
 @cpp_export("SKIP_RUiDemo_frame")
 fun renderFrame(
-  app: App,
   cid: UInt32,
   width: Int,
   height: Int,
   ratio: UInt32,
   frames: UInt32,
-): App {
-  pos = SKStore.newSkuiObstack();
+): void {
   fRatio = ratio.toFloat() / 100.0;
   ctx = GL.Ctx(cid);
 
   // Bind the GL context once in SKStore so shaders/buffers/textures compile
   // and upload incrementally on the first frame (and only for changed keys
   // afterwards).
-  ctxObj = app.context;
-  if (!app.renderer.hasContext(ctxObj, ctx)) {
-    mctx = ctxObj.mclone();
-    _ = app.renderer.ensureContext(mctx, ctx);
-    mctx.update();
-    !ctxObj = mctx.clone()
+  current = SKStore.gUnsafeContextsGet();
+  if (!demoState(current.main).renderer.hasContext(current.main, ctx)) {
+    SKStore.gUnsafeFree(current);
+    SKStore.Context::withoutGc(context ~> {
+      _ = demoState(context).renderer.ensureContext(context, ctx);
+      context.update()
+    });
+    !current = SKStore.gUnsafeContextsGet()
   };
-
-  curTick = ctxObj.getTick().value;
-  slots = if (app.lastTick == curTick) {
-    app.slots
-  } else {
-    app.pipeline.visibleSlots(ctxObj).map(s ->
-      GLRender.RenderSlot(
-        s.id,
-        s.offset,
-        s.depth.order,
-        s.depth.z,
-        s.optClip.map(c -> GLRender.Clip(c.rect, c.radius)),
-      )
-    )
-  };
+  main = current.main;
 
   ctx.bindMainFrameBuffer();
   ctx.enableBlend();
@@ -1547,61 +1573,48 @@ fun renderFrame(
   );
   ctx.clearColor(1.0, 1.0, 1.0, 1.0);
   ctx.clear();
-  app.renderer.drawSlots(
-    ctxObj,
+  demoState(main).renderer.drawSlots(
+    main,
     ctx,
-    slots,
+    demoSlots(main),
     width,
     height,
     fRatio,
     frames.toInt(),
   );
   ctx.flush();
-
-  next = App(ctxObj, app.pipeline, app.renderer, curTick, slots);
-  SKStore.destroySkuiObstackWithValue(pos, next)
+  SKStore.gUnsafeFree(current)
 }
 
 @cpp_export("SKIP_RUiDemo_resize")
-fun onResize(app: App, width: Int, height: Int): App {
-  pos = SKStore.newSkuiObstack();
-  context = app.context.mclone();
-  app.pipeline.setWindowSize(
-    context,
-    Geometry.Size(width.toFloat(), height.toFloat()),
-  );
-  context.update();
-  next = App(context.clone(), app.pipeline, app.renderer, -1, Array[]);
-  SKStore.destroySkuiObstackWithValue(pos, next)
+fun onResize(width: Int, height: Int): void {
+  SKStore.Context::withoutGc(context ~> {
+    state = demoState(context);
+    state.pipeline.setWindowSize(
+      context,
+      Geometry.Size(width.toFloat(), height.toFloat()),
+    );
+    context.update();
+    refreshSlots(context, state)
+  })
 }
 
-fun dispatchOne(app: App, event: RUi.Event): App {
-  pos = SKStore.newSkuiObstack();
-  context = app.context.mclone();
-  _ = app.pipeline.dispatch(context, event);
-  next = App(
-    context.clone(),
-    app.pipeline,
-    app.renderer,
-    app.lastTick,
-    app.slots,
-  );
-  SKStore.destroySkuiObstackWithValue(pos, next)
+fun dispatchOne(event: RUi.Event): void {
+  SKStore.Context::withoutGc(context ~> {
+    state = demoState(context);
+    tick = context.getTick().value;
+    _ = state.pipeline.dispatch(context, event);
+    if (context.getTick().value != tick) refreshSlots(context, state)
+  })
 }
 
 @cpp_export("SKIP_RUiDemo_pointerMove")
-fun onPointerMove(app: App, x: Float, y: Float): App {
-  dispatchOne(app, RUi.PointerMove{position => Geometry.Offset(x, y)})
+fun onPointerMove(x: Float, y: Float): void {
+  dispatchOne(RUi.PointerMove{position => Geometry.Offset(x, y)})
 }
 
 @cpp_export("SKIP_RUiDemo_pointerButton")
-fun onPointerButton(
-  app: App,
-  x: Float,
-  y: Float,
-  button: UInt32,
-  pressed: Bool,
-): App {
+fun onPointerButton(x: Float, y: Float, button: UInt32, pressed: Bool): void {
   btn: RUi.PointerButton = button.toInt() match {
   | 2 -> RUi.PointerMiddle()
   | 3 -> RUi.PointerSecondary()
@@ -1613,23 +1626,22 @@ fun onPointerButton(
   } else {
     RUi.PointerUp{position => pos, button => btn}
   };
-  dispatchOne(app, ev)
+  dispatchOne(ev)
 }
 
 @cpp_export("SKIP_RUiDemo_pointerWheel")
-fun onPointerWheel(app: App, x: Float, y: Float, deltaY: Float): App {
-  dispatchOne(app, RUi.PointerWheel{position => Geometry.Offset(x, y), deltaY})
+fun onPointerWheel(x: Float, y: Float, deltaY: Float): void {
+  dispatchOne(RUi.PointerWheel{position => Geometry.Offset(x, y), deltaY})
 }
 
 @cpp_export("SKIP_RUiDemo_keyDown")
 fun onKeyDown(
-  app: App,
   code: String,
   shift: Bool,
   ctrl: Bool,
   alt: Bool,
   meta: Bool,
-): App {
+): void {
   key: RUi.KeyCode = code match {
   | "Enter" -> RUi.KeyEnter()
   | "Space" -> RUi.KeySpace()
@@ -1657,14 +1669,13 @@ fun onKeyDown(
   | other -> RUi.KeyNamed(other)
   };
   dispatchOne(
-    app,
     RUi.KeyDown{key, modifiers => RUi.Modifiers{shift, ctrl, alt, meta}},
   )
 }
 
 @cpp_export("SKIP_RUiDemo_textInput")
-fun onTextInput(app: App, text: String): App {
-  dispatchOne(app, RUi.TextInput{text})
+fun onTextInput(text: String): void {
+  dispatchOne(RUi.TextInput{text})
 }
 
 module end;
