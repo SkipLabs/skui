@@ -1,0 +1,939 @@
+module RCss;
+
+// ============================================================================
+// RCss — Deterministic Layout Sheet Parser (`LayoutParser.sk`)
+//
+// Parses CSS-like layout sheets (`.rlayout`) into typed `LayoutRule`s while
+// enforcing strict separation & anti-layout-shift guarantees:
+// - Rejects `!important` (`ForbiddenImportant`), `z-index` (`ForbiddenZIndex`),
+//   legacy `position`/`float`/`clear` (`ForbiddenLayoutProperty`), and visual
+//   style/paint/typography properties (`ForbiddenStyleProperty`).
+// - Rejects transient states `:hover`, `:focus`, `:focus-visible`, `:active`
+//   (`ForbiddenTransientLayoutState`) so pointer/focus changes never cause
+//   layout shift or wake `LayoutEngine` in SKStore.
+// - Desugars shorthands (`gap`, `flex`, `margin`, `padding`, `inset`,
+//   `overflow`) and parses Grid tracks (`fr`, `minmax()`, `repeat()`,
+//   `grid-template-areas`, `grid-column`/`grid-row`) & `aspect-ratio`.
+// ============================================================================
+
+private fun parseTrackItem(raw: String): ?TrackSize {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (lower == "auto") return Some(TrackAuto());
+  if (lower == "min-content") return Some(TrackMinContent());
+  if (lower == "max-content") return Some(TrackMaxContent());
+  if (lower.endsWith("fr") && s.length() > 2) {
+    ch = lower.chars().collect(Array);
+    return String::fromChars(ch.slice(0, ch.size() - 2))
+      .toFloatOption()
+      .flatMap(f -> if (f >= 0.0) Some(TrackFr(f)) else None())
+  };
+  if (lower.startsWith("minmax(") && s.endsWith(")")) {
+    ch = s.chars().collect(Array);
+    inner = String::fromChars(ch.slice(7, ch.size() - 1)).trim();
+    parts = splitTopLevelCommas(inner);
+    if (parts.size() != 2) return None();
+    return (parseTrackItem(parts[0]), parseTrackItem(parts[1])) match {
+    | (Some(lo), Some(hi)) -> Some(TrackMinMax(lo, hi))
+    | _ -> None()
+    }
+  };
+  if (lower.startsWith("repeat(") && s.endsWith(")")) {
+    ch = s.chars().collect(Array);
+    inner = String::fromChars(ch.slice(7, ch.size() - 1)).trim();
+    parts = splitTopLevelCommas(inner);
+    if (parts.size() != 2) return None();
+    cntStr = parts[0].trim().lowercase();
+    cntOpt: ?Int = if (cntStr == "auto-fill") {
+      Some(-1)
+    } else if (cntStr == "auto-fit") {
+      Some(-2)
+    } else {
+      cntStr.toIntOption().flatMap(n -> if (n > 0) Some(n) else None())
+    };
+    return cntOpt.flatMap(cnt -> {
+      subToks = splitCssTokens(parts[1]);
+      if (subToks.isEmpty()) return None();
+      subTracks = mutable Vector<TrackSize>[];
+      for (st in subToks) {
+        parseTrackItem(st) match {
+        | Some(tr) -> subTracks.push(tr)
+        | None() -> return None()
+        }
+      };
+      Some(TrackRepeat(cnt, subTracks.toArray()))
+    })
+  };
+  if (lower.startsWith("var(")) {
+    return parseVarExpr(s).map(v -> TrackLength(v))
+  };
+  if (
+    lower.startsWith("calc(") ||
+    lower.startsWith("min(") ||
+    lower.startsWith("max(") ||
+    lower.startsWith("clamp(")
+  ) {
+    return parseMathFnExpr(s).map(v -> TrackLength(v))
+  };
+  parseLengthValue(s).map(v -> TrackLength(v))
+}
+
+private fun parseTrackList(raw: String): ?LayoutValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (lower == "none") return Some(LValCss(ValKeyword("none")));
+  if (lower == "inherit") return Some(LValCss(ValInherit()));
+  if (lower == "initial") return Some(LValCss(ValInitial()));
+  toks = splitCssTokens(s);
+  if (toks.isEmpty()) return None();
+  tracks = mutable Vector<TrackSize>[];
+  for (t in toks) {
+    parseTrackItem(t) match {
+    | Some(tr) -> tracks.push(tr)
+    | None() -> return None()
+    }
+  };
+  Some(LValTracks(tracks.toArray()))
+}
+
+private fun parseGridAreasValue(raw: String): ?LayoutValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (lower == "none") return Some(LValCss(ValKeyword("none")));
+  if (lower == "inherit") return Some(LValCss(ValInherit()));
+  if (lower == "initial") return Some(LValCss(ValInitial()));
+  toks = splitCssTokens(s);
+  if (toks.isEmpty()) return None();
+  rows = mutable Vector<Array<String>>[];
+  expectedCols = -1;
+  for (t in toks) {
+    if (
+      !((t.startsWith("\"") && t.endsWith("\"")) ||
+        (t.startsWith("'") && t.endsWith("'"))) ||
+      t.length() < 2
+    ) {
+      return None()
+    };
+    ch = t.chars().collect(Array);
+    inner = String::fromChars(ch.slice(1, ch.size() - 1)).trim();
+    cells = splitCssTokens(inner);
+    if (cells.isEmpty()) return None();
+    if (expectedCols < 0) {
+      !expectedCols = cells.size()
+    } else if (cells.size() != expectedCols) {
+      // Non-rectangular grid-template-areas is invalid CSS.
+      return None()
+    };
+    rows.push(cells)
+  };
+  Some(LValGridAreas(rows.toArray()))
+}
+
+private fun parseGridSpanValue(raw: String): ?LayoutValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (lower == "auto") return Some(LValCss(ValKeyword("auto")));
+  if (lower == "inherit") return Some(LValCss(ValInherit()));
+  if (lower == "initial") return Some(LValCss(ValInitial()));
+  if (lower.startsWith("var(")) return parseVarExpr(s).map(v -> LValCss(v));
+  parts = lower.split("/").map(p -> p.trim()).toArray();
+  if (parts.size() == 1) {
+    toks = splitCssTokens(parts[0]);
+    if (toks.size() == 1) {
+      return toks[0].toIntOption().flatMap(n ->
+        if (n != 0) {
+          Some(LValGridSpan(GridLineSpan(Some(n), None(), None())))
+        } else {
+          None()
+        }
+      )
+    } else if (toks.size() == 2 && toks[0] == "span") {
+      return toks[1].toIntOption().flatMap(sp ->
+        if (sp > 0) {
+          Some(LValGridSpan(GridLineSpan(None(), None(), Some(sp))))
+        } else {
+          None()
+        }
+      )
+    };
+    return None()
+  } else if (parts.size() == 2) {
+    startOpt = parts[0].toIntOption().flatMap(n ->
+      if (n != 0) Some(n) else None()
+    );
+    rhsToks = splitCssTokens(parts[1]);
+    return startOpt.flatMap(st -> {
+      if (rhsToks.size() == 1) {
+        rhsToks[0].toIntOption().flatMap(en ->
+          if (en != 0) {
+            Some(LValGridSpan(GridLineSpan(Some(st), Some(en), None())))
+          } else {
+            None()
+          }
+        )
+      } else if (rhsToks.size() == 2 && rhsToks[0] == "span") {
+        rhsToks[1].toIntOption().flatMap(sp ->
+          if (sp > 0) {
+            Some(LValGridSpan(GridLineSpan(Some(st), None(), Some(sp))))
+          } else {
+            None()
+          }
+        )
+      } else {
+        None()
+      }
+    })
+  };
+  None()
+}
+
+private fun parseAspectRatioValue(raw: String): ?LayoutValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (lower == "auto") return Some(LValCss(ValKeyword("auto")));
+  if (lower == "inherit") return Some(LValCss(ValInherit()));
+  if (lower == "initial") return Some(LValCss(ValInitial()));
+  if (lower.startsWith("var(")) return parseVarExpr(s).map(v -> LValCss(v));
+  if (s.contains("/")) {
+    parts = s.split("/").map(p -> p.trim()).toArray();
+    if (parts.size() != 2) return None();
+    return (parts[0].toFloatOption(), parts[1].toFloatOption()) match {
+    | (Some(w), Some(h)) if (w > 0.0 && h > 0.0) -> Some(LValRatio(w, h))
+    | _ -> None()
+    }
+  };
+  s.toFloatOption().flatMap(r ->
+    if (r > 0.0) Some(LValRatio(r, 1.0)) else None()
+  )
+}
+
+private fun parseGridAutoFlowValue(raw: String): ?LayoutValue {
+  toks = splitCssTokens(raw.trim().lowercase());
+  if (toks.size() == 1 && (toks[0] == "row" || toks[0] == "column")) {
+    Some(LValCss(ValKeyword(toks[0])))
+  } else if (
+    toks.size() == 2 &&
+    ((toks[0] == "row" && toks[1] == "dense") ||
+      (toks[0] == "dense" && toks[1] == "row"))
+  ) {
+    Some(LValCss(ValKeyword("row dense")))
+  } else if (
+    toks.size() == 2 &&
+    ((toks[0] == "column" && toks[1] == "dense") ||
+      (toks[0] == "dense" && toks[1] == "column"))
+  ) {
+    Some(LValCss(ValKeyword("column dense")))
+  } else {
+    None()
+  }
+}
+
+private fun coerceUnitlessZero(trimmedVal: String, v: CssValue): CssValue {
+  v match {
+  | ValLength(0.0, UnitPx()) if (trimmedVal == "0") -> ValNumber(0.0)
+  | other -> other
+  }
+}
+
+// Desugars one layout declaration into 1+ atomic `LayoutDecl`s.
+private fun desugarLayoutDeclaration(
+  name: String,
+  rawVal: String,
+  loc: SourceLoc,
+  diags: mutable Vector<CssDiagnostic>,
+): Array<LayoutDecl> {
+  trimmedVal = rawVal.trim();
+  if (trimmedVal.lowercase().contains("!important")) {
+    diags.push(
+      CssDiagnostic(
+        ForbiddenImportant(),
+        "`!important` is forbidden in RCss layout sheets.",
+        loc,
+        None(),
+        Some(name),
+        Some("Use `@layer override` or a `--token` instead of `!important`."),
+      ),
+    );
+    return Array[]
+  };
+  lowerName = name.trim().lowercase();
+  if (lowerName == "z-index") {
+    diags.push(
+      CssDiagnostic(
+        ForbiddenZIndex(),
+        "`z-index` is forbidden in RCss layout sheets.",
+        loc,
+        None(),
+        Some("z-index"),
+        Some(
+          "Use `layout: stack` and semantic `stack-layer: content | sticky | overlay | modal | tooltip`.",
+        ),
+      ),
+    );
+    return Array[]
+  };
+  if (LayoutProperty::isForbiddenLegacyProperty(lowerName)) {
+    diags.push(
+      CssDiagnostic(
+        ForbiddenLayoutProperty(),
+        `Legacy positioning property '${lowerName}' is forbidden in RCss layout sheets.`,
+        loc,
+        None(),
+        Some(lowerName),
+        Some(
+          "Use `layout: stack` with local `inset`/`top`/`right`/`bottom`/`left` or `layout: flex|grid`.",
+        ),
+      ),
+    );
+    return Array[]
+  };
+  if (LayoutProperty::isForbiddenStyleProperty(lowerName)) {
+    diags.push(
+      CssDiagnostic(
+        ForbiddenStyleProperty(),
+        `Visual style property '${lowerName}' is forbidden in a LayoutSheet.`,
+        loc,
+        None(),
+        Some(lowerName),
+        Some(
+          "Move visual appearance and typography properties to a StyleSheet.",
+        ),
+      ),
+    );
+    return Array[]
+  };
+
+  // Shorthands: `margin`, `padding`, `inset`, `gap`, `overflow`, `flex`.
+  if (lowerName == "margin") {
+    return expandBoxValues(trimmedVal) match {
+    | Some((t, r, b, l)) ->
+      Array[
+        LayoutDecl(LPropMarginTop(), LValCss(t), loc),
+        LayoutDecl(LPropMarginRight(), LValCss(r), loc),
+        LayoutDecl(LPropMarginBottom(), LValCss(b), loc),
+        LayoutDecl(LPropMarginLeft(), LValCss(l), loc),
+      ]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid margin shorthand '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("margin"),
+        ),
+      );
+      Array[]
+    }
+  };
+  if (lowerName == "padding") {
+    return expandBoxValues(trimmedVal) match {
+    | Some((t, r, b, l)) ->
+      Array[
+        LayoutDecl(LPropPaddingTop(), LValCss(t), loc),
+        LayoutDecl(LPropPaddingRight(), LValCss(r), loc),
+        LayoutDecl(LPropPaddingBottom(), LValCss(b), loc),
+        LayoutDecl(LPropPaddingLeft(), LValCss(l), loc),
+      ]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid padding shorthand '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("padding"),
+        ),
+      );
+      Array[]
+    }
+  };
+  if (lowerName == "inset") {
+    return expandBoxValues(trimmedVal) match {
+    | Some((t, r, b, l)) ->
+      Array[
+        LayoutDecl(LPropTop(), LValCss(t), loc),
+        LayoutDecl(LPropRight(), LValCss(r), loc),
+        LayoutDecl(LPropBottom(), LValCss(b), loc),
+        LayoutDecl(LPropLeft(), LValCss(l), loc),
+      ]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid inset shorthand '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("inset"),
+        ),
+      );
+      Array[]
+    }
+  };
+  if (lowerName == "gap") {
+    toks = splitCssTokens(trimmedVal);
+    if (toks.size() == 1) {
+      return parseSingleValue(toks[0]) match {
+      | Some(v) ->
+        Array[
+          LayoutDecl(LPropRowGap(), LValCss(v), loc),
+          LayoutDecl(LPropColumnGap(), LValCss(v), loc),
+        ]
+      | None() ->
+        diags.push(
+          CssDiagnostic(
+            InvalidValue(),
+            `Invalid gap value '${trimmedVal}'`,
+            loc,
+            None(),
+            Some("gap"),
+          ),
+        );
+        Array[]
+      }
+    } else if (toks.size() == 2) {
+      return (parseSingleValue(toks[0]), parseSingleValue(toks[1])) match {
+      | (Some(rg), Some(cg)) ->
+        Array[
+          LayoutDecl(LPropRowGap(), LValCss(rg), loc),
+          LayoutDecl(LPropColumnGap(), LValCss(cg), loc),
+        ]
+      | _ ->
+        diags.push(
+          CssDiagnostic(
+            InvalidValue(),
+            `Invalid gap shorthand '${trimmedVal}'`,
+            loc,
+            None(),
+            Some("gap"),
+          ),
+        );
+        Array[]
+      }
+    };
+    diags.push(
+      CssDiagnostic(
+        InvalidValue(),
+        `Invalid gap shorthand '${trimmedVal}'`,
+        loc,
+        None(),
+        Some("gap"),
+      ),
+    );
+    return Array[]
+  };
+  if (lowerName == "overflow") {
+    toks = splitCssTokens(trimmedVal);
+    if (toks.size() == 1) {
+      return parseSingleValue(toks[0]) match {
+      | Some(v) ->
+        Array[
+          LayoutDecl(LPropOverflowX(), LValCss(v), loc),
+          LayoutDecl(LPropOverflowY(), LValCss(v), loc),
+        ]
+      | None() ->
+        diags.push(
+          CssDiagnostic(
+            InvalidValue(),
+            `Invalid overflow value '${trimmedVal}'`,
+            loc,
+            None(),
+            Some("overflow"),
+          ),
+        );
+        Array[]
+      }
+    } else if (toks.size() == 2) {
+      return (parseSingleValue(toks[0]), parseSingleValue(toks[1])) match {
+      | (Some(ox), Some(oy)) ->
+        Array[
+          LayoutDecl(LPropOverflowX(), LValCss(ox), loc),
+          LayoutDecl(LPropOverflowY(), LValCss(oy), loc),
+        ]
+      | _ ->
+        diags.push(
+          CssDiagnostic(
+            InvalidValue(),
+            `Invalid overflow shorthand '${trimmedVal}'`,
+            loc,
+            None(),
+            Some("overflow"),
+          ),
+        );
+        Array[]
+      }
+    };
+    diags.push(
+      CssDiagnostic(
+        InvalidValue(),
+        `Invalid overflow shorthand '${trimmedVal}'`,
+        loc,
+        None(),
+        Some("overflow"),
+      ),
+    );
+    return Array[]
+  };
+  if (lowerName == "flex") {
+    lower = trimmedVal.lowercase();
+    if (lower == "none") {
+      return Array[
+        LayoutDecl(LPropFlexGrow(), LValCss(ValNumber(0.0)), loc),
+        LayoutDecl(LPropFlexShrink(), LValCss(ValNumber(0.0)), loc),
+        LayoutDecl(LPropFlexBasis(), LValCss(ValKeyword("auto")), loc),
+      ]
+    };
+    if (lower == "auto") {
+      return Array[
+        LayoutDecl(LPropFlexGrow(), LValCss(ValNumber(1.0)), loc),
+        LayoutDecl(LPropFlexShrink(), LValCss(ValNumber(1.0)), loc),
+        LayoutDecl(LPropFlexBasis(), LValCss(ValKeyword("auto")), loc),
+      ]
+    };
+    toks = splitCssTokens(trimmedVal);
+    if (toks.size() == 1) {
+      toks[0].toFloatOption() match {
+      | Some(g) ->
+        return Array[
+          LayoutDecl(LPropFlexGrow(), LValCss(ValNumber(g)), loc),
+          LayoutDecl(LPropFlexShrink(), LValCss(ValNumber(1.0)), loc),
+          LayoutDecl(LPropFlexBasis(), LValCss(ValLength(0.0, UnitPx())), loc),
+        ]
+      | None() -> void
+      }
+    } else if (toks.size() == 2) {
+      (toks[0].toFloatOption(), toks[1].toFloatOption()) match {
+      | (Some(g), Some(sh)) ->
+        return Array[
+          LayoutDecl(LPropFlexGrow(), LValCss(ValNumber(g)), loc),
+          LayoutDecl(LPropFlexShrink(), LValCss(ValNumber(sh)), loc),
+          LayoutDecl(LPropFlexBasis(), LValCss(ValLength(0.0, UnitPx())), loc),
+        ]
+      | (Some(g), None()) ->
+        parseSingleValue(toks[1]) match {
+        | Some(basis) ->
+          return Array[
+            LayoutDecl(LPropFlexGrow(), LValCss(ValNumber(g)), loc),
+            LayoutDecl(LPropFlexShrink(), LValCss(ValNumber(1.0)), loc),
+            LayoutDecl(LPropFlexBasis(), LValCss(basis), loc),
+          ]
+        | None() -> void
+        }
+      | _ -> void
+      }
+    } else if (toks.size() == 3) {
+      (
+        toks[0].toFloatOption(),
+        toks[1].toFloatOption(),
+        parseSingleValue(toks[2]),
+      ) match {
+      | (Some(g), Some(sh), Some(basis)) ->
+        return Array[
+          LayoutDecl(LPropFlexGrow(), LValCss(ValNumber(g)), loc),
+          LayoutDecl(LPropFlexShrink(), LValCss(ValNumber(sh)), loc),
+          LayoutDecl(LPropFlexBasis(), LValCss(basis), loc),
+        ]
+      | _ -> void
+      }
+    };
+    diags.push(
+      CssDiagnostic(
+        InvalidValue(),
+        `Invalid flex shorthand '${trimmedVal}'`,
+        loc,
+        None(),
+        Some("flex"),
+      ),
+    );
+    return Array[]
+  };
+
+  LayoutProperty::parseAtomic(name.trim()) match {
+  | None() ->
+    diags.push(
+      CssDiagnostic(
+        UnknownProperty(),
+        `Unknown layout property '${name.trim()}'`,
+        loc,
+        None(),
+        Some(name.trim()),
+      ),
+    );
+    Array[]
+  | Some(prop) ->
+    parsed: ?LayoutValue = prop match {
+    | LPropGridTemplateColumns()
+    | LPropGridTemplateRows() ->
+      parseTrackList(trimmedVal)
+    | LPropGridTemplateAreas() -> parseGridAreasValue(trimmedVal)
+    | LPropGridAutoFlow() -> parseGridAutoFlowValue(trimmedVal)
+    | LPropGridColumn()
+    | LPropGridRow() ->
+      parseGridSpanValue(trimmedVal)
+    | LPropAspectRatio() -> parseAspectRatioValue(trimmedVal)
+    | LPropFlexGrow()
+    | LPropFlexShrink()
+    | LPropOrder() ->
+      parseSingleValue(trimmedVal).map(v ->
+        LValCss(coerceUnitlessZero(trimmedVal, v))
+      )
+    | _ -> parseSingleValue(trimmedVal).map(v -> LValCss(v))
+    };
+    parsed match {
+    | Some(v) -> Array[LayoutDecl(prop, v, loc)]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid value '${trimmedVal}' for layout property '${prop}'`,
+          loc,
+          None(),
+          Some(prop.cssName()),
+        ),
+      );
+      Array[]
+    }
+  }
+}
+
+private mutable class LayoutParserState(
+  chars: Array<Char>,
+  sourceName: String,
+  scope: ?String,
+  mutable pos: Int = 0,
+  mutable line: Int = 1,
+  mutable col: Int = 1,
+  mutable nextRuleSeq: Int = 1,
+  rules: mutable Vector<LayoutRule> = mutable Vector[],
+  diags: mutable Vector<CssDiagnostic> = mutable Vector[],
+) {
+  readonly fun eof(): Bool {
+    this.pos >= this.chars.size()
+  }
+
+  readonly fun loc(): SourceLoc {
+    SourceLoc(this.line, this.col, this.sourceName)
+  }
+
+  mutable fun advance(): Char {
+    c = this.chars[this.pos];
+    this.!pos = this.pos + 1;
+    if (c == '\n') {
+      this.!line = this.line + 1;
+      this.!col = 1
+    } else {
+      this.!col = this.col + 1
+    };
+    c
+  }
+
+  mutable fun skipWsAndComments(): void {
+    while (!this.eof()) {
+      c = this.chars[this.pos];
+      if (isSpace(c)) {
+        _ = this.advance()
+      } else if (
+        c == '/' &&
+        this.pos + 1 < this.chars.size() &&
+        this.chars[this.pos + 1] == '*'
+      ) {
+        _ = this.advance();
+        _ = this.advance();
+        while (!this.eof()) {
+          if (
+            this.chars[this.pos] == '*' &&
+            this.pos + 1 < this.chars.size() &&
+            this.chars[this.pos + 1] == '/'
+          ) {
+            _ = this.advance();
+            _ = this.advance();
+            break void
+          };
+          _ = this.advance()
+        }
+      } else {
+        break void
+      }
+    }
+  }
+
+  mutable fun readUntil(stop1: Char, stop2: Char = '\0'): String {
+    out = mutable Vector<Char>[];
+    inQuote: ?Char = None();
+    while (!this.eof()) {
+      c = this.chars[this.pos];
+      inQuote match {
+      | Some(q) ->
+        out.push(this.advance());
+        if (c == q) !inQuote = None()
+      | None() ->
+        if (c == '"' || c == '\'') {
+          !inQuote = Some(c);
+          out.push(this.advance())
+        } else if (c == stop1 || (stop2 != '\0' && c == stop2)) {
+          break void
+        } else {
+          out.push(this.advance())
+        }
+      }
+    };
+    String::fromChars(out.toArray())
+  }
+
+  mutable fun parseBlockItems(
+    layer: CssLayer,
+    query: QueryCondition,
+    stopAtClosingBrace: Bool,
+  ): void {
+    loop {
+      this.skipWsAndComments();
+      if (this.eof()) break void;
+      if (stopAtClosingBrace && this.chars[this.pos] == '}') {
+        _ = this.advance();
+        break void
+      };
+      itemLoc = this.loc();
+      if (this.chars[this.pos] == '@') {
+        _ = this.advance();
+        header = this.readUntil('{', ';').trim();
+        if (this.eof()) {
+          this.diags.push(
+            CssDiagnostic(
+              SyntaxError(),
+              `Unexpected end of input in '@${header}'`,
+              itemLoc,
+            ),
+          );
+          break void
+        };
+        delim = this.advance();
+        if (delim == ';') continue;
+        hChars = header.chars().collect(Array);
+        sp = 0;
+        while (sp < hChars.size() && !isSpace(hChars[sp])) !sp = sp + 1;
+        atName = String::fromChars(hChars.slice(0, sp)).lowercase();
+        atArg = String::fromChars(hChars.slice(sp, hChars.size())).trim();
+        if (atName == "layer") {
+          CssLayer::parse(atArg) match {
+          | Some(nextLayer) -> this.parseBlockItems(nextLayer, query, true)
+          | None() ->
+            this.diags.push(
+              CssDiagnostic(
+                SyntaxError(),
+                `Unknown @layer '${atArg}' (expected defaults|theme|component|override)`,
+                itemLoc,
+              ),
+            );
+            this.parseBlockItems(layer, query, true)
+          }
+        } else if (atName == "container" || atName == "media") {
+          nextQ = parseQueryCondition(atArg, query, itemLoc, this.diags);
+          this.parseBlockItems(layer, nextQ, true)
+        } else {
+          this.diags.push(
+            CssDiagnostic(
+              UnsupportedSelector(),
+              `Unsupported at-rule '@${atName}' in LayoutSheet`,
+              itemLoc,
+            ),
+          );
+          this.parseBlockItems(layer, query, true)
+        }
+      } else {
+        selHeader = this.readUntil('{').trim();
+        if (this.eof()) {
+          if (!selHeader.isEmpty()) {
+            this.diags.push(
+              CssDiagnostic(
+                SyntaxError(),
+                `Expected '{' after selector '${selHeader}'`,
+                itemLoc,
+              ),
+            )
+          };
+          break void
+        };
+        _ = this.advance(); // consume '{'
+        decls = this.parseDeclarations();
+        for (sp in selHeader.split(",")) {
+          parseLocalSelector(sp, itemLoc, this.diags).each(sel -> {
+            if (sel.states.hasTransientState()) {
+              this.diags.push(
+                CssDiagnostic(
+                  ForbiddenTransientLayoutState(),
+                  `Transient interaction state '${
+                    sel.states
+                  }' is forbidden in LayoutSheet selector '${sel}'`,
+                  itemLoc,
+                  None(),
+                  None(),
+                  Some(
+                    "Hover/focus/active layout changes cause layout shift; use transform, outline, or box-shadow in StyleSheet instead.",
+                  ),
+                ),
+              )
+            } else {
+              seq = this.nextRuleSeq;
+              this.!nextRuleSeq = seq + 1;
+              prefix = if (this.sourceName.isEmpty()) "layout" else {
+                this.sourceName
+              };
+              ruleId = `${prefix}#${seq}`;
+              this.rules.push(
+                LayoutRule{
+                  id => ruleId,
+                  scope => this.scope,
+                  layer,
+                  selector => sel,
+                  query,
+                  declarations => decls,
+                  loc => itemLoc,
+                },
+              )
+            }
+          })
+        }
+      }
+    }
+  }
+
+  mutable fun parseDeclarations(): Array<LayoutDecl> {
+    out = mutable Vector<LayoutDecl>[];
+    seen = mutable Map<LayoutProperty, SourceLoc>[];
+    loop {
+      this.skipWsAndComments();
+      if (this.eof()) break void;
+      if (this.chars[this.pos] == '}') {
+        _ = this.advance();
+        break void
+      };
+      dLoc = this.loc();
+      name = this.readUntil(':', '}').trim();
+      if (this.eof()) break void;
+      if (this.chars[this.pos] == '}') {
+        _ = this.advance();
+        if (!name.isEmpty()) {
+          this.diags.push(
+            CssDiagnostic(
+              SyntaxError(),
+              `Missing ':' in layout declaration '${name}'`,
+              dLoc,
+            ),
+          )
+        };
+        break void
+      };
+      _ = this.advance(); // consume ':'
+      rawVal = this.readUntil(';', '}').trim();
+      if (!this.eof() && this.chars[this.pos] == ';') {
+        _ = this.advance()
+      };
+      expanded = desugarLayoutDeclaration(name, rawVal, dLoc, this.diags);
+      for (d in expanded) {
+        seen.maybeGet(d.property) match {
+        | Some(prevLoc) ->
+          this.diags.push(
+            CssDiagnostic(
+              DuplicatePropertyInRule(),
+              `Layout property '${
+                d.property
+              }' declared more than once in the same rule`,
+              d.loc,
+              Some(prevLoc),
+              Some(d.property.cssName()),
+              Some(
+                "Remove the duplicate declaration or split overrides into a higher @layer.",
+              ),
+            ),
+          )
+        | None() ->
+          seen.set(d.property, d.loc);
+          out.push(d)
+        }
+      }
+    };
+    out.toArray()
+  }
+}
+
+// Parses a deterministic RCss layout sheet into typed `LayoutRule`s + diagnostics.
+fun parseLayoutSheet(
+  source: String,
+  sourceName: String = "layout.rlayout",
+  scope: ?String = None(),
+  defaultLayer: CssLayer = LayerComponent(),
+): LayoutParseResult {
+  st = mutable LayoutParserState(
+    source.chars().collect(Array),
+    sourceName,
+    scope,
+  );
+  st.parseBlockItems(defaultLayer, QueryCondition::always, false);
+  LayoutParseResult(st.rules.toArray(), st.diags.toArray())
+}
+
+// ---- Typed Skip Builder API for Layout Rules ----
+
+fun layoutRule{
+  id: String,
+  scope: ?String = None(),
+  layer: CssLayer = LayerComponent(),
+  tag: ?String = None(),
+  classes: Array<String> = Array[],
+  attrs: Array<AttrMatch> = Array[],
+  part: ?String = None(),
+  states: StateMask = StateMask::none,
+  query: QueryCondition = QueryCondition::always,
+  declarations: Array<LayoutDecl> = Array[],
+  loc: SourceLoc = SourceLoc(),
+}: LayoutRule {
+  LayoutRule{
+    id,
+    scope,
+    layer,
+    selector => LocalSelector{
+      tag,
+      classes => classes.sorted(),
+      attrs => attrs.sorted(),
+      part,
+      states,
+    },
+    query,
+    declarations,
+    loc,
+  }
+}
+
+fun ldecl(
+  property: LayoutProperty,
+  value: LayoutValue,
+  loc: SourceLoc = SourceLoc(),
+): LayoutDecl {
+  LayoutDecl(property, value, loc)
+}
+
+fun fr(v: Float): TrackSize {
+  TrackFr(v)
+}
+
+fun trackPx(v: Float): TrackSize {
+  TrackLength(ValLength(v, UnitPx()))
+}
+
+fun minmax(lo: TrackSize, hi: TrackSize): TrackSize {
+  TrackMinMax(lo, hi)
+}
+
+fun repeat(count: Int, tracks: Array<TrackSize>): TrackSize {
+  TrackRepeat(count, tracks)
+}
+
+fun gridSpan(
+  start: ?Int = None(),
+  end: ?Int = None(),
+  span: ?Int = None(),
+): LayoutValue {
+  LValGridSpan(GridLineSpan(start, end, span))
+}
+
+module end;

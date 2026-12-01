@@ -1,0 +1,473 @@
+module alias T = SKTest;
+
+module RCssTest;
+
+// Tests for the dedicated deterministic Layout Sheet (`LayoutTypes.sk`,
+// `LayoutParser.sk`, `LayoutEngine.sk`):
+// - Strict cross-domain rejection (style props, z-index, position/float,
+//   transient :hover/:focus/:focus-visible/:active states)
+// - Flex, Wrap, Grid (fr/minmax/repeat/areas/spans), Stack (stack-layer,
+//   inset), Scroll/overflow, aspect-ratio, @container queries
+// - Attached StyleEngine + LayoutEngine sharing tokens/nodes/states, proving
+//   0 SKStore layout wakeups on hover/focus + cross-sheet padding conflict guard
+// - vw/vh/em/rem resolution, post-var() TypeMismatch, and explain() provenance
+
+@test
+fun layoutParserRejectsStylePropsZIndexLegacyPositionAndTransientStates(): void {
+  badCss = `
+    .card {
+      color: #fff;
+      background-color: #000;
+      font-size: 16px;
+      outline: 2px solid blue;
+      z-index: 999;
+      position: absolute;
+      float: left;
+      width: 100px !important;
+      gap: 8px;
+      row-gap: 12px;
+    }
+    .btn:hover { padding: 16px; }
+    .btn:focus-visible { margin: 4px; }
+    .btn:active { width: 120px; }
+    .a .b { width: 50px; }
+  `;
+  res = RCss.parseLayoutSheet(badCss, "bad.rlayout");
+  T.expectTrue(!res.isOk(), "bad layout sheet must report diagnostics");
+
+  codes = res.diagnostics.map(d -> d.code);
+  hasCode = (target: RCss.DiagnosticCode) -> codes.any(c -> c == target);
+
+  T.expectTrue(
+    hasCode(RCss.ForbiddenStyleProperty()),
+    "must reject style/paint/typography properties",
+  );
+  T.expectTrue(
+    hasCode(RCss.ForbiddenZIndex()),
+    "must reject z-index in LayoutSheet",
+  );
+  T.expectTrue(
+    hasCode(RCss.ForbiddenLayoutProperty()),
+    "must reject legacy position/float in LayoutSheet",
+  );
+  T.expectTrue(
+    hasCode(RCss.ForbiddenImportant()),
+    "must reject !important in LayoutSheet",
+  );
+  T.expectTrue(
+    hasCode(RCss.DuplicatePropertyInRule()),
+    "must reject overlapping gap + row-gap in same rule",
+  );
+  T.expectTrue(
+    hasCode(RCss.UnsupportedSelector()),
+    "must reject descendant combinator in LayoutSheet",
+  );
+  transientCount = codes
+    .filter(c -> c is RCss.ForbiddenTransientLayoutState _)
+    .size();
+  T.expectEq(transientCount, 3)
+}
+
+@test
+fun layoutSheetParsesFlexGridStackScrollAspectRatioAndContainerQueries(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.LayoutEngine::create(ctx, "lay-grid-flex");
+  eng.setRootToken(ctx, "--sidebar-w", RCss.px(240.0));
+  eng.setRootToken(ctx, "--space", RCss.px(16.0));
+  eng.setContainer(
+    ctx,
+    "root",
+    RCss.ContainerMetrics{width => 600.0, height => 800.0},
+  );
+
+  layoutCss = `
+    @layer component {
+      .shell {
+        layout: grid;
+        grid-template-columns: 1fr;
+        grid-template-areas: "hdr" "main";
+        gap: 8px var(--space);
+        padding: 12px 20px;
+      }
+      .main-cell {
+        grid-column: 1 / span 2;
+        grid-row: 2;
+        grid-area: main;
+        overflow: hidden auto;
+      }
+      .toolbar {
+        layout: flex;
+        flex-direction: row;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .grow-slot {
+        flex: 2 0 auto;
+        order: 1;
+      }
+      .modal-host {
+        layout: stack;
+        stack-layer: modal;
+        stack-fit: expand;
+        inset: 0;
+      }
+      .video-box {
+        aspect-ratio: 16 / 9;
+        width: 100%;
+      }
+    }
+    @container (min-width: 900px) {
+      @layer override {
+        .shell {
+          grid-template-columns: var(--sidebar-w) minmax(300px, 1fr) repeat(2, 1fr);
+          grid-template-areas: "hdr hdr hdr hdr" "nav main main aside";
+        }
+      }
+    }
+  `;
+  diags = eng.addLayoutSheet(ctx, layoutCss, "app.rlayout");
+  T.expectTrue(
+    diags.isEmpty(),
+    `LayoutSheet should parse cleanly: ${diags
+      .map(d -> d.toString())
+      .join("; ")}`,
+  );
+
+  eng.setNode(ctx, RCss.StyledNode{id => "sh", classes => Array["shell"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "mc", classes => Array["main-cell"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "tb", classes => Array["toolbar"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "gs", classes => Array["grow-slot"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "mh", classes => Array["modal-host"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "vb", classes => Array["video-box"]});
+  ctx.update();
+
+  // Narrow viewport (< 900px): 1fr column, gap 8px / 16px, padding 12/20.
+  sh1 = eng.unsafeLayout(ctx, "sh");
+  T.expectEq(
+    sh1.get(RCss.LPropLayout()),
+    Some(RCss.LValCss(RCss.ValKeyword("grid"))),
+  );
+  T.expectEq(
+    sh1.get(RCss.LPropGridTemplateColumns()),
+    Some(RCss.LValTracks(Array[RCss.TrackFr(1.0)])),
+  );
+  T.expectEq(sh1.get(RCss.LPropRowGap()), Some(RCss.LValCss(RCss.px(8.0))));
+  T.expectEq(sh1.get(RCss.LPropColumnGap()), Some(RCss.LValCss(RCss.px(16.0))));
+  T.expectEq(
+    sh1.get(RCss.LPropPaddingTop()),
+    Some(RCss.LValCss(RCss.px(12.0))),
+  );
+  T.expectEq(
+    sh1.get(RCss.LPropPaddingRight()),
+    Some(RCss.LValCss(RCss.px(20.0))),
+  );
+
+  // Grid span + overflow.
+  mc = eng.unsafeLayout(ctx, "mc");
+  T.expectEq(
+    mc.get(RCss.LPropGridColumn()),
+    Some(RCss.LValGridSpan(RCss.GridLineSpan(Some(1), None(), Some(2)))),
+  );
+  T.expectEq(
+    mc.get(RCss.LPropOverflowX()),
+    Some(RCss.LValCss(RCss.ValKeyword("hidden"))),
+  );
+  T.expectEq(
+    mc.get(RCss.LPropOverflowY()),
+    Some(RCss.LValCss(RCss.ValKeyword("auto"))),
+  );
+
+  // Flex shorthand `flex: 2 0 auto` + order.
+  gs = eng.unsafeLayout(ctx, "gs");
+  T.expectEq(
+    gs.get(RCss.LPropFlexGrow()),
+    Some(RCss.LValCss(RCss.ValNumber(2.0))),
+  );
+  T.expectEq(
+    gs.get(RCss.LPropFlexShrink()),
+    Some(RCss.LValCss(RCss.ValNumber(0.0))),
+  );
+  T.expectEq(
+    gs.get(RCss.LPropFlexBasis()),
+    Some(RCss.LValCss(RCss.ValKeyword("auto"))),
+  );
+  T.expectEq(
+    gs.get(RCss.LPropOrder()),
+    Some(RCss.LValCss(RCss.ValNumber(1.0))),
+  );
+
+  // Stack layer + fit + inset: 0 + aspect-ratio 16 / 9.
+  mh = eng.unsafeLayout(ctx, "mh");
+  T.expectEq(
+    mh.get(RCss.LPropStackLayer()),
+    Some(RCss.LValCss(RCss.ValKeyword("modal"))),
+  );
+  T.expectEq(
+    mh.get(RCss.LPropStackFit()),
+    Some(RCss.LValCss(RCss.ValKeyword("expand"))),
+  );
+  T.expectEq(mh.get(RCss.LPropTop()), Some(RCss.LValCss(RCss.px(0.0))));
+  T.expectEq(mh.get(RCss.LPropBottom()), Some(RCss.LValCss(RCss.px(0.0))));
+  T.expectEq(
+    eng.unsafeLayout(ctx, "vb").get(RCss.LPropAspectRatio()),
+    Some(RCss.LValRatio(16.0, 9.0)),
+  );
+
+  // Wide viewport (>= 900px): `@container` switches to 3-track grid resolving `var(--sidebar-w)`!
+  eng.setContainer(
+    ctx,
+    "root",
+    RCss.ContainerMetrics{width => 1200.0, height => 800.0},
+  );
+  ctx.update();
+  sh2 = eng.unsafeLayout(ctx, "sh");
+  T.expectEq(
+    sh2.get(RCss.LPropGridTemplateColumns()),
+    Some(
+      RCss.LValTracks(
+        Array[
+          RCss.TrackLength(RCss.px(240.0)),
+          RCss.TrackMinMax(RCss.TrackLength(RCss.px(300.0)), RCss.TrackFr(1.0)),
+          RCss.TrackRepeat(2, Array[RCss.TrackFr(1.0)]),
+        ],
+      ),
+    ),
+  );
+  T.expectEq(
+    sh2.get(RCss.LPropGridTemplateAreas()),
+    Some(
+      RCss.LValGridAreas(
+        Array[
+          Array["hdr", "hdr", "hdr", "hdr"],
+          Array["nav", "main", "main", "aside"],
+        ],
+      ),
+    ),
+  )
+}
+
+@test
+fun attachedStyleAndLayoutEnginesIsolateHoverAndDetectCrossSheetPaddingConflict(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  styleEng = RCss.StyleEngine::create(ctx, "shared-sty");
+  layoutEng = RCss.LayoutEngine::attachTo(ctx, styleEng, "shared-lay");
+
+  styleEng.setRootToken(ctx, "--space-md", RCss.px(16.0));
+  _ = styleEng.addStyleSheet(
+    ctx,
+    `
+      @layer theme {
+        .root { font-size: 20px; }
+      }
+      @layer component {
+        .row { background-color: #ffffff; }
+        .row:hover { background-color: #f1f5f9; }
+        .btn { padding: 8px 14px; background-color: #2563eb; }
+        .both-pad { padding-top: 10px; }
+      }
+    `,
+    "ui.rcss",
+  );
+  _ = layoutEng.addLayoutSheet(
+    ctx,
+    `
+      @layer component {
+        .row {
+          layout: flex;
+          gap: 1.5em;
+          width: 200px;
+        }
+        .row:selected {
+          width: 260px;
+        }
+        .page {
+          layout: flex;
+          flex-direction: column;
+          padding: var(--space-md);
+        }
+        .both-pad {
+          padding-top: 24px;
+        }
+      }
+    `,
+    "ui.rlayout",
+  );
+
+  styleEng.setNode(
+    ctx,
+    RCss.StyledNode{id => "root", classes => Array["root"]},
+  );
+  styleEng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "row",
+      classes => Array["row"],
+      parentId => Some("root"),
+    },
+  );
+  styleEng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "page",
+      classes => Array["page"],
+      parentId => Some("root"),
+    },
+  );
+  styleEng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "btn",
+      classes => Array["btn"],
+      parentId => Some("page"),
+    },
+  );
+  styleEng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "clash",
+      classes => Array["both-pad"],
+      parentId => Some("root"),
+    },
+  );
+
+  ctx.update();
+
+  // 1. Attached LayoutEngine inherits `font-size: 20px` from StyleEngine -> `gap: 1.5em` = 30px!
+  T.expectEq(
+    layoutEng.unsafeLayout(ctx, "row").get(RCss.LPropRowGap()),
+    Some(RCss.LValCss(RCss.px(30.0))),
+  );
+  T.expectEq(
+    layoutEng.unsafeLayout(ctx, "page").get(RCss.LPropPaddingTop()),
+    Some(RCss.LValCss(RCss.px(16.0))),
+  );
+
+  // 2. Hover + focus-visible updates StyleEngine PaintPlane with ZERO LayoutEngine changes!
+  t0 = ctx.getTick();
+  styleEng.setState(
+    ctx,
+    "row",
+    RCss.StateMask::hover.union(RCss.StateMask::focusVisible),
+  );
+  ctx.update();
+  T.expectEq(
+    styleEng.unsafePaintStyle(ctx, "row").get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(241, 245, 249, 255)),
+  );
+  layoutChangesOnHover = ctx
+    .unsafeGetEagerDir(layoutEng.layoutHdl.dirName)
+    .getChangesAfter(t0).i1;
+  T.expectEq(layoutChangesOnHover.size(), 0);
+
+  // 3. Semantic `:selected` DOES update LayoutEngine (`width: 260px`) for ONLY `"row"`!
+  t1 = ctx.getTick();
+  styleEng.setState(
+    ctx,
+    "row",
+    RCss.StateMask::hover.union(RCss.StateMask::selected),
+  );
+  ctx.update();
+  T.expectEq(
+    layoutEng.unsafeLayout(ctx, "row").get(RCss.LPropWidth()),
+    Some(RCss.LValCss(RCss.px(260.0))),
+  );
+  layoutChangesOnSelected = ctx
+    .unsafeGetEagerDir(layoutEng.layoutHdl.dirName)
+    .getChangesAfter(t1).i1;
+  T.expectEq(layoutChangesOnSelected.size(), 1);
+  T.expectTrue(layoutChangesOnSelected.contains(SKStore.SID("row")));
+
+  // 4. Cross-sheet padding conflict check (Rule 1-A):
+  //    `page` (padding only in LayoutSheet) & `btn` (only in StyleSheet) => 0 conflicts.
+  //    `clash` (padding-top in BOTH sheets) => PropertyConflict!
+  T.expectEq(layoutEng.checkCrossSheetPadding(ctx, styleEng, "page").size(), 0);
+  T.expectEq(layoutEng.checkCrossSheetPadding(ctx, styleEng, "btn").size(), 0);
+  clashDiags = layoutEng.checkCrossSheetPadding(ctx, styleEng, "clash");
+  T.expectEq(clashDiags.size(), 1);
+  T.expectEq(clashDiags[0].code, RCss.PropertyConflict())
+}
+
+@test
+fun layoutEngineViewportUnitsStrictTypingAndExplain(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.LayoutEngine::create(ctx, "lay-p4");
+  eng.setContainer(
+    ctx,
+    "root",
+    RCss.ContainerMetrics{width => 1000.0, height => 800.0},
+  );
+  eng.setRootToken(ctx, "--accent", RCss.rgba(37, 99, 235, 255));
+  eng.setRootToken(ctx, "--col-w", RCss.px(280.0));
+  eng.setRootToken(ctx, "--panel-w", RCss.varRef("--col-w"));
+
+  diags = eng.addLayoutSheet(
+    ctx,
+    `
+      @layer theme {
+        .panel { width: 200px; }
+      }
+      @layer component {
+        .vp {
+          width: 50vw;
+          height: calc(100vh - 80px);
+        }
+        .panel {
+          width: var(--panel-w);
+        }
+        .bad {
+          width: var(--accent);
+          grid-template-columns: var(--accent) 1fr;
+        }
+        .k1 { width: 100px; }
+        .k2 { width: 200px; }
+      }
+    `,
+    "vp.rlayout",
+  );
+  T.expectTrue(
+    diags.isEmpty(),
+    `LayoutSheet should parse cleanly: ${diags
+      .map(d -> d.toString())
+      .join("; ")}`,
+  );
+
+  eng.setNode(ctx, RCss.StyledNode{id => "vp", classes => Array["vp"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "p", classes => Array["panel"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "bad", classes => Array["bad"]});
+  eng.setNode(ctx, RCss.StyledNode{id => "conf", classes => Array["k1", "k2"]});
+  ctx.update();
+
+  // 1. vw/vh resolution at 1000x800: 50vw = 500px, calc(100vh - 80px) = 720px.
+  vp = eng.unsafeLayout(ctx, "vp");
+  T.expectEq(vp.get(RCss.LPropWidth()), Some(RCss.LValCss(RCss.px(500.0))));
+  T.expectEq(vp.get(RCss.LPropHeight()), Some(RCss.LValCss(RCss.px(720.0))));
+
+  // 2. Post-var() strict type checking rejects color in `width` & `grid-template-columns`.
+  badDiags = eng.unsafeDiagnostics(ctx, "bad");
+  T.expectEq(badDiags.filter(d -> d.code is RCss.TypeMismatch _).size(), 2);
+  T.expectTrue(
+    eng.unsafeLayout(ctx, "bad").get(RCss.LPropWidth()).isNone(),
+    "ill-typed width must not be committed",
+  );
+
+  // 3. `explain()` on `.panel` width: winner + overridden + 2-hop tokenChain.
+  exP = eng.explain(ctx, "p", RCss.LPropWidth());
+  T.expectEq(exP.source, "local");
+  T.expectEq(exP.finalValue, Some(RCss.LValCss(RCss.px(280.0))));
+  T.expectEq(exP.candidates.size(), 2);
+  T.expectEq(exP.candidates[0].status, "winner");
+  T.expectEq(exP.candidates[1].status, "overridden");
+  T.expectEq(exP.tokenChain.size(), 2);
+  T.expectEq(exP.tokenChain[0].i0, "--panel-w");
+  T.expectEq(exP.tokenChain[1].i0, "--col-w");
+
+  // 4. `explain()` on conflict reports `"conflict"` + both tied rules.
+  exC = eng.explain(ctx, "conf", RCss.LPropWidth());
+  T.expectEq(exC.source, "conflict");
+  T.expectEq(exC.winner, None());
+  T.expectEq(exC.candidates.size(), 2);
+  T.expectEq(exC.candidates[0].status, "conflict");
+  T.expectEq(exC.candidates[1].status, "conflict")
+}
+
+module end;

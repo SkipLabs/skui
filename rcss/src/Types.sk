@@ -22,6 +22,8 @@ base class DiagnosticCode uses Hashable, Equality, Show {
   | ForbiddenImportant()
   | ForbiddenZIndex()
   | ForbiddenLayoutProperty()
+  | ForbiddenStyleProperty()
+  | ForbiddenTransientLayoutState()
   | UnsupportedSelector()
   | DuplicatePropertyInRule()
   | PropertyConflict()
@@ -36,6 +38,8 @@ base class DiagnosticCode uses Hashable, Equality, Show {
   | ForbiddenImportant() -> "FORBIDDEN_IMPORTANT"
   | ForbiddenZIndex() -> "FORBIDDEN_Z_INDEX"
   | ForbiddenLayoutProperty() -> "FORBIDDEN_LAYOUT_PROPERTY"
+  | ForbiddenStyleProperty() -> "FORBIDDEN_STYLE_PROPERTY"
+  | ForbiddenTransientLayoutState() -> "FORBIDDEN_TRANSIENT_LAYOUT_STATE"
   | UnsupportedSelector() -> "UNSUPPORTED_SELECTOR"
   | DuplicatePropertyInRule() -> "DUPLICATE_PROPERTY_IN_RULE"
   | PropertyConflict() -> "PROPERTY_CONFLICT"
@@ -130,6 +134,17 @@ value class StateMask(bits: Int = 0) uses Hashable, Orderable, Show {
   const readOnly: StateMask = StateMask(128);
   const invalid: StateMask = StateMask(256);
   const disabled: StateMask = StateMask(512);
+  // Transient pointer/focus interaction states forbidden in LayoutSheets to
+  // guarantee zero layout shift and zero SKStore layout wakeups on hover/focus.
+  const transientBits: Int = 1 + 2 + 4 + 8;
+
+  fun hasTransientState(): Bool {
+    this.bits.and(static::transientBits) != 0
+  }
+
+  fun stripTransient(): StateMask {
+    StateMask(this.bits.and(static::transientBits.xor(-1)))
+  }
 
   fun union(other: StateMask): StateMask {
     StateMask(this.bits.or(other.bits))

@@ -1,0 +1,694 @@
+module RCss;
+
+// ============================================================================
+// RCss — Deterministic Layout Sheet Types (`LayoutTypes.sk`)
+//
+// Mirror of `Types.sk` strictly dedicated to structural layout & geometry:
+// - Accepts Flex, Wrap, Grid, Stack (with semantic `stack-layer`, never
+//   `z-index`), Scroll/overflow, dimensions, aspect-ratio, margin, and padding
+//   (shared with `StyleSheet` via cross-sheet conflict detection).
+// - Strictly rejects visual/paint/typography properties
+//   (`ForbiddenStyleProperty`), arbitrary `z-index` (`ForbiddenZIndex`),
+//   legacy `position`/`float`/`clear` (`ForbiddenLayoutProperty`), and
+//   transient hover/focus/active states (`ForbiddenTransientLayoutState`).
+// ============================================================================
+
+// One track definition inside `grid-template-columns` / `grid-template-rows`.
+// In `TrackRepeat(count, tracks)`: `count == -1` denotes `auto-fill`,
+// `count == -2` denotes `auto-fit`.
+base class TrackSize uses Hashable, Orderable, Show {
+  children =
+  | TrackLength(value: CssValue)
+  | TrackFr(fr: Float)
+  | TrackAuto()
+  | TrackMinContent()
+  | TrackMaxContent()
+  | TrackMinMax(minTrack: TrackSize, maxTrack: TrackSize)
+  | TrackRepeat(count: Int, tracks: Array<TrackSize>)
+
+  fun toString(): String
+  | TrackLength(v) -> v.toString()
+  | TrackFr(f) -> `${f}fr`
+  | TrackAuto() -> "auto"
+  | TrackMinContent() -> "min-content"
+  | TrackMaxContent() -> "max-content"
+  | TrackMinMax(lo, hi) -> `minmax(${lo}, ${hi})`
+  | TrackRepeat(cnt, ts) ->
+    cStr = if (cnt == -1) "auto-fill" else if (cnt == -2) "auto-fit" else {
+      `${cnt}`
+    };
+    `repeat(${cStr}, ${ts.map(t -> t.toString()).join(" ")})`
+}
+
+// Grid item placement along one axis (`grid-column` / `grid-row`):
+// e.g. `1 / 3`, `span 2`, `2 / span 3`, `auto`.
+class GridLineSpan(
+  start: ?Int = None(),
+  end: ?Int = None(),
+  span: ?Int = None(),
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    (this.start, this.end, this.span) match {
+    | (Some(s), Some(e), _) -> `${s} / ${e}`
+    | (Some(s), None(), Some(sp)) -> `${s} / span ${sp}`
+    | (Some(s), None(), None()) -> `${s}`
+    | (None(), None(), Some(sp)) -> `span ${sp}`
+    | _ -> "auto"
+    }
+  }
+}
+
+// Strongly-typed values carried by `LayoutDecl`s and `ResolvedLayoutSheet`.
+base class LayoutValue extends SKStore.File uses Hashable, Orderable, Show {
+  children =
+  | LValCss(value: CssValue)
+  | LValTracks(tracks: Array<TrackSize>)
+  | LValGridAreas(rows: Array<Array<String>>)
+  | LValGridSpan(span: GridLineSpan)
+  | LValRatio(width: Float, height: Float)
+
+  static fun baseType(obj: SKStore.File): LayoutValue {
+    obj match {
+    | x @ LayoutValue _ -> x
+    | _ -> invariant_violation("RCss: expected LayoutValue")
+    }
+  }
+
+  fun toString(): String
+  | LValCss(v) -> v.toString()
+  | LValTracks(ts) -> ts.map(t -> t.toString()).join(" ")
+  | LValGridAreas(rows) -> rows.map(r -> `"${r.join(" ")}"`).join(" ")
+  | LValGridSpan(sp) -> sp.toString()
+  | LValRatio(w, h) -> `${w} / ${h}`
+}
+
+// Strongly-typed atomic layout properties (shorthands desugared at parse time).
+base class LayoutProperty uses Hashable, Orderable, Show {
+  children =
+  | LCustomToken(name: String)
+
+  // ---- Container mode ----
+  | LPropLayout()
+
+  // ---- Flex & Wrap ----
+  | LPropFlexDirection()
+  | LPropFlexWrap()
+  | LPropJustifyContent()
+  | LPropAlignItems()
+  | LPropAlignContent()
+  | LPropAlignSelf()
+  | LPropRowGap()
+  | LPropColumnGap()
+  | LPropFlexGrow()
+  | LPropFlexShrink()
+  | LPropFlexBasis()
+  | LPropOrder()
+
+  // ---- Grid ----
+  | LPropGridTemplateColumns()
+  | LPropGridTemplateRows()
+  | LPropGridTemplateAreas()
+  | LPropGridAutoFlow()
+  | LPropGridColumn()
+  | LPropGridRow()
+  | LPropGridArea()
+
+  // ---- Stack & local anchors (replaces arbitrary `z-index` / `position`) ----
+  | LPropStackLayer()
+  | LPropStackFit()
+  | LPropTop()
+  | LPropRight()
+  | LPropBottom()
+  | LPropLeft()
+
+  // ---- Dimensions, aspect-ratio, spacing, overflow ----
+  | LPropWidth()
+  | LPropHeight()
+  | LPropMinWidth()
+  | LPropMaxWidth()
+  | LPropMinHeight()
+  | LPropMaxHeight()
+  | LPropAspectRatio()
+  | LPropMarginTop()
+  | LPropMarginRight()
+  | LPropMarginBottom()
+  | LPropMarginLeft()
+  | LPropPaddingTop()
+  | LPropPaddingRight()
+  | LPropPaddingBottom()
+  | LPropPaddingLeft()
+  | LPropOverflowX()
+  | LPropOverflowY()
+
+  fun isToken(): Bool {
+    this is LCustomToken _
+  }
+
+  // Maps shared `padding-*` layout properties to their `CssProperty` twin
+  // for cross-sheet `StyleEngine` vs `LayoutEngine` conflict detection.
+  fun asSharedPaddingCssProp(): ?CssProperty {
+    this match {
+    | LPropPaddingTop() -> Some(PropPaddingTop())
+    | LPropPaddingRight() -> Some(PropPaddingRight())
+    | LPropPaddingBottom() -> Some(PropPaddingBottom())
+    | LPropPaddingLeft() -> Some(PropPaddingLeft())
+    | _ -> None()
+    }
+  }
+
+  fun cssName(): String
+  | LCustomToken(n) -> n
+  | LPropLayout() -> "layout"
+  | LPropFlexDirection() -> "flex-direction"
+  | LPropFlexWrap() -> "flex-wrap"
+  | LPropJustifyContent() -> "justify-content"
+  | LPropAlignItems() -> "align-items"
+  | LPropAlignContent() -> "align-content"
+  | LPropAlignSelf() -> "align-self"
+  | LPropRowGap() -> "row-gap"
+  | LPropColumnGap() -> "column-gap"
+  | LPropFlexGrow() -> "flex-grow"
+  | LPropFlexShrink() -> "flex-shrink"
+  | LPropFlexBasis() -> "flex-basis"
+  | LPropOrder() -> "order"
+  | LPropGridTemplateColumns() -> "grid-template-columns"
+  | LPropGridTemplateRows() -> "grid-template-rows"
+  | LPropGridTemplateAreas() -> "grid-template-areas"
+  | LPropGridAutoFlow() -> "grid-auto-flow"
+  | LPropGridColumn() -> "grid-column"
+  | LPropGridRow() -> "grid-row"
+  | LPropGridArea() -> "grid-area"
+  | LPropStackLayer() -> "stack-layer"
+  | LPropStackFit() -> "stack-fit"
+  | LPropTop() -> "top"
+  | LPropRight() -> "right"
+  | LPropBottom() -> "bottom"
+  | LPropLeft() -> "left"
+  | LPropWidth() -> "width"
+  | LPropHeight() -> "height"
+  | LPropMinWidth() -> "min-width"
+  | LPropMaxWidth() -> "max-width"
+  | LPropMinHeight() -> "min-height"
+  | LPropMaxHeight() -> "max-height"
+  | LPropAspectRatio() -> "aspect-ratio"
+  | LPropMarginTop() -> "margin-top"
+  | LPropMarginRight() -> "margin-right"
+  | LPropMarginBottom() -> "margin-bottom"
+  | LPropMarginLeft() -> "margin-left"
+  | LPropPaddingTop() -> "padding-top"
+  | LPropPaddingRight() -> "padding-right"
+  | LPropPaddingBottom() -> "padding-bottom"
+  | LPropPaddingLeft() -> "padding-left"
+  | LPropOverflowX() -> "overflow-x"
+  | LPropOverflowY() -> "overflow-y"
+
+  fun toString(): String {
+    this.cssName()
+  }
+
+  // Returns true for pure visual/paint/typography properties that belong
+  // strictly in `StyleSheet` and are rejected in `LayoutSheet`.
+  static fun isForbiddenStyleProperty(name: String): Bool {
+    n = name.trim().lowercase();
+    if (CssProperty::parseAtomic(n).isSome()) {
+      // `padding-*` is allowed in both sheets (with cross-sheet conflict check).
+      return !n.startsWith("padding-")
+    };
+    n == "border" ||
+      n == "border-width" ||
+      n == "border-color" ||
+      n == "border-style" ||
+      n == "border-radius" ||
+      n == "outline" ||
+      n == "font"
+  }
+
+  // Legacy CSS positioning properties forbidden in RCss layouts (use
+  // `layout: stack` + `stack-layer` + local `inset`/`top`/`right`/`bottom`/`left`).
+  static fun isForbiddenLegacyProperty(name: String): Bool {
+    name.trim().lowercase() match {
+    | "position" | "float" | "clear" -> true
+    | _ -> false
+    }
+  }
+
+  static fun parseAtomic(name: String): ?LayoutProperty {
+    if (name.startsWith("--") && name.length() > 2) {
+      return Some(LCustomToken(name))
+    };
+    name.lowercase() match {
+    | "layout" | "display" -> Some(LPropLayout())
+    | "flex-direction" -> Some(LPropFlexDirection())
+    | "flex-wrap" -> Some(LPropFlexWrap())
+    | "justify-content" -> Some(LPropJustifyContent())
+    | "align-items" -> Some(LPropAlignItems())
+    | "align-content" -> Some(LPropAlignContent())
+    | "align-self" -> Some(LPropAlignSelf())
+    | "row-gap" -> Some(LPropRowGap())
+    | "column-gap" -> Some(LPropColumnGap())
+    | "flex-grow" -> Some(LPropFlexGrow())
+    | "flex-shrink" -> Some(LPropFlexShrink())
+    | "flex-basis" -> Some(LPropFlexBasis())
+    | "order" -> Some(LPropOrder())
+    | "grid-template-columns" -> Some(LPropGridTemplateColumns())
+    | "grid-template-rows" -> Some(LPropGridTemplateRows())
+    | "grid-template-areas" -> Some(LPropGridTemplateAreas())
+    | "grid-auto-flow" -> Some(LPropGridAutoFlow())
+    | "grid-column" -> Some(LPropGridColumn())
+    | "grid-row" -> Some(LPropGridRow())
+    | "grid-area" -> Some(LPropGridArea())
+    | "stack-layer" -> Some(LPropStackLayer())
+    | "stack-fit" -> Some(LPropStackFit())
+    | "top" -> Some(LPropTop())
+    | "right" -> Some(LPropRight())
+    | "bottom" -> Some(LPropBottom())
+    | "left" -> Some(LPropLeft())
+    | "width" -> Some(LPropWidth())
+    | "height" -> Some(LPropHeight())
+    | "min-width" -> Some(LPropMinWidth())
+    | "max-width" -> Some(LPropMaxWidth())
+    | "min-height" -> Some(LPropMinHeight())
+    | "max-height" -> Some(LPropMaxHeight())
+    | "aspect-ratio" -> Some(LPropAspectRatio())
+    | "margin-top" -> Some(LPropMarginTop())
+    | "margin-right" -> Some(LPropMarginRight())
+    | "margin-bottom" -> Some(LPropMarginBottom())
+    | "margin-left" -> Some(LPropMarginLeft())
+    | "padding-top" -> Some(LPropPaddingTop())
+    | "padding-right" -> Some(LPropPaddingRight())
+    | "padding-bottom" -> Some(LPropPaddingBottom())
+    | "padding-left" -> Some(LPropPaddingLeft())
+    | "overflow-x" -> Some(LPropOverflowX())
+    | "overflow-y" -> Some(LPropOverflowY())
+    | _ -> None()
+    }
+  }
+
+  fun expectedValueKind(): String {
+    this match {
+    | LCustomToken _ -> "any value"
+    | LPropLayout() -> "'flex', 'wrap', 'grid', 'stack', 'scroll', or 'none'"
+    | LPropFlexDirection() ->
+      "'row', 'row-reverse', 'column', or 'column-reverse'"
+    | LPropFlexWrap() -> "'nowrap', 'wrap', or 'wrap-reverse'"
+    | LPropJustifyContent() ->
+      "'start', 'center', 'end', 'space-between', 'space-around', or 'space-evenly'"
+    | LPropAlignItems() -> "'start', 'center', 'end', 'stretch', or 'baseline'"
+    | LPropAlignContent() ->
+      "'start', 'center', 'end', 'stretch', 'space-between', 'space-around', or 'space-evenly'"
+    | LPropAlignSelf() ->
+      "'auto', 'start', 'center', 'end', 'stretch', or 'baseline'"
+    | LPropRowGap()
+    | LPropColumnGap() ->
+      "length"
+    | LPropFlexGrow()
+    | LPropFlexShrink()
+    | LPropOrder() ->
+      "number"
+    | LPropFlexBasis() -> "length or 'auto'"
+    | LPropGridTemplateColumns()
+    | LPropGridTemplateRows() ->
+      "grid track list or 'none'"
+    | LPropGridTemplateAreas() -> "grid area rows or 'none'"
+    | LPropGridAutoFlow() -> "'row', 'column', 'row dense', or 'column dense'"
+    | LPropGridColumn()
+    | LPropGridRow() ->
+      "grid line/span or 'auto'"
+    | LPropGridArea() -> "grid area name or 'auto'"
+    | LPropStackLayer() ->
+      "'content', 'sticky', 'overlay', 'modal', or 'tooltip'"
+    | LPropStackFit() -> "'loose', 'expand', or 'passthrough'"
+    | LPropTop()
+    | LPropRight()
+    | LPropBottom()
+    | LPropLeft() ->
+      "length or 'auto'"
+    | LPropWidth()
+    | LPropHeight() ->
+      "length, 'auto', 'min-content', 'max-content', or 'fit-content'"
+    | LPropMinWidth()
+    | LPropMinHeight() ->
+      "length, 'auto', 'min-content', or 'max-content'"
+    | LPropMaxWidth()
+    | LPropMaxHeight() ->
+      "length, 'none', 'min-content', or 'max-content'"
+    | LPropAspectRatio() -> "ratio (W / H), number, or 'auto'"
+    | LPropMarginTop()
+    | LPropMarginRight()
+    | LPropMarginBottom()
+    | LPropMarginLeft() ->
+      "length or 'auto'"
+    | LPropPaddingTop()
+    | LPropPaddingRight()
+    | LPropPaddingBottom()
+    | LPropPaddingLeft() ->
+      "length"
+    | LPropOverflowX()
+    | LPropOverflowY() ->
+      "'visible', 'clip', 'hidden', 'scroll', or 'auto'"
+    }
+  }
+
+  // Strict post-`var()` type validation for resolved `LayoutValue`s.
+  fun acceptsResolvedValue(val: LayoutValue): Bool {
+    val match {
+    | LValCss(ValInherit())
+    | LValCss(ValInitial()) ->
+      return true
+    | _ -> void
+    };
+    this match {
+    | LCustomToken _ -> true
+    | LPropLayout() ->
+      val match {
+      | LValCss(ValKeyword("flex"))
+      | LValCss(ValKeyword("wrap"))
+      | LValCss(ValKeyword("grid"))
+      | LValCss(ValKeyword("stack"))
+      | LValCss(ValKeyword("scroll"))
+      | LValCss(ValKeyword("none")) ->
+        true
+      | _ -> false
+      }
+    | LPropFlexDirection() ->
+      val match {
+      | LValCss(ValKeyword("row"))
+      | LValCss(ValKeyword("row-reverse"))
+      | LValCss(ValKeyword("column"))
+      | LValCss(ValKeyword("column-reverse")) ->
+        true
+      | _ -> false
+      }
+    | LPropFlexWrap() ->
+      val match {
+      | LValCss(ValKeyword("nowrap"))
+      | LValCss(ValKeyword("wrap"))
+      | LValCss(ValKeyword("wrap-reverse")) ->
+        true
+      | _ -> false
+      }
+    | LPropJustifyContent() ->
+      val match {
+      | LValCss(ValKeyword("start"))
+      | LValCss(ValKeyword("flex-start"))
+      | LValCss(ValKeyword("center"))
+      | LValCss(ValKeyword("end"))
+      | LValCss(ValKeyword("flex-end"))
+      | LValCss(ValKeyword("space-between"))
+      | LValCss(ValKeyword("space-around"))
+      | LValCss(ValKeyword("space-evenly")) ->
+        true
+      | _ -> false
+      }
+    | LPropAlignItems() ->
+      val match {
+      | LValCss(ValKeyword("start"))
+      | LValCss(ValKeyword("flex-start"))
+      | LValCss(ValKeyword("center"))
+      | LValCss(ValKeyword("end"))
+      | LValCss(ValKeyword("flex-end"))
+      | LValCss(ValKeyword("stretch"))
+      | LValCss(ValKeyword("baseline")) ->
+        true
+      | _ -> false
+      }
+    | LPropAlignContent() ->
+      val match {
+      | LValCss(ValKeyword("start"))
+      | LValCss(ValKeyword("flex-start"))
+      | LValCss(ValKeyword("center"))
+      | LValCss(ValKeyword("end"))
+      | LValCss(ValKeyword("flex-end"))
+      | LValCss(ValKeyword("stretch"))
+      | LValCss(ValKeyword("space-between"))
+      | LValCss(ValKeyword("space-around"))
+      | LValCss(ValKeyword("space-evenly")) ->
+        true
+      | _ -> false
+      }
+    | LPropAlignSelf() ->
+      val match {
+      | LValCss(ValKeyword("auto"))
+      | LValCss(ValKeyword("start"))
+      | LValCss(ValKeyword("flex-start"))
+      | LValCss(ValKeyword("center"))
+      | LValCss(ValKeyword("end"))
+      | LValCss(ValKeyword("flex-end"))
+      | LValCss(ValKeyword("stretch"))
+      | LValCss(ValKeyword("baseline")) ->
+        true
+      | _ -> false
+      }
+    | LPropRowGap()
+    | LPropColumnGap()
+    | LPropPaddingTop()
+    | LPropPaddingRight()
+    | LPropPaddingBottom()
+    | LPropPaddingLeft() ->
+      val match {
+      | LValCss(ValLength _)
+      | LValCss(ValCalc _) ->
+        true
+      | _ -> false
+      }
+    | LPropFlexGrow()
+    | LPropFlexShrink()
+    | LPropOrder() ->
+      val match {
+      | LValCss(ValNumber _) -> true
+      | _ -> false
+      }
+    | LPropFlexBasis()
+    | LPropTop()
+    | LPropRight()
+    | LPropBottom()
+    | LPropLeft()
+    | LPropMarginTop()
+    | LPropMarginRight()
+    | LPropMarginBottom()
+    | LPropMarginLeft() ->
+      val match {
+      | LValCss(ValLength _)
+      | LValCss(ValCalc _)
+      | LValCss(ValKeyword("auto")) ->
+        true
+      | _ -> false
+      }
+    | LPropWidth()
+    | LPropHeight() ->
+      val match {
+      | LValCss(ValLength _)
+      | LValCss(ValCalc _)
+      | LValCss(ValKeyword("auto"))
+      | LValCss(ValKeyword("min-content"))
+      | LValCss(ValKeyword("max-content"))
+      | LValCss(ValKeyword("fit-content")) ->
+        true
+      | _ -> false
+      }
+    | LPropMinWidth()
+    | LPropMinHeight() ->
+      val match {
+      | LValCss(ValLength _)
+      | LValCss(ValCalc _)
+      | LValCss(ValKeyword("auto"))
+      | LValCss(ValKeyword("min-content"))
+      | LValCss(ValKeyword("max-content")) ->
+        true
+      | _ -> false
+      }
+    | LPropMaxWidth()
+    | LPropMaxHeight() ->
+      val match {
+      | LValCss(ValLength _)
+      | LValCss(ValCalc _)
+      | LValCss(ValKeyword("none"))
+      | LValCss(ValKeyword("min-content"))
+      | LValCss(ValKeyword("max-content")) ->
+        true
+      | _ -> false
+      }
+    | LPropAspectRatio() ->
+      val match {
+      | LValRatio _
+      | LValCss(ValNumber _)
+      | LValCss(ValKeyword("auto")) ->
+        true
+      | _ -> false
+      }
+    | LPropGridTemplateColumns()
+    | LPropGridTemplateRows() ->
+      val match {
+      | LValTracks _
+      | LValCss(ValKeyword("none")) ->
+        true
+      | _ -> false
+      }
+    | LPropGridTemplateAreas() ->
+      val match {
+      | LValGridAreas _
+      | LValCss(ValKeyword("none")) ->
+        true
+      | _ -> false
+      }
+    | LPropGridAutoFlow() ->
+      val match {
+      | LValCss(ValKeyword("row"))
+      | LValCss(ValKeyword("column"))
+      | LValCss(ValKeyword("row dense"))
+      | LValCss(ValKeyword("column dense")) ->
+        true
+      | _ -> false
+      }
+    | LPropGridColumn()
+    | LPropGridRow() ->
+      val match {
+      | LValGridSpan _
+      | LValCss(ValKeyword("auto")) ->
+        true
+      | _ -> false
+      }
+    | LPropGridArea() ->
+      val match {
+      | LValCss(ValKeyword _)
+      | LValCss(ValString _) ->
+        true
+      | _ -> false
+      }
+    | LPropStackLayer() ->
+      val match {
+      | LValCss(ValKeyword("content"))
+      | LValCss(ValKeyword("sticky"))
+      | LValCss(ValKeyword("overlay"))
+      | LValCss(ValKeyword("modal"))
+      | LValCss(ValKeyword("tooltip")) ->
+        true
+      | _ -> false
+      }
+    | LPropStackFit() ->
+      val match {
+      | LValCss(ValKeyword("loose"))
+      | LValCss(ValKeyword("expand"))
+      | LValCss(ValKeyword("passthrough")) ->
+        true
+      | _ -> false
+      }
+    | LPropOverflowX()
+    | LPropOverflowY() ->
+      val match {
+      | LValCss(ValKeyword("visible"))
+      | LValCss(ValKeyword("clip"))
+      | LValCss(ValKeyword("hidden"))
+      | LValCss(ValKeyword("scroll"))
+      | LValCss(ValKeyword("auto")) ->
+        true
+      | _ -> false
+      }
+    }
+  }
+}
+
+// One atomic declaration inside a layout rule.
+class LayoutDecl(
+  property: LayoutProperty,
+  value: LayoutValue,
+  loc: SourceLoc = SourceLoc(),
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    `${this.property}: ${this.value};`
+  }
+}
+
+// One deterministic layout rule stored under a stable `RuleId` in SKStore.
+class LayoutRule{
+  id: String,
+  scope: ?String = None(),
+  layer: CssLayer = LayerComponent(),
+  selector: LocalSelector = LocalSelector{},
+  query: QueryCondition = QueryCondition::always,
+  declarations: Array<LayoutDecl> = Array[],
+  loc: SourceLoc = SourceLoc(),
+} extends SKStore.File uses Hashable, Equality {
+  fun effectiveLayer(): CssLayer {
+    if (this.selector.states.isEmpty()) this.layer else this.layer.withState()
+  }
+
+  fun precedence(): (Int, Int, Int, Int, Int, Int) {
+    layerRank = this.effectiveLayer().rank();
+    scopeRank = if (this.scope.isSome()) 1 else 0;
+    (specClass, specTag) = this.selector.specificity();
+    (stateCount, stateBits) = this.selector.states.precedence();
+    (layerRank, scopeRank, specClass, specTag, stateCount, stateBits)
+  }
+}
+
+class LayoutParseResult(
+  rules: Array<LayoutRule>,
+  diagnostics: Array<CssDiagnostic>,
+) {
+  fun isOk(): Bool {
+    this.diagnostics.isEmpty()
+  }
+}
+
+class ResolvedLayout(
+  values: Map<LayoutProperty, LayoutValue>,
+  diagnostics: Array<CssDiagnostic> = Array[],
+) extends SKStore.File uses Equality {
+  const empty: ResolvedLayout = ResolvedLayout(Map[], Array[]);
+
+  fun get(prop: LayoutProperty): ?LayoutValue {
+    this.values.maybeGet(prop)
+  }
+
+  fun isOk(): Bool {
+    this.diagnostics.isEmpty()
+  }
+}
+
+// Provenance entry for `LayoutEngine.explain(ctx, nodeId, prop)`.
+class ExplainedLayoutCandidate(
+  ruleId: String,
+  selector: String,
+  layer: CssLayer,
+  precedence: (Int, Int, Int, Int, Int, Int),
+  rawValue: LayoutValue,
+  loc: SourceLoc,
+  status: String, // "winner" | "overridden" | "conflict"
+) uses Hashable, Equality, Show {
+  fun toString(): String {
+    `[${this.status}] ${this.ruleId} (${this.layer}) '${this.selector}' @ ${
+      this.loc
+    } => ${this.rawValue}`
+  }
+}
+
+class LayoutExplanation(
+  nodeId: String,
+  property: LayoutProperty,
+  finalValue: ?LayoutValue,
+  source: String, // "local" | "conflict" | "unset"
+  winner: ?ExplainedLayoutCandidate,
+  candidates: Array<ExplainedLayoutCandidate>,
+  tokenChain: Array<(String, ?CssValue)>,
+  diagnostics: Array<CssDiagnostic>,
+) uses Hashable, Equality, Show {
+  fun toString(): String {
+    lines = mutable Vector<String>[
+      `explainLayout(${this.nodeId}, ${this.property}) = ${
+        this.finalValue
+      } [source: ${this.source}]`,
+    ];
+    for (c in this.candidates) lines.push(`  ${c}`);
+    if (!this.tokenChain.isEmpty()) {
+      chainStr = this.tokenChain.map(p ->
+        `${p.i0} -> ${p.i1.map(v -> v.toString()).default("<unset>")}`
+      ).join(" ; ");
+      lines.push(`  tokens: ${chainStr}`)
+    };
+    for (d in this.diagnostics) lines.push(`  diag: ${d}`);
+    lines.join("\n")
+  }
+}
+
+module end;
