@@ -58,6 +58,77 @@ fun reduceElement(
     reduceTextEditor(context, element.id, ed, rect, state, event)
   | ce @ CodeEditor _ ->
     reduceCodeEditor(context, element.id, ce, rect, state, event)
+  | cv @ Canvas _ -> reduceCanvas(cv, rect, state, event)
+  | _ -> Reduced::ignored(state)
+  }
+}
+
+private fun reduceCanvas(
+  cv: Canvas,
+  rect: Geometry.Rect,
+  state: ElementState,
+  event: Event,
+): Reduced {
+  sz = rect.size();
+  event match {
+  | PointerMove{position} ->
+    cv.onPointerMove match {
+    | Some(cb) ->
+      local = position - rect.topLeft();
+      Reduced(
+        state,
+        true,
+        false,
+        false,
+        Array[Notify(ctx ~> cb(ctx, local, sz))],
+      )
+    | None() -> Reduced::ignored(state)
+    }
+  | PointerLeave{} ->
+    cv.onPointerLeave match {
+    | Some(cb) ->
+      Reduced(state, true, false, false, Array[Notify(ctx ~> cb(ctx))])
+    | None() -> Reduced::ignored(state)
+    }
+  | PointerDown{position, button} ->
+    cv.onPointerDown match {
+    | Some(cb) ->
+      local = position - rect.topLeft();
+      Reduced(
+        state,
+        true,
+        false,
+        false,
+        Array[Notify(ctx ~> cb(ctx, local, sz, button))],
+      )
+    | None() -> Reduced::ignored(state)
+    }
+  | PointerUp{position, button} ->
+    cv.onPointerUp match {
+    | Some(cb) ->
+      local = position - rect.topLeft();
+      Reduced(
+        state,
+        true,
+        false,
+        false,
+        Array[Notify(ctx ~> cb(ctx, local, sz, button))],
+      )
+    | None() -> Reduced::ignored(state)
+    }
+  | PointerWheel{position, deltaX, deltaY} ->
+    cv.onPointerWheel match {
+    | Some(cb) ->
+      local = position - rect.topLeft();
+      Reduced(
+        state,
+        true,
+        false,
+        false,
+        Array[Notify(ctx ~> cb(ctx, local, sz, deltaX, deltaY))],
+      )
+    | None() -> Reduced::ignored(state)
+    }
   | _ -> Reduced::ignored(state)
   }
 }

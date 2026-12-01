@@ -1,0 +1,110 @@
+module GLProgram;
+
+// Analytic SDF circular arc / donut / pie wedge / radial gauge slice shader.
+// Zero tessellation, pixel-accurate 1px antialiasing at any zoom/DPI, optional
+// semicircular rounded caps, auto-instrumented with ClipPrelude.
+
+const arcFragmentShader: String = source(
+  Array[
+    "precision highp float;",
+    "varying vec2 v_position;",
+    "uniform vec4 u_color;",
+    "uniform vec2 u_angles;",
+    "uniform vec2 u_radii;",
+    "uniform float u_rounded;",
+    "uniform vec2 u_size;",
+    "void main() {",
+    "  float sweep = clamp(u_angles.y, 0.0, 6.2831853);",
+    "  if (sweep <= 0.0001) {",
+    "    gl_FragColor = vec4(0.0);",
+    "    return;",
+    "  }",
+    "  float minDim = max(1.0, min(u_size.x, u_size.y));",
+    "  float px = 1.0 / minDim;",
+    "  vec2 p = v_position - vec2(0.5, 0.5);",
+    "  float r = length(p);",
+    "  float R = 0.5 - px;",
+    "  float r0 = clamp(u_radii.x, 0.0, 0.99) * R;",
+    "  float d;",
+    "  if (sweep >= 6.2830) {",
+    "    d = max(r - R, r0 - r);",
+    "  } else {",
+    "    float halfSweep = 0.5 * sweep;",
+    "    float mid = u_angles.x + halfSweep;",
+    "    float c = cos(-mid);",
+    "    float s = sin(-mid);",
+    "    vec2 q = vec2(c * p.x - s * p.y, abs(s * p.x + c * p.y));",
+    "    float ang = atan(q.y, q.x);",
+    "    vec2 edgeDir = vec2(cos(halfSweep), sin(halfSweep));",
+    "    if (u_rounded > 0.5 && r0 < R) {",
+    "      if (ang <= halfSweep) {",
+    "        d = max(r - R, r0 - r);",
+    "      } else {",
+    "        vec2 capCenter = edgeDir * (0.5 * (r0 + R));",
+    "        float capR = 0.5 * (R - r0);",
+    "        d = length(q - capCenter) - capR;",
+    "      }",
+    "    } else {",
+    "      float tSeg = clamp(dot(q, edgeDir), r0, R);",
+    "      float distToSeg = length(q - edgeDir * tSeg);",
+    "      if (ang <= halfSweep) {",
+    "        float dRad = max(r - R, r0 - r);",
+    "        d = (dRad <= 0.0) ? max(dRad, -distToSeg) : dRad;",
+    "      } else {",
+    "        d = distToSeg;",
+    "      }",
+    "    }",
+    "  }",
+    "  float alpha = clamp(0.5 - d / px, 0.0, 1.0);",
+    "  gl_FragColor = vec4(u_color.rgb, u_color.a * alpha);",
+    "}",
+    "",
+  ],
+);
+
+class ArcParameters(
+  color: .Color,
+  startAngle: Float,
+  sweepAngle: Float,
+  innerRadiusRatio: Float,
+  roundedCaps: Bool,
+  size: Geometry.Size,
+) extends Parameters {
+  static fun fromParams(obj: Parameters): this {
+    obj match {
+    | x @ ArcParameters _ -> x
+    | _ -> SKStore.cast_violation("GLProgram.ArcParameters", obj)
+    }
+  }
+}
+
+class ArcShader() extends FragmentShaderBuilder {
+  fun source(): String {
+    arcFragmentShader
+  }
+
+  fun build(program: GL.Prepared): FragmentShader {
+    colorLoc = program.getUniformLocation("u_color");
+    anglesLoc = program.getUniformLocation("u_angles");
+    radiiLoc = program.getUniformLocation("u_radii");
+    roundedLoc = program.getUniformLocation("u_rounded");
+    sizeLoc = program.getUniformLocation("u_size");
+    LambdaFragmentShader((parameters, _) ~> {
+      ctx = program.context();
+      ap = ArcParameters::fromParams(parameters);
+      ctx.uniform4f(
+        colorLoc,
+        ap.color.red,
+        ap.color.green,
+        ap.color.blue,
+        ap.color.alpha,
+      );
+      ctx.uniform2f(anglesLoc, ap.startAngle, ap.sweepAngle);
+      ctx.uniform2f(radiiLoc, ap.innerRadiusRatio, 0.5);
+      ctx.uniform1f(roundedLoc, if (ap.roundedCaps) 1.0 else 0.0);
+      ctx.uniform2f(sizeLoc, ap.size.width, ap.size.height)
+    })
+  }
+}
+
+module end;

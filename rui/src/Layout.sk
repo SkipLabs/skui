@@ -246,6 +246,7 @@ private fun computeIntrinsic(
   element.node match {
   | node @ Shape _ -> pickAxisFloat(axis, node.preferredSize.get(context))
   | node @ Surface _ -> pickAxisFloat(axis, node.preferredSize.get(context))
+  | node @ Canvas _ -> pickAxisFloat(axis, node.preferredSize.get(context))
   | node @ Text _ ->
     style = getStyle();
     spec = style.font.default(FontSpec{family => "sans", size => 14.0});
@@ -678,6 +679,7 @@ fun computeLayout(
   | Overlay _ -> layoutOverlay(context, element, constraints, layouter)
   | node @ Shape _ -> layoutShape(context, node, constraints)
   | node @ Surface _ -> layoutSurface(context, node, constraints)
+  | node @ Canvas _ -> layoutCanvas(context, node, constraints)
   | node @ Text _ -> layoutText(context, node, element, constraints, layouter)
   | Icon _ -> layoutIcon(context, element, constraints, layouter)
   | node @ Label _ -> layoutLabel(context, node, element, constraints, layouter)
@@ -710,6 +712,14 @@ fun layoutShape(
 fun layoutSurface(
   context: mutable SKStore.Context,
   node: Surface,
+  constraints: BoxConstraints,
+): LayoutResult {
+  LayoutResult(constraints.constrain(node.preferredSize.get(context)))
+}
+
+fun layoutCanvas(
+  context: mutable SKStore.Context,
+  node: Canvas,
   constraints: BoxConstraints,
 ): LayoutResult {
   LayoutResult(constraints.constrain(node.preferredSize.get(context)))
