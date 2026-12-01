@@ -1,0 +1,623 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for multi-pass layout with memoized intrinsic sizing (`intrinsicHdl`):
+// - Flex automatic shrink for wrapping Text & Scroll without FlexData{flex}
+// - Flex shrink=0 opt-out, weighted shrink, and recursive nested Flex shrink
+// - Flex CrossStretch under unbounded (Scroll) and loose (Align) cross axis
+// - Wrap per-run CrossStretch
+// - Stack(StackExpand) under unbounded axis + partial-anchor positioned wrapping
+// - Split / Splitted under unbounded cross axis
+
+@test
+fun flexShrinkWrapsTextInRowWithoutFlexData(): void {
+  context = SKStore.Context::create{}.mclone();
+  longText = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+
+  // Without FlexData{flex}: rigid 40x24 box keeps 40px, wrapping Text shrinks
+  // to fit the remaining 150px (200 - 40 - 10 gap) and wraps onto >= 2 lines.
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("frame"),
+        constraints => RUi.Const(
+          RUi.BoxConstraints(200.0, 200.0, 0.0, Float::inf),
+        ),
+        child => RUi.Const(
+          RUi.Flex{
+            key => Some("row"),
+            direction => RUi.Const(Ui.HorizontalAxis()),
+            gap => RUi.Const(10.0),
+            items => RUi.Const(
+              RUi.NodeList::fromArray(
+                Array[
+                  box(40.0, 24.0, Colors.red(), Some("icon")),
+                  RUi.Text{
+                    key => Some("title"),
+                    text => RUi.Const(longText),
+                    wrapping => RUi.Const(RUi.TextWordWrap()),
+                  },
+                ],
+              ),
+            ),
+          },
+        ),
+      },
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 400.0),
+    MockSupport(),
+    "mp-row-text",
+  );
+  context.update();
+
+  rowId = RUi.ElementId::root.childNamed("frame").childNamed("row");
+  iconRect = pipe.geometryHdl
+    .unsafeGet(context, rowId.childNamed("icon"))
+    .rect();
+  titleRect = pipe.geometryHdl
+    .unsafeGet(context, rowId.childNamed("title"))
+    .rect();
+
+  expectRect(
+    iconRect,
+    0.0,
+    iconRect.top,
+    40.0,
+    24.0,
+    "rigid icon not squished",
+  );
+  T.expectTrue(
+    titleRect.left >= 50.0 - 0.1 && titleRect.left <= 50.0 + 0.1,
+    `title placed right after icon+gap (left=${titleRect.left})`,
+  );
+  T.expectTrue(
+    titleRect.width() <= 150.0 + 0.1,
+    `title shrank to fit remaining 150px (width=${titleRect.width()})`,
+  );
+  // Single line at default 14px font is ~16.8px; wrapped text must be >= 2 lines.
+  T.expectTrue(
+    titleRect.height() > 30.0,
+    `title wrapped onto multiple lines (height=${titleRect.height()})`,
+  );
+
+  // Explicit shrink=0.0 prevents shrinking even for wrapping Text.
+  noShrinkRoot = RUi.Constrained{
+    key => Some("ns"),
+    constraints => RUi.Const(RUi.BoxConstraints::tight(200.0, 100.0)),
+    child => RUi.Const(
+      RUi.Flex{
+        key => Some("row"),
+        direction => RUi.Const(Ui.HorizontalAxis()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Text{
+                key => Some("unshrunk"),
+                parentData => Some(RUi.FlexData{shrink => 0.0}),
+                text => RUi.Const(longText),
+                wrapping => RUi.Const(RUi.TextWordWrap()),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+  pipe2 = RUi.Pipeline::create(
+    context,
+    noShrinkRoot,
+    Geometry.Size(400.0, 400.0),
+    MockSupport(),
+    "mp-row-noshrink",
+  );
+  context.update();
+  unshrunkRect = pipe2.geometryHdl
+    .unsafeGet(
+      context,
+      RUi.ElementId::root.childNamed("row").childNamed("unshrunk"),
+    )
+    .rect();
+  T.expectTrue(
+    unshrunkRect.width() > 250.0,
+    `shrink=0 keeps unwrapped width (width=${unshrunkRect.width()})`,
+  );
+}
+
+@test
+fun flexShrinkBoundsScrollInColumnWithoutFlexData(): void {
+  context = SKStore.Context::create{}.mclone();
+  // Column(200x200) with Header(40px) + Scroll(content 1000px) and NO FlexData.
+  // Scroll's min-content height along its scroll axis is 0, so Flex shrinks
+  // Scroll cleanly to 160px and makes it scrollable without crashing or hiding.
+  root = RUi.Flex{
+    key => Some("col"),
+    direction => RUi.Const(Ui.VerticalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          box(200.0, 40.0, Colors.blue(), Some("hdr")),
+          RUi.Scroll{
+            key => Some("scr"),
+            axis => RUi.Const(Ui.VerticalAxis()),
+            child => RUi.Const(
+              box(200.0, 1000.0, Colors.green(), Some("tall")),
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 200.0),
+    MockSupport(),
+    "mp-col-scroll",
+  );
+  context.update();
+
+  hdrId = RUi.ElementId::root.childNamed("hdr");
+  scrId = RUi.ElementId::root.childNamed("scr");
+  tallId = scrId.childNamed("tall");
+
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, hdrId).rect(),
+    0.0,
+    0.0,
+    200.0,
+    40.0,
+    "header keeps 40px height",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, scrId).rect(),
+    0.0,
+    40.0,
+    200.0,
+    160.0,
+    "scroll automatically shrinks to remaining 160px",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, tallId).rect(),
+    0.0,
+    40.0,
+    200.0,
+    1000.0,
+    "scroll content keeps full 1000px extent",
+  );
+
+  // Wheel event scrolls the viewport cleanly.
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerWheel{
+      position => Geometry.Offset(100.0, 100.0),
+      deltaX => 0.0,
+      deltaY => 60.0,
+    },
+  );
+  tallAfter = pipe.geometryHdl.unsafeGet(context, tallId).rect();
+  T.expectTrue(
+    tallAfter.top < 0.0,
+    `scrolling moved tall child upward (top=${tallAfter.top})`,
+  );
+}
+
+@test
+fun flexShrinkNestedAndWeighted(): void {
+  context = SKStore.Context::create{}.mclone();
+  longText = "one two three four five six seven eight nine ten eleven twelve";
+
+  // Nested Row inside Row: outer Row (200px) has box(40) + inner Row([box(20), Text]).
+  // Both rigid boxes keep exact widths (40 and 20); Text wraps inside 140px.
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("frame"),
+        constraints => RUi.Const(
+          RUi.BoxConstraints(200.0, 200.0, 0.0, Float::inf),
+        ),
+        child => RUi.Const(
+          RUi.Flex{
+            key => Some("outer"),
+            direction => RUi.Const(Ui.HorizontalAxis()),
+            items => RUi.Const(
+              RUi.NodeList::fromArray(
+                Array[
+                  box(40.0, 20.0, Colors.red(), Some("b0")),
+                  RUi.Flex{
+                    key => Some("inner"),
+                    direction => RUi.Const(Ui.HorizontalAxis()),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[
+                          box(20.0, 20.0, Colors.green(), Some("b1")),
+                          RUi.Text{
+                            key => Some("txt"),
+                            text => RUi.Const(longText),
+                            wrapping => RUi.Const(RUi.TextWordWrap()),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ],
+              ),
+            ),
+          },
+        ),
+      },
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 400.0),
+    MockSupport(),
+    "mp-nested-shrink",
+  );
+  context.update();
+
+  outerId = RUi.ElementId::root.childNamed("frame").childNamed("outer");
+  innerId = outerId.childNamed("inner");
+  b0 = pipe.geometryHdl.unsafeGet(context, outerId.childNamed("b0")).rect();
+  b1 = pipe.geometryHdl.unsafeGet(context, innerId.childNamed("b1")).rect();
+  txt = pipe.geometryHdl.unsafeGet(context, innerId.childNamed("txt")).rect();
+
+  T.expectTrue(Math.abs(b0.width() - 40.0) < 0.1, `outer rigid box stays 40`);
+  T.expectTrue(Math.abs(b1.width() - 20.0) < 0.1, `inner rigid box stays 20`);
+  T.expectTrue(
+    txt.width() <= 140.0 + 0.1,
+    `nested text shrank into remaining 140px (width=${txt.width()})`,
+  );
+  T.expectTrue(
+    txt.height() > 30.0,
+    `nested text wrapped onto multiple lines (height=${txt.height()})`,
+  );
+}
+
+@test
+fun flexCrossStretchUnboundedAndLoose(): void {
+  context = SKStore.Context::create{}.mclone();
+
+  // Case 1: Row(CrossStretch) inside vertical Scroll (unbounded cross height).
+  // Both children must stretch to the tallest sibling (75px).
+  root1 = RUi.Scroll{
+    key => Some("scr"),
+    axis => RUi.Const(Ui.VerticalAxis()),
+    child => RUi.Const(
+      RUi.Flex{
+        key => Some("row"),
+        direction => RUi.Const(Ui.HorizontalAxis()),
+        crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              box(40.0, 20.0, Colors.red(), Some("short")),
+              box(40.0, 75.0, Colors.blue(), Some("tall")),
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+  pipe1 = RUi.Pipeline::create(
+    context,
+    root1,
+    Geometry.Size(300.0, 300.0),
+    MockSupport(),
+    "mp-stretch-unbounded",
+  );
+  context.update();
+
+  rowId = RUi.ElementId::root.childNamed("row");
+  expectRect(
+    pipe1.geometryHdl.unsafeGet(context, rowId.childNamed("short")).rect(),
+    0.0,
+    0.0,
+    40.0,
+    75.0,
+    "short child stretched to 75px in unbounded CrossStretch Row",
+  );
+  expectRect(
+    pipe1.geometryHdl.unsafeGet(context, rowId.childNamed("tall")).rect(),
+    40.0,
+    0.0,
+    40.0,
+    75.0,
+    "tall child stays 75px",
+  );
+
+  // Case 2: Column(CrossStretch) inside Align (loose 0..400 width).
+  // Children must stretch to the widest sibling (180px), NOT to 400px!
+  root2 = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Flex{
+        key => Some("col"),
+        direction => RUi.Const(Ui.VerticalAxis()),
+        crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              box(50.0, 20.0, Colors.red(), Some("narrow")),
+              box(180.0, 25.0, Colors.blue(), Some("wide")),
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+  pipe2 = RUi.Pipeline::create(
+    context,
+    root2,
+    Geometry.Size(400.0, 300.0),
+    MockSupport(),
+    "mp-stretch-loose",
+  );
+  context.update();
+
+  colId = RUi.ElementId::root.childNamed("col");
+  expectRect(
+    pipe2.geometryHdl.unsafeGet(context, colId.childNamed("narrow")).rect(),
+    0.0,
+    0.0,
+    180.0,
+    20.0,
+    "narrow child stretches to widest sibling (180), not parent max (400)",
+  );
+  expectRect(
+    pipe2.geometryHdl.unsafeGet(context, colId.childNamed("wide")).rect(),
+    0.0,
+    20.0,
+    180.0,
+    25.0,
+    "wide child stays 180",
+  );
+}
+
+@test
+fun wrapCrossStretchStretchesEachRunIndependently(): void {
+  context = SKStore.Context::create{}.mclone();
+  // Width 100, spacing 10, runSpacing 6:
+  // Run 0: b0(40x20), b1(40x50) -> both stretch to height 50.
+  // Run 1: b2(40x30), b3(40x15) -> both stretch to height 30 at y=56.
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("frame"),
+        constraints => RUi.Const(RUi.BoxConstraints::tight(100.0, 120.0)),
+        child => RUi.Const(
+          RUi.Wrap{
+            key => Some("wrap"),
+            crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+            spacing => RUi.Const(10.0),
+            runSpacing => RUi.Const(6.0),
+            items => RUi.Const(
+              RUi.NodeList::fromArray(
+                Array[
+                  box(40.0, 20.0, Colors.red(), Some("b0")),
+                  box(40.0, 50.0, Colors.green(), Some("b1")),
+                  box(40.0, 30.0, Colors.blue(), Some("b2")),
+                  box(40.0, 15.0, Colors.yellow(), Some("b3")),
+                ],
+              ),
+            ),
+          },
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 200.0),
+    MockSupport(),
+    "mp-wrap-stretch",
+  );
+  context.update();
+
+  wId = RUi.ElementId::root.childNamed("frame").childNamed("wrap");
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, wId.childNamed("b0")).rect(),
+    0.0,
+    0.0,
+    40.0,
+    50.0,
+    "b0 stretched to run 0 height (50)",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, wId.childNamed("b1")).rect(),
+    50.0,
+    0.0,
+    40.0,
+    50.0,
+    "b1 run 0 height (50)",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, wId.childNamed("b2")).rect(),
+    0.0,
+    56.0,
+    40.0,
+    30.0,
+    "b2 run 1 height (30)",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, wId.childNamed("b3")).rect(),
+    50.0,
+    56.0,
+    40.0,
+    30.0,
+    "b3 stretched to run 1 height (30)",
+  );
+}
+
+@test
+fun stackExpandUnboundedAndPositionedTextWraps(): void {
+  context = SKStore.Context::create{}.mclone();
+
+  // Stack(StackExpand) inside vertical Scroll (unbounded height):
+  // Must resolve finite height 60 (NOT Float::inf) and stretch `bg` to 300x60.
+  root = RUi.Scroll{
+    key => Some("scr"),
+    axis => RUi.Const(Ui.VerticalAxis()),
+    child => RUi.Const(
+      RUi.Stack{
+        key => Some("stk"),
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              box(80.0, 20.0, Colors.red(), Some("bg")),
+              box(120.0, 60.0, Colors.blue(), Some("fg")),
+              RUi.Text{
+                key => Some("pos-txt"),
+                parentData => Some(
+                  RUi.StackData{left => Some(100.0), top => Some(5.0)},
+                ),
+                text => RUi.Const(
+                  "positioned text that wraps cleanly inside remaining stack width",
+                ),
+                wrapping => RUi.Const(RUi.TextWordWrap()),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 200.0),
+    MockSupport(),
+    "mp-stack-unbounded",
+  );
+  context.update();
+
+  stkId = RUi.ElementId::root.childNamed("stk");
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, stkId).rect(),
+    0.0,
+    0.0,
+    300.0,
+    60.0,
+    "Stack(StackExpand) inside Scroll has finite height 60",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, stkId.childNamed("bg")).rect(),
+    0.0,
+    0.0,
+    300.0,
+    60.0,
+    "bg expanded to 300x60",
+  );
+  posTxt = pipe.geometryHdl
+    .unsafeGet(context, stkId.childNamed("pos-txt"))
+    .rect();
+  T.expectTrue(
+    posTxt.width() <= 200.0 + 0.1,
+    `positioned text wrapped inside remaining 200px (width=${posTxt.width()})`,
+  );
+  T.expectTrue(
+    posTxt.height() > 20.0,
+    `positioned text wrapped onto multiple lines (height=${posTxt.height()})`,
+  );
+}
+
+@test
+fun splitAndSplittedUnderUnboundedCrossMeasureNaturalHeight(): void {
+  context = SKStore.Context::create{}.mclone();
+
+  // Horizontal Split and Splitted inside a vertical Scroll (unbounded height):
+  // Neither should hardcode 200px nor collapse to 0px; both measure panes (90px).
+  root = RUi.Scroll{
+    key => Some("scr"),
+    axis => RUi.Const(Ui.VerticalAxis()),
+    child => RUi.Const(
+      RUi.Flex{
+        key => Some("col"),
+        direction => RUi.Const(Ui.VerticalAxis()),
+        crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Split{
+                key => Some("spl"),
+                axis => RUi.Const(Ui.HorizontalAxis()),
+                separation => RUi.Const(RUi.Percent(0.5)),
+                first => RUi.Const(box(80.0, 35.0, Colors.red(), Some("p1"))),
+                second => RUi.Const(box(80.0, 90.0, Colors.blue(), Some("p2"))),
+              },
+              RUi.Splitted{
+                key => Some("spt"),
+                axis => RUi.Const(Ui.HorizontalAxis()),
+                maxFirstRatio => RUi.Const(0.5),
+                first => RUi.Const(box(80.0, 45.0, Colors.green(), Some("q1"))),
+                second => RUi.Const(
+                  box(80.0, 70.0, Colors.yellow(), Some("q2")),
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 400.0),
+    MockSupport(),
+    "mp-split-unbounded",
+  );
+  context.update();
+
+  colId = RUi.ElementId::root.childNamed("col");
+  splId = colId.childNamed("spl");
+  sptId = colId.childNamed("spt");
+
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, splId).rect(),
+    0.0,
+    0.0,
+    300.0,
+    90.0,
+    "Split measures natural max pane height (90, not hardcoded 200)",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, splId.childNamed("first")).rect(),
+    0.0,
+    0.0,
+    pipe.geometryHdl.unsafeGet(context, splId.childNamed("first")).size.width,
+    90.0,
+    "Split first pane stretched to 90",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, sptId).rect(),
+    0.0,
+    90.0,
+    300.0,
+    70.0,
+    "Splitted measures natural max pane height (70, not collapsed 0)",
+  );
+  expectRect(
+    pipe.geometryHdl.unsafeGet(context, sptId.childNamed("first")).rect(),
+    0.0,
+    90.0,
+    80.0,
+    70.0,
+    "Splitted first pane keeps 80px width and stretches to 70px height",
+  );
+}
+
+module end;

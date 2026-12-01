@@ -32,11 +32,43 @@ class LayoutKey(
   }
 }
 
+// Axis for memoized intrinsic size queries (`min-content` / `max-content`).
+base class IntrinsicAxis uses Hashable, Orderable, Show {
+  children =
+  | IntrinsicWidth()
+  | IntrinsicHeight()
+
+  fun toString(): String
+  | IntrinsicWidth() -> "w"
+  | IntrinsicHeight() -> "h"
+}
+
+// Key for the lazy memoized intrinsic-size directory:
+// - `isMin == true`: minimum non-overflowing content size (`min-content`).
+// - `isMin == false`: preferred unwrapped content size (`max-content`).
+// - `crossExtent`: known extent on the opposite axis (`Float::inf` if unknown).
+class IntrinsicKey(
+  id: ElementId,
+  axis: IntrinsicAxis,
+  isMin: Bool,
+  crossExtent: Float = Float::inf,
+) extends SKStore.Key uses Hashable {
+  fun toString(): String {
+    kind = if (this.isMin) "min" else "max";
+    `${this.id}:${kind}-${this.axis}@${this.crossExtent}`
+  }
+}
+
+// Float value stored in SKStore for memoized intrinsic measurements.
+class FloatFile(value: Float) extends SKStore.File
+
 // Handle passed to layouts so they can measure their children through the
-// shared memoized lazy directory and measure text via the font store.
+// shared memoized lazy layout & intrinsic directories and measure text via the
+// font store.
 class Layouter(
   elementsHdl: SKStore.EHandle<ElementId, Element>,
   layoutHdl: SKStore.LHandle<LayoutKey, LayoutResult>,
+  intrinsicHdl: SKStore.LHandle<IntrinsicKey, FloatFile>,
   stylesHdl: SKStore.EHandle<ElementId, ResolvedStyle>,
   statesHdl: SKStore.EHandle<ElementId, ElementState>,
   fonts: FontStore,
@@ -49,6 +81,76 @@ class Layouter(
   ): Geometry.Size {
     this.layoutHdl.get(context, LayoutKey(childId, constraints, optVisible))
       .size
+  }
+
+  fun minIntrinsicWidth(
+    context: mutable SKStore.Context,
+    childId: ElementId,
+    forHeight: Float = Float::inf,
+  ): Float {
+    this.intrinsicHdl.get(
+      context,
+      IntrinsicKey(childId, IntrinsicWidth(), true, forHeight),
+    ).value
+  }
+
+  fun maxIntrinsicWidth(
+    context: mutable SKStore.Context,
+    childId: ElementId,
+    forHeight: Float = Float::inf,
+  ): Float {
+    this.intrinsicHdl.get(
+      context,
+      IntrinsicKey(childId, IntrinsicWidth(), false, forHeight),
+    ).value
+  }
+
+  fun minIntrinsicHeight(
+    context: mutable SKStore.Context,
+    childId: ElementId,
+    forWidth: Float = Float::inf,
+  ): Float {
+    this.intrinsicHdl.get(
+      context,
+      IntrinsicKey(childId, IntrinsicHeight(), true, forWidth),
+    ).value
+  }
+
+  fun maxIntrinsicHeight(
+    context: mutable SKStore.Context,
+    childId: ElementId,
+    forWidth: Float = Float::inf,
+  ): Float {
+    this.intrinsicHdl.get(
+      context,
+      IntrinsicKey(childId, IntrinsicHeight(), false, forWidth),
+    ).value
+  }
+
+  fun minIntrinsic(
+    context: mutable SKStore.Context,
+    childId: ElementId,
+    axis: Ui.Axis,
+    crossExtent: Float = Float::inf,
+  ): Float {
+    if (axis is Ui.HorizontalAxis _) {
+      this.minIntrinsicWidth(context, childId, crossExtent)
+    } else {
+      this.minIntrinsicHeight(context, childId, crossExtent)
+    }
+  }
+
+  fun maxIntrinsic(
+    context: mutable SKStore.Context,
+    childId: ElementId,
+    axis: Ui.Axis,
+    crossExtent: Float = Float::inf,
+  ): Float {
+    if (axis is Ui.HorizontalAxis _) {
+      this.maxIntrinsicWidth(context, childId, crossExtent)
+    } else {
+      this.maxIntrinsicHeight(context, childId, crossExtent)
+    }
   }
 
   fun parentData(
@@ -71,10 +173,434 @@ class Layouter(
   }
 }
 
+// Creates the lazy memoized intrinsic-size directory queried on demand during
+// multi-pass layout (e.g. Flex shrink / wrapping / unbounded cross resolution).
+fun buildIntrinsicDir(
+  context: mutable SKStore.Context,
+  elementsHdl: SKStore.EHandle<ElementId, Element>,
+  stylesHdl: SKStore.EHandle<ElementId, ResolvedStyle>,
+  fonts: FontStore,
+  dirName: SKStore.DirName,
+): SKStore.LHandle<IntrinsicKey, FloatFile> {
+  makeLazyDir(
+    IntrinsicKey::keyType,
+    FloatFile::type,
+    context,
+    dirName,
+    (context, self, key) ~> {
+      element = elementsHdl.get(context, key.id);
+      FloatFile(
+        computeIntrinsic(
+          context,
+          element,
+          key.axis,
+          key.isMin,
+          key.crossExtent,
+          elementsHdl,
+          self,
+          stylesHdl,
+          fonts,
+        ),
+      )
+    },
+  )
+}
+
+private fun pickAxisFloat(axis: IntrinsicAxis, size: Geometry.Size): Float {
+  axis match {
+  | IntrinsicWidth() -> size.width
+  | IntrinsicHeight() -> size.height
+  }
+}
+
+private fun isPositionedStackData(pd: ?ParentData): Bool {
+  pd match {
+  | Some(d @ StackData _) ->
+    d.left.isSome() ||
+      d.top.isSome() ||
+      d.right.isSome() ||
+      d.bottom.isSome() ||
+      d.width.isSome() ||
+      d.height.isSome()
+  | _ -> false
+  }
+}
+
+private fun computeIntrinsic(
+  context: mutable SKStore.Context,
+  element: Element,
+  axis: IntrinsicAxis,
+  isMin: Bool,
+  crossExtent: Float,
+  elementsHdl: SKStore.EHandle<ElementId, Element>,
+  self: SKStore.LHandle<IntrinsicKey, FloatFile>,
+  stylesHdl: SKStore.EHandle<ElementId, ResolvedStyle>,
+  fonts: FontStore,
+): Float {
+  query = (cid: ElementId, ax: IntrinsicAxis, minFlag: Bool, cross: Float) ->
+    self.get(context, IntrinsicKey(cid, ax, minFlag, cross)).value;
+  getStyle = () ->
+    stylesHdl.maybeGet(context, element.id).default(ResolvedStyle::empty);
+  isWidth = axis is IntrinsicWidth _;
+
+  element.node match {
+  | node @ Shape _ -> pickAxisFloat(axis, node.preferredSize.get(context))
+  | node @ Surface _ -> pickAxisFloat(axis, node.preferredSize.get(context))
+  | node @ Text _ ->
+    style = getStyle();
+    spec = style.font.default(FontSpec{family => "sans", size => 14.0});
+    textStr = node.text.get(context);
+    if (isWidth) {
+      w = if (isMin) {
+        measureMinTextWidth(context, fonts, textStr, spec, style.textLayout)
+      } else {
+        shapeText(context, fonts, textStr, spec, style.textLayout, Float::inf)
+          .size.width
+      };
+      Math.max(style.minSize.width, w + style.padding.horizontal())
+    } else {
+      maxInnerW = if (crossExtent < Float::inf) {
+        Math.max(0.0, crossExtent - style.padding.horizontal())
+      } else {
+        Float::inf
+      };
+      h = shapeText(
+        context,
+        fonts,
+        textStr,
+        spec,
+        style.textLayout,
+        maxInnerW,
+      ).size.height;
+      Math.max(style.minSize.height, h + style.padding.vertical())
+    }
+  | Icon _ ->
+    style = getStyle();
+    s = style.iconSize;
+    padded = style.padding.inflateSize(Geometry.Size(s, s)).max(style.minSize);
+    pickAxisFloat(axis, padded)
+  | node @ Label _ ->
+    style = getStyle();
+    textStr = node.text.get(context);
+    hasIcon = node.icon.get(context).isSome();
+    hasText = !textStr.isEmpty();
+    spec = style.font.default(FontSpec{family => "sans", size => 14.0});
+    textSz = if (hasText) {
+      fonts.measureText(context, textStr, spec, style.lineHeightFactor)
+    } else {
+      Geometry.Size::zero
+    };
+    iconS = if (hasIcon) style.iconSize else 0.0;
+    gapW = if (hasIcon && hasText) style.gap else 0.0;
+    inner = Geometry.Size(
+      iconS + gapW + textSz.width,
+      Math.max(iconS, textSz.height),
+    );
+    pickAxisFloat(axis, style.padding.inflateSize(inner).max(style.minSize))
+  | node @ Button _ ->
+    style = getStyle();
+    textStr = node.text.get(context);
+    hasIcon = node.icon.get(context).isSome();
+    hasText = !textStr.isEmpty();
+    spec = style.font.default(FontSpec{family => "sans", size => 14.0});
+    textSz = if (hasText) {
+      fonts.measureText(context, textStr, spec, style.lineHeightFactor)
+    } else {
+      Geometry.Size::zero
+    };
+    iconS = if (hasIcon) style.iconSize else 0.0;
+    gapW = if (hasIcon && hasText) style.gap else 0.0;
+    inner = Geometry.Size(
+      iconS + gapW + textSz.width,
+      Math.max(iconS, textSz.height),
+    );
+    pickAxisFloat(axis, style.padding.inflateSize(inner).max(style.minSize))
+  | node @ Toggle _ ->
+    style = getStyle();
+    labelStr = node.label.get(context);
+    hasLabel = !labelStr.isEmpty();
+    spec = style.font.default(FontSpec{family => "sans", size => 14.0});
+    textSz = if (hasLabel) {
+      fonts.measureText(context, labelStr, spec, style.lineHeightFactor)
+    } else {
+      Geometry.Size::zero
+    };
+    boxW = style.iconSize;
+    boxH = style.minSize.height;
+    gapW = if (hasLabel) style.gap else 0.0;
+    inner = Geometry.Size(
+      boxW + gapW + textSz.width,
+      Math.max(boxH, textSz.height),
+    );
+    pickAxisFloat(axis, style.padding.inflateSize(inner).max(style.minSize))
+  | Slider _
+  | Input _
+  | Indicator _ ->
+    pickAxisFloat(axis, getStyle().minSize)
+  | node @ TextEditor _ ->
+    style = getStyle();
+    if (isWidth || isMin) {
+      pickAxisFloat(axis, style.minSize)
+    } else {
+      lineH = node.lineHeight.get(context);
+      linesH = Math.max(1, node.buffer.lineCount(context)).toFloat() * lineH;
+      Math.max(style.minSize.height, linesH + style.padding.vertical())
+    }
+  | node @ CodeEditor _ ->
+    style = getStyle();
+    if (isWidth || isMin) {
+      pickAxisFloat(axis, style.minSize)
+    } else {
+      lineH = Math.max(12.0, node.lineHeight.get(context));
+      linesH = Math.max(1, node.document.lineCount(context)).toFloat() * lineH;
+      Math.max(style.minSize.height, linesH + style.padding.vertical())
+    }
+  | node @ CodeLine _ ->
+    if (isWidth) 0.0 else Math.max(12.0, node.lineHeight.get(context))
+  | node @ ImageView _ ->
+    pref = node.preferredSize.get(context);
+    nat = if (pref.width > 0.0 || pref.height > 0.0) {
+      pref
+    } else {
+      node.picture.get(context) match {
+      | Some(pic) ->
+        pSize = pic.getSize();
+        Geometry.Size(pSize.width.toFloat(), pSize.height.toFloat())
+      | None() -> Geometry.Size::zero
+      }
+    };
+    pickAxisFloat(axis, nat)
+  | node @ Padding _ ->
+    insets = node.insets.get(context);
+    ownPad = if (isWidth) insets.horizontal() else insets.vertical();
+    if (element.childIds.isEmpty()) return ownPad;
+    otherPad = if (isWidth) insets.vertical() else insets.horizontal();
+    childCross = if (crossExtent < Float::inf) {
+      Math.max(0.0, crossExtent - otherPad)
+    } else {
+      Float::inf
+    };
+    ownPad + query(element.childIds[0], axis, isMin, childCross)
+  | node @ Decorated _ ->
+    insets = node.decoration.get(context).totalPadding();
+    ownPad = if (isWidth) insets.horizontal() else insets.vertical();
+    if (element.childIds.isEmpty()) return ownPad;
+    otherPad = if (isWidth) insets.vertical() else insets.horizontal();
+    childCross = if (crossExtent < Float::inf) {
+      Math.max(0.0, crossExtent - otherPad)
+    } else {
+      Float::inf
+    };
+    ownPad + query(element.childIds[0], axis, isMin, childCross)
+  | node @ Constrained _ ->
+    additional = node.constraints.get(context);
+    (lo, hi) = if (isWidth) {
+      (additional.minWidth, additional.maxWidth)
+    } else {
+      (additional.minHeight, additional.maxHeight)
+    };
+    if (lo >= hi && hi < Float::inf) return hi;
+    if (element.childIds.isEmpty()) return lo;
+    childCross = if (isWidth) {
+      Math.min(crossExtent, additional.maxHeight)
+    } else {
+      Math.min(crossExtent, additional.maxWidth)
+    };
+    Math.clamp(query(element.childIds[0], axis, isMin, childCross), lo, hi)
+  | node @ Align _ ->
+    if (element.childIds.isEmpty()) return 0.0;
+    factor = if (isWidth) {
+      node.widthFactor.get(context).default(1.0)
+    } else {
+      node.heightFactor.get(context).default(1.0)
+    };
+    query(element.childIds[0], axis, isMin, crossExtent) * factor
+  | node @ AspectRatio _ ->
+    rawRatio = node.ratio.get(context);
+    if (rawRatio > 0.0 && crossExtent < Float::inf) {
+      if (isWidth) crossExtent * rawRatio else crossExtent / rawRatio
+    } else if (element.childIds.isEmpty()) {
+      0.0
+    } else {
+      query(element.childIds[0], axis, isMin, crossExtent)
+    }
+  | node @ Scroll _ ->
+    scAxis = node.axis.get(context);
+    hPol = node.hPolicy.get(context);
+    vPol = node.vPolicy.get(context);
+    allowScroll = if (isWidth) {
+      !(hPol is ScrollNever _) || scAxis is Ui.HorizontalAxis _
+    } else {
+      !(vPol is ScrollNever _) || scAxis is Ui.VerticalAxis _
+    };
+    if (allowScroll && isMin) {
+      // A scroll container can shrink to any finite viewport along its scroll
+      // axis and scroll its content instead of overflowing its parent.
+      0.0
+    } else if (element.childIds.isEmpty()) {
+      0.0
+    } else {
+      childCross = if (allowScroll) Float::inf else crossExtent;
+      query(element.childIds[0], axis, isMin, childCross)
+    }
+  | node @ Flex _ ->
+    n = element.childIds.size();
+    if (n == 0) return 0.0;
+    flAxis = node.direction.get(context);
+    sameAxis = (flAxis is Ui.HorizontalAxis _) == isWidth;
+    gap = Math.max(0.0, node.gap.get(context));
+    if (sameAxis) {
+      total = gap * (n - 1).toFloat();
+      for (cid in element.childIds) {
+        !total = total + query(cid, axis, isMin, crossExtent)
+      };
+      total
+    } else {
+      best = 0.0;
+      for (cid in element.childIds) {
+        !best = Math.max(best, query(cid, axis, isMin, Float::inf))
+      };
+      best
+    }
+  | node @ Wrap _ ->
+    n = element.childIds.size();
+    if (n == 0) return 0.0;
+    wAxis = node.direction.get(context);
+    sameAxis = (wAxis is Ui.HorizontalAxis _) == isWidth;
+    spacing = Math.max(0.0, node.spacing.get(context));
+    runSpacing = Math.max(0.0, node.runSpacing.get(context));
+    if (sameAxis) {
+      if (isMin) {
+        best = 0.0;
+        for (cid in element.childIds) {
+          !best = Math.max(best, query(cid, axis, true, Float::inf))
+        };
+        best
+      } else {
+        total = spacing * (n - 1).toFloat();
+        for (cid in element.childIds) {
+          !total = total + query(cid, axis, false, Float::inf)
+        };
+        total
+      }
+    } else if (crossExtent < Float::inf) {
+      mainAx: IntrinsicAxis = if (wAxis is Ui.HorizontalAxis _) {
+        IntrinsicWidth()
+      } else {
+        IntrinsicHeight()
+      };
+      runsCross = 0.0;
+      runCount = 0;
+      curMain = 0.0;
+      curCross = 0.0;
+      hasInRun = false;
+      for (cid in element.childIds) {
+        im = query(cid, mainAx, false, Float::inf);
+        ic = query(cid, axis, isMin, Math.min(crossExtent, im));
+        nextMain = if (!hasInRun) im else curMain + spacing + im;
+        if (hasInRun && nextMain > crossExtent) {
+          !runsCross = runsCross + curCross;
+          !runCount = runCount + 1;
+          !curMain = im;
+          !curCross = ic
+        } else {
+          !hasInRun = true;
+          !curMain = nextMain;
+          !curCross = Math.max(curCross, ic)
+        }
+      };
+      if (hasInRun) {
+        !runsCross = runsCross + curCross;
+        !runCount = runCount + 1
+      };
+      runsCross + runSpacing * Math.max(0, runCount - 1).toFloat()
+    } else {
+      best = 0.0;
+      for (cid in element.childIds) {
+        !best = Math.max(best, query(cid, axis, isMin, Float::inf))
+      };
+      best
+    }
+  | Stack _ ->
+    best = 0.0;
+    for (cid in element.childIds) {
+      cel = elementsHdl.get(context, cid);
+      if (!isPositionedStackData(cel.parentData)) {
+        !best = Math.max(best, query(cid, axis, isMin, crossExtent))
+      }
+    };
+    best
+  | node @ Split _ ->
+    if (element.childIds.size() < 2) return 0.0;
+    spAxis = node.axis.get(context);
+    sameAxis = (spAxis is Ui.HorizontalAxis _) == isWidth;
+    divThick = Math.max(0.0, node.dividerThickness.get(context));
+    minPane = Math.max(0.0, node.minPaneSize.get(context));
+    if (sameAxis) {
+      if (isMin) {
+        2.0 * minPane + divThick
+      } else {
+        divThick +
+          query(element.childIds[0], axis, false, crossExtent) +
+          query(element.childIds[1], axis, false, crossExtent)
+      }
+    } else {
+      Math.max(
+        query(element.childIds[0], axis, isMin, Float::inf),
+        query(element.childIds[1], axis, isMin, Float::inf),
+      )
+    }
+  | node @ Splitted _ ->
+    if (element.childIds.size() < 2) return 0.0;
+    spAxis = node.axis.get(context);
+    sameAxis = (spAxis is Ui.HorizontalAxis _) == isWidth;
+    gap = Math.max(0.0, node.gap.get(context));
+    if (sameAxis) {
+      gap +
+        query(element.childIds[0], axis, isMin, crossExtent) +
+        query(element.childIds[1], axis, isMin, crossExtent)
+    } else {
+      Math.max(
+        query(element.childIds[0], axis, isMin, Float::inf),
+        query(element.childIds[1], axis, isMin, Float::inf),
+      )
+    }
+  | node @ LazyList _ ->
+    llAxis = node.axis.get(context);
+    sameAxis = (llAxis is Ui.HorizontalAxis _) == isWidth;
+    if (sameAxis) {
+      count = Math.max(0, node.itemCount.get(context));
+      extent = Math.max(0.0, node.itemExtent.get(context));
+      gap = Math.max(0.0, node.gap.get(context));
+      if (count == 0) 0.0 else {
+        count.toFloat() * extent + (count - 1).toFloat() * gap
+      }
+    } else {
+      best = 0.0;
+      for (cid in element.childIds) {
+        !best = Math.max(best, query(cid, axis, isMin, Float::inf))
+      };
+      best
+    }
+  | Layer _
+  | ThemeScope _
+  | Semantics _
+  | Clip _
+  | Boundary _
+  | Overlay _ ->
+    if (element.childIds.isEmpty()) 0.0 else {
+      query(element.childIds[0], axis, isMin, crossExtent)
+    }
+  | Component _ ->
+    invariant_violation("RUi: Component must be expanded before layout")
+  }
+}
+
 // Creates the shared lazy layout directory memoized by (ElementId, constraints).
 fun buildLayoutDir(
   context: mutable SKStore.Context,
   elementsHdl: SKStore.EHandle<ElementId, Element>,
+  intrinsicHdl: SKStore.LHandle<IntrinsicKey, FloatFile>,
   stylesHdl: SKStore.EHandle<ElementId, ResolvedStyle>,
   statesHdl: SKStore.EHandle<ElementId, ElementState>,
   fonts: FontStore,
@@ -87,7 +613,14 @@ fun buildLayoutDir(
     dirName,
     (context, self, key) ~> {
       element = elementsHdl.get(context, key.id);
-      layouter = Layouter(elementsHdl, self, stylesHdl, statesHdl, fonts);
+      layouter = Layouter(
+        elementsHdl,
+        self,
+        intrinsicHdl,
+        stylesHdl,
+        statesHdl,
+        fonts,
+      );
       computeLayout(context, element, key.constraints, key.optVisible, layouter)
     },
   )
@@ -629,28 +1162,36 @@ fun layoutFlex(
   // Pass 1: lay out non-flex children with unbounded main axis, sum flex factors.
   childSizes = Array::mfill(n, Geometry.Size::zero);
   childConstraints = Array::mfill(n, constraints);
+  childMainBounds = Array::mfill(n, (0.0, Float::inf));
   flexFactors = Array::mfill(n, 0);
   flexFits = Array::mfill(n, (FlexTight() : FlexFit));
+  shrinkFactors = Array::mfill(n, 1.0);
   totalFlex = 0;
   allocatedMain = totalGap;
   crossExtent = 0.0;
 
-  makeInnerConstraints = (minM: Float, maxM: Float, stretchCross: Bool) -> {
-    cMax = if (ignoreCross) Float::inf else maxCross;
-    cMin = if (stretchCross && cMax < Float::inf) cMax else 0.0;
+  stretch = crossAlign is CrossStretch _;
+  tightCross = stretch && !ignoreCross && minCross == maxCross;
+  makeInnerConstraints = (minM: Float, maxM: Float, forceCrossOpt: ?Float) -> {
+    (cMin, cMax) = forceCrossOpt match {
+    | Some(c) -> (c, c)
+    | None() ->
+      cm = if (ignoreCross) Float::inf else maxCross;
+      (if (tightCross) cm else 0.0, cm)
+    };
     if (isHoriz) {
       BoxConstraints(minM, maxM, cMin, cMax)
     } else {
       BoxConstraints(cMin, cMax, minM, maxM)
     }
   };
-  stretch = crossAlign is CrossStretch _;
 
   for (i in Range(0, n)) {
     cid = childIds[i];
     flex = layouter.parentData(context, cid) match {
     | Some(fd @ FlexData _) ->
       flexFits.set(i, fd.fit);
+      shrinkFactors.set(i, Math.max(0.0, fd.shrink));
       Math.max(0, fd.flex)
     | _ -> 0
     };
@@ -658,12 +1199,103 @@ fun layoutFlex(
     if (flex > 0) {
       !totalFlex = totalFlex + flex
     } else {
-      ic = makeInnerConstraints(0.0, Float::inf, stretch);
+      ic = makeInnerConstraints(0.0, Float::inf, None());
       sz = layouter.measure(context, cid, ic);
       childConstraints.set(i, ic);
+      childMainBounds.set(i, (0.0, Float::inf));
       childSizes.set(i, sz);
       !allocatedMain = allocatedMain + axis.main(sz);
       !crossExtent = Math.max(crossExtent, axis.cross(sz))
+    }
+  };
+
+  // Pass 1b (multi-pass flex-shrink): when non-flex children overflow a
+  // bounded main axis, shrink children proportionally to `shrink * slack`
+  // (where `slack = naturalMain - minIntrinsicMain`) down to their memoized
+  // `min-content` size. Rigid leaves (Icon/Button/Shape) have `slack == 0`
+  // and keep their exact size, while wrapping `Text`, `Scroll`, and nested
+  // `Flex` containers shrink cleanly to fit without overflowing or crashing.
+  if (canFlex && allocatedMain > maxMain + 0.001) {
+    crossForIntrinsic = if (ignoreCross) Float::inf else maxCross;
+    minMains = Array::mfill(n, 0.0);
+    targets = Array::mfill(n, 0.0);
+    remSlacks = Array::mfill(n, 0.0);
+    locked = Array::mfill(n, false);
+    anySlack = false;
+    for (i in Range(0, n)) {
+      if (flexFactors[i] == 0 && shrinkFactors[i] > 0.0) {
+        natM = axis.main(childSizes[i]);
+        minM = Math.min(
+          natM,
+          layouter.minIntrinsic(context, childIds[i], axis, crossForIntrinsic),
+        );
+        slack = Math.max(0.0, natM - minM);
+        minMains.set(i, minM);
+        targets.set(i, natM);
+        remSlacks.set(i, slack);
+        if (slack > 0.001) !anySlack = true
+      } else {
+        locked.set(i, true)
+      }
+    };
+    if (anySlack) {
+      excess = allocatedMain - maxMain;
+      while (excess > 0.001) {
+        totalWeight = 0.0;
+        for (i in Range(0, n)) {
+          if (!locked[i] && remSlacks[i] > 0.001) {
+            !totalWeight = totalWeight + shrinkFactors[i] * remSlacks[i]
+          }
+        };
+        if (totalWeight <= 0.0) break void;
+        anyClamped = false;
+        for (i in Range(0, n)) {
+          if (!locked[i] && remSlacks[i] > 0.001) {
+            share = excess * (shrinkFactors[i] * remSlacks[i] / totalWeight);
+            if (share >= remSlacks[i]) {
+              targets.set(i, minMains[i]);
+              !excess = excess - remSlacks[i];
+              remSlacks.set(i, 0.0);
+              locked.set(i, true);
+              !anyClamped = true
+            }
+          }
+        };
+        if (!anyClamped) {
+          for (i in Range(0, n)) {
+            if (!locked[i] && remSlacks[i] > 0.001) {
+              share = excess * (shrinkFactors[i] * remSlacks[i] / totalWeight);
+              targets.set(i, Math.max(minMains[i], targets[i] - share));
+              remSlacks.set(i, Math.max(0.0, remSlacks[i] - share))
+            }
+          };
+          !excess = 0.0;
+          break void
+        }
+      };
+
+      recomputedMain = totalGap;
+      recomputedCross = 0.0;
+      for (i in Range(0, n)) {
+        if (flexFactors[i] == 0) {
+          natM = axis.main(childSizes[i]);
+          if (shrinkFactors[i] > 0.0 && targets[i] < natM - 0.001) {
+            capM = Math.max(0.0, targets[i]);
+            ic = makeInnerConstraints(0.0, capM, None());
+            sz = layouter.measure(context, childIds[i], ic);
+            childConstraints.set(i, ic);
+            childMainBounds.set(i, (0.0, capM));
+            childSizes.set(i, sz)
+          };
+          !recomputedMain = recomputedMain + axis.main(childSizes[i]);
+          !recomputedCross = Math.max(
+            recomputedCross,
+            axis.cross(childSizes[i]),
+          )
+        }
+      };
+      !allocatedMain = recomputedMain;
+      !crossExtent = recomputedCross
     }
   };
 
@@ -681,7 +1313,7 @@ fun layoutFlex(
         | FlexTight() if (canFlex) -> maxChildMain
         | _ -> 0.0
         };
-        ic = makeInnerConstraints(minChildMain, maxChildMain, stretch);
+        ic = makeInnerConstraints(minChildMain, maxChildMain, None());
         // Layout invalidation boundary: when a flex child gets tight
         // constraints on both axes, its size is fixed without measuring it
         // (matching tight panes/panels in a split/tabbed layout).
@@ -691,10 +1323,44 @@ fun layoutFlex(
           layouter.measure(context, childIds[i], ic)
         };
         childConstraints.set(i, ic);
+        childMainBounds.set(i, (minChildMain, maxChildMain));
         childSizes.set(i, sz);
         !allocatedMain = allocatedMain + axis.main(sz);
         !crossExtent = Math.max(crossExtent, axis.cross(sz))
       }
+    }
+  };
+
+  // Pass 3 (multi-pass CrossStretch): when cross axis was loose or unbounded
+  // (`minCross < maxCross`), re-measure children whose cross extent differs
+  // from `actualCross` with tight cross constraints so every sibling truly
+  // stretches to the tallest sibling (clamped to [minCross, maxCross]).
+  if (stretch && !ignoreCross && minCross < maxCross) {
+    targetCross = Math.clamp(crossExtent, minCross, maxCross);
+    anyStretched = false;
+    for (i in Range(0, n)) {
+      if (Math.abs(axis.cross(childSizes[i]) - targetCross) > 0.001) {
+        (minM, maxM) = childMainBounds[i];
+        ic = makeInnerConstraints(minM, maxM, Some(targetCross));
+        sz = if (ic.isTight()) {
+          ic.biggest()
+        } else {
+          layouter.measure(context, childIds[i], ic)
+        };
+        childConstraints.set(i, ic);
+        childSizes.set(i, sz);
+        !anyStretched = true
+      }
+    };
+    if (anyStretched) {
+      recomputedMain = totalGap;
+      recomputedCross = targetCross;
+      for (i in Range(0, n)) {
+        !recomputedMain = recomputedMain + axis.main(childSizes[i]);
+        !recomputedCross = Math.max(recomputedCross, axis.cross(childSizes[i]))
+      };
+      !allocatedMain = recomputedMain;
+      !crossExtent = recomputedCross
     }
   };
 
@@ -810,8 +1476,9 @@ fun layoutWrap(
     BoxConstraints(0.0, maxCross, 0.0, maxMain)
   };
 
-  // Measure every child loosely and group into runs.
+  // Pass 1: measure every child loosely and group into runs.
   childSizes = Array::mfill(n, Geometry.Size::zero);
+  childConstraints = Array::mfill(n, childConstraint);
   // Each run: (indices, runMainExtent, runCrossExtent).
   runs = mutable Vector<(Array<Int>, Float, Float)>[];
   curIndices = mutable Vector<Int>[];
@@ -842,6 +1509,36 @@ fun layoutWrap(
   };
 
   runCount = runs.size();
+
+  // Pass 2 (multi-pass per-run CrossStretch): re-measure shorter children in
+  // each run with tight cross constraints equal to that run's cross extent.
+  if (crossAlign is CrossStretch _) {
+    for (r in Range(0, runCount)) {
+      (indices, _oldMain, runCross) = runs[r];
+      reMain = 0.0;
+      anyStretched = false;
+      for (k in Range(0, indices.size())) {
+        idx = indices[k];
+        if (Math.abs(axis.cross(childSizes[idx]) - runCross) > 0.001) {
+          sc = if (isHoriz) {
+            BoxConstraints(0.0, maxMain, runCross, runCross)
+          } else {
+            BoxConstraints(runCross, runCross, 0.0, maxMain)
+          };
+          sz = layouter.measure(context, childIds[idx], sc);
+          childSizes.set(idx, sz);
+          childConstraints.set(idx, sc);
+          !anyStretched = true
+        };
+        itemM = axis.main(childSizes[idx]);
+        !reMain = if (k == 0) itemM else reMain + spacing + itemM
+      };
+      if (anyStretched) {
+        runs.set(r, (indices, reMain, runCross))
+      }
+    }
+  };
+
   contentMain = 0.0;
   contentCross = runSpacing * Math.max(0, runCount - 1).toFloat();
   for (run in runs) {
@@ -893,7 +1590,7 @@ fun layoutWrap(
         ChildPlacement(
           childIds[idx],
           axis.offset(posMain, posCross + localCross),
-          childConstraint,
+          childConstraints[idx],
         ),
       );
       !posMain = posMain + axis.main(sz) + stepItemGap
@@ -919,10 +1616,21 @@ fun layoutStack(
     return LayoutResult(constraints.smallest())
   };
 
+  isExpand = fit is StackExpand _;
+  expandW = isExpand && constraints.hasBoundedWidth();
+  expandH = isExpand && constraints.hasBoundedHeight();
+  needPostExpand =
+    isExpand &&
+    (!constraints.hasBoundedWidth() || !constraints.hasBoundedHeight());
   nonPosConstraints = fit match {
   | StackLoose() -> constraints.loosen()
   | StackExpand() ->
-    BoxConstraints::tight(constraints.maxWidth, constraints.maxHeight)
+    BoxConstraints(
+      if (expandW) constraints.maxWidth else 0.0,
+      constraints.maxWidth,
+      if (expandH) constraints.maxHeight else 0.0,
+      constraints.maxHeight,
+    )
   | StackPassthrough() -> constraints
   };
 
@@ -941,16 +1649,7 @@ fun layoutStack(
     | _ -> None()
     };
     stackData.set(i, sd);
-    pos = sd match {
-    | Some(d) ->
-      d.left.isSome() ||
-        d.top.isSome() ||
-        d.right.isSome() ||
-        d.bottom.isSome() ||
-        d.width.isSome() ||
-        d.height.isSome()
-    | None() -> false
-    };
+    pos = isPositionedStackData(sd);
     isPositioned.set(i, pos);
     if (!pos) {
       !hasNonPositioned = true;
@@ -969,7 +1668,26 @@ fun layoutStack(
   containerSize = if (hasNonPositioned) {
     constraints.constrain(Geometry.Size(width, height))
   } else {
-    constraints.biggest()
+    Geometry.Size(
+      if (constraints.hasBoundedWidth()) constraints.maxWidth else {
+        constraints.minWidth
+      },
+      if (constraints.hasBoundedHeight()) constraints.maxHeight else {
+        constraints.minHeight
+      },
+    )
+  };
+
+  // Pass 1b (multi-pass StackExpand on unbounded axes): expand non-positioned
+  // children to the resolved finite `containerSize` instead of `Float::inf`.
+  if (needPostExpand && hasNonPositioned) {
+    stretchC = BoxConstraints::tight(containerSize.width, containerSize.height);
+    for (i in Range(0, n)) {
+      if (!isPositioned[i] && childSizes[i] != containerSize) {
+        childConstraints.set(i, stretchC);
+        childSizes.set(i, containerSize)
+      }
+    }
   };
 
   // Pass 2: lay out positioned children against containerSize, and place all.
@@ -999,7 +1717,33 @@ fun layoutStack(
       | (_, _, Some(h)) -> Some(h)
       | _ -> None()
       };
-      pc = BoxConstraints::tightFor{width => wOpt, height => hOpt};
+      (minW, maxW) = wOpt match {
+      | Some(w) -> (w, w)
+      | None() ->
+        boundW = (d.left, d.right) match {
+        | (Some(l), _) if (containerSize.width > 0.0) ->
+          Math.max(0.0, containerSize.width - l)
+        | (_, Some(r)) if (containerSize.width > 0.0) ->
+          Math.max(0.0, containerSize.width - r)
+        | _ if (containerSize.width > 0.0) -> containerSize.width
+        | _ -> Float::inf
+        };
+        (0.0, boundW)
+      };
+      (minH, maxH) = hOpt match {
+      | Some(h) -> (h, h)
+      | None() ->
+        boundH = (d.top, d.bottom) match {
+        | (Some(t), _) if (containerSize.height > 0.0) ->
+          Math.max(0.0, containerSize.height - t)
+        | (_, Some(b)) if (containerSize.height > 0.0) ->
+          Math.max(0.0, containerSize.height - b)
+        | _ if (containerSize.height > 0.0) -> containerSize.height
+        | _ -> Float::inf
+        };
+        (0.0, boundH)
+      };
+      pc = BoxConstraints(minW, maxW, minH, maxH);
       sz = layouter.measure(context, childIds[i], pc);
       x = (d.left, d.right) match {
       | (Some(l), _) -> l
@@ -1065,7 +1809,12 @@ fun layoutScroll(
     if (allowV) 0.0 else constraints.minHeight,
     if (allowV) Float::inf else constraints.maxHeight,
   );
-  optVisible: ?VisibleWindow = if (isLazy) {
+  scrollAxisBounded = if (axis is Ui.HorizontalAxis _) {
+    constraints.hasBoundedWidth()
+  } else {
+    constraints.hasBoundedHeight()
+  };
+  optVisible: ?VisibleWindow = if (isLazy && scrollAxisBounded) {
     st = layouter.state(context, element.id);
     scrollOff = st match {
     | ScrollState(ox, oy, _, _, _) ->
@@ -1274,31 +2023,102 @@ fun layoutSplit(
   st = layouter.state(context, element.id);
   sep = resolveSplitSeparation(context, node, st);
 
-  outerW = if (constraints.hasBoundedWidth()) constraints.maxWidth else {
-    Math.max(constraints.minWidth, 200.0)
-  };
-  outerH = if (constraints.hasBoundedHeight()) constraints.maxHeight else {
-    Math.max(constraints.minHeight, 200.0)
-  };
-  totalSize = constraints.constrain(Geometry.Size(outerW, outerH));
-  totalMain = axis.main(totalSize);
-  totalCross = axis.cross(totalSize);
-  availMain = Math.max(0.0, totalMain - divThick);
-  rawFirst = sep.toOffset(availMain);
-  maxFirst = Math.max(0.0, availMain - minPane);
-  firstMain = if (availMain >= 2.0 * minPane) {
-    Math.clamp(rawFirst, minPane, maxFirst)
+  isHoriz = axis is Ui.HorizontalAxis _;
+  mainBounded = if (isHoriz) {
+    constraints.hasBoundedWidth()
   } else {
-    Math.clamp(rawFirst, 0.0, availMain)
+    constraints.hasBoundedHeight()
   };
-  secondMain = Math.max(0.0, availMain - firstMain);
+  crossBounded = if (isHoriz) {
+    constraints.hasBoundedHeight()
+  } else {
+    constraints.hasBoundedWidth()
+  };
 
-  firstC = if (axis is Ui.HorizontalAxis _) {
+  // Fast path: when bounded on both axes, tight-constrain both panes directly
+  // without measuring them (automatic layout invalidation boundary).
+  // Multi-pass fallback: when either axis is unbounded, measure both panes
+  // loosely to determine natural main/cross extents instead of magic constants.
+  (totalMain, totalCross, firstMain, secondMain) = if (
+    mainBounded &&
+    crossBounded
+  ) {
+    totalSize = constraints.constrain(
+      Geometry.Size(constraints.maxWidth, constraints.maxHeight),
+    );
+    tMain = axis.main(totalSize);
+    tCross = axis.cross(totalSize);
+    availMain = Math.max(0.0, tMain - divThick);
+    rawFirst = sep.toOffset(availMain);
+    maxFirst = Math.max(0.0, availMain - minPane);
+    fMain = if (availMain >= 2.0 * minPane) {
+      Math.clamp(rawFirst, minPane, maxFirst)
+    } else {
+      Math.clamp(rawFirst, 0.0, availMain)
+    };
+    (tMain, tCross, fMain, Math.max(0.0, availMain - fMain))
+  } else {
+    maxCross = if (isHoriz) constraints.maxHeight else constraints.maxWidth;
+    minCross = if (isHoriz) constraints.minHeight else constraints.minWidth;
+    maxMain = if (isHoriz) constraints.maxWidth else constraints.maxHeight;
+    minMain = if (isHoriz) constraints.minWidth else constraints.minHeight;
+    probeMain = if (mainBounded) {
+      Math.clamp(maxMain, minMain, maxMain)
+    } else {
+      nat0 = layouter.maxIntrinsic(
+        context,
+        element.childIds[0],
+        axis,
+        maxCross,
+      );
+      nat1 = layouter.maxIntrinsic(
+        context,
+        element.childIds[1],
+        axis,
+        maxCross,
+      );
+      Math.clamp(
+        Math.max(2.0 * minPane + divThick, nat0 + nat1 + divThick),
+        minMain,
+        maxMain,
+      )
+    };
+    availMain = Math.max(0.0, probeMain - divThick);
+    rawFirst = sep.toOffset(availMain);
+    maxFirst = Math.max(0.0, availMain - minPane);
+    fMain = if (availMain >= 2.0 * minPane) {
+      Math.clamp(rawFirst, minPane, maxFirst)
+    } else {
+      Math.clamp(rawFirst, 0.0, availMain)
+    };
+    sMain = Math.max(0.0, availMain - fMain);
+    probeCross = if (crossBounded) {
+      Math.clamp(maxCross, minCross, maxCross)
+    } else {
+      p0C = if (isHoriz) {
+        BoxConstraints(fMain, fMain, 0.0, maxCross)
+      } else {
+        BoxConstraints(0.0, maxCross, fMain, fMain)
+      };
+      p1C = if (isHoriz) {
+        BoxConstraints(sMain, sMain, 0.0, maxCross)
+      } else {
+        BoxConstraints(0.0, maxCross, sMain, sMain)
+      };
+      sz0 = layouter.measure(context, element.childIds[0], p0C);
+      sz1 = layouter.measure(context, element.childIds[1], p1C);
+      Math.clamp(Math.max(axis.cross(sz0), axis.cross(sz1)), minCross, maxCross)
+    };
+    (probeMain, probeCross, fMain, sMain)
+  };
+  totalSize = constraints.constrain(axis.size(totalMain, totalCross));
+
+  firstC = if (isHoriz) {
     BoxConstraints::tight(firstMain, totalCross)
   } else {
     BoxConstraints::tight(totalCross, firstMain)
   };
-  secondC = if (axis is Ui.HorizontalAxis _) {
+  secondC = if (isHoriz) {
     BoxConstraints::tight(secondMain, totalCross)
   } else {
     BoxConstraints::tight(totalCross, secondMain)
@@ -1315,6 +2135,8 @@ fun layoutSplit(
 
 // Static Splitted layout: first pane takes up to `maxFirstRatio` of the main
 // extent (shrinking to its natural size if smaller); second pane fills the rest.
+// Multi-pass when either axis is unbounded so panes take their natural sizes
+// instead of collapsing to 0.
 fun layoutSplitted(
   context: mutable SKStore.Context,
   node: Splitted,
@@ -1328,34 +2150,93 @@ fun layoutSplitted(
   axis = node.axis.get(context);
   maxRatio = Math.clamp(node.maxFirstRatio.get(context), 0.0, 1.0);
   gap = Math.max(0.0, node.gap.get(context));
-
-  outerW = if (constraints.hasBoundedWidth()) constraints.maxWidth else {
-    constraints.minWidth
-  };
-  outerH = if (constraints.hasBoundedHeight()) constraints.maxHeight else {
-    constraints.minHeight
-  };
-  totalSize = constraints.constrain(Geometry.Size(outerW, outerH));
-  totalMain = axis.main(totalSize);
-  totalCross = axis.cross(totalSize);
-  availMain = Math.max(0.0, totalMain - gap);
-  capFirst = availMain * maxRatio;
-
-  firstProbeC = if (axis is Ui.HorizontalAxis _) {
-    BoxConstraints(0.0, capFirst, totalCross, totalCross)
+  isHoriz = axis is Ui.HorizontalAxis _;
+  mainBounded = if (isHoriz) {
+    constraints.hasBoundedWidth()
   } else {
-    BoxConstraints(totalCross, totalCross, 0.0, capFirst)
+    constraints.hasBoundedHeight()
   };
-  firstNat = layouter.measure(context, element.childIds[0], firstProbeC);
-  firstMain = Math.min(capFirst, axis.main(firstNat));
-  secondMain = Math.max(0.0, availMain - firstMain);
+  crossBounded = if (isHoriz) {
+    constraints.hasBoundedHeight()
+  } else {
+    constraints.hasBoundedWidth()
+  };
+  maxMain = if (isHoriz) constraints.maxWidth else constraints.maxHeight;
+  minMain = if (isHoriz) constraints.minWidth else constraints.minHeight;
+  maxCross = if (isHoriz) constraints.maxHeight else constraints.maxWidth;
+  minCross = if (isHoriz) constraints.minHeight else constraints.minWidth;
 
-  firstC = if (axis is Ui.HorizontalAxis _) {
+  (totalMain, totalCross, firstMain, secondMain) = if (
+    mainBounded &&
+    crossBounded
+  ) {
+    tMain = Math.clamp(maxMain, minMain, maxMain);
+    tCross = Math.clamp(maxCross, minCross, maxCross);
+    availMain = Math.max(0.0, tMain - gap);
+    capFirst = availMain * maxRatio;
+    firstProbeC = if (isHoriz) {
+      BoxConstraints(0.0, capFirst, tCross, tCross)
+    } else {
+      BoxConstraints(tCross, tCross, 0.0, capFirst)
+    };
+    firstNat = layouter.measure(context, element.childIds[0], firstProbeC);
+    fMain = Math.min(capFirst, axis.main(firstNat));
+    (tMain, tCross, fMain, Math.max(0.0, availMain - fMain))
+  } else {
+    // Pass 1: resolve main axis (from bounded max or natural intrinsic widths),
+    // then measure both panes with loose cross to find their real cross extent.
+    tMain = if (mainBounded) {
+      Math.clamp(maxMain, minMain, maxMain)
+    } else {
+      nat0 = layouter.maxIntrinsic(
+        context,
+        element.childIds[0],
+        axis,
+        maxCross,
+      );
+      nat1 = layouter.maxIntrinsic(
+        context,
+        element.childIds[1],
+        axis,
+        maxCross,
+      );
+      Math.clamp(nat0 + nat1 + gap, minMain, maxMain)
+    };
+    availMain = Math.max(0.0, tMain - gap);
+    capFirst = if (mainBounded) availMain * maxRatio else availMain;
+    firstProbeC = if (isHoriz) {
+      BoxConstraints(0.0, capFirst, 0.0, maxCross)
+    } else {
+      BoxConstraints(0.0, maxCross, 0.0, capFirst)
+    };
+    firstNat = layouter.measure(context, element.childIds[0], firstProbeC);
+    fMain = Math.min(capFirst, axis.main(firstNat));
+    sMain = Math.max(0.0, availMain - fMain);
+    tCross = if (crossBounded) {
+      Math.clamp(maxCross, minCross, maxCross)
+    } else {
+      secondProbeC = if (isHoriz) {
+        BoxConstraints(sMain, sMain, 0.0, maxCross)
+      } else {
+        BoxConstraints(0.0, maxCross, sMain, sMain)
+      };
+      secondNat = layouter.measure(context, element.childIds[1], secondProbeC);
+      Math.clamp(
+        Math.max(axis.cross(firstNat), axis.cross(secondNat)),
+        minCross,
+        maxCross,
+      )
+    };
+    (tMain, tCross, fMain, sMain)
+  };
+  totalSize = constraints.constrain(axis.size(totalMain, totalCross));
+
+  firstC = if (isHoriz) {
     BoxConstraints::tight(firstMain, totalCross)
   } else {
     BoxConstraints::tight(totalCross, firstMain)
   };
-  secondC = if (axis is Ui.HorizontalAxis _) {
+  secondC = if (isHoriz) {
     BoxConstraints::tight(secondMain, totalCross)
   } else {
     BoxConstraints::tight(totalCross, secondMain)
