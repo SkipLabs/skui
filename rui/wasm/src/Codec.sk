@@ -449,15 +449,21 @@ fun decodeDecoration(v: JSON.Value): RUi.Decoration {
 
 fun decodeParentData(optRaw: ?JSON.Value): ?RUi.ParentData {
   optRaw.flatMap(jsonAsOptObject).flatMap(o -> {
-    if (objGet(o, "flex").isSome() || objGet(o, "fitloose").isSome()) {
+    if (
+      objGet(o, "flex").isSome() ||
+      objGet(o, "fitloose").isSome() ||
+      objGet(o, "shrink").isSome()
+    ) {
       flex = objGet(o, "flex").map(x -> jsonAsInt(x, 0)).default(0);
       loose = objGet(o, "fitloose")
         .map(x -> jsonAsBool(x, false))
         .default(false);
+      shrink = objGet(o, "shrink").map(x -> jsonAsFloat(x, 1.0)).default(1.0);
       Some(
         (RUi.FlexData{
           flex,
           fit => if (loose) RUi.FlexLoose() else RUi.FlexTight(),
+          shrink,
         } : RUi.ParentData),
       )
     } else if (

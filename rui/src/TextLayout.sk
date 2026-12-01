@@ -784,6 +784,100 @@ fun shapeText(
   )
 }
 
+// Computes the minimum non-overflowing content width of `rawText` (CSS
+// `min-content` width):
+// - `TextWordWrap(seps)`: widest word between separators across all hard lines.
+// - `TextCharWrap()`: widest single character across all hard lines.
+// - `TextNoWrap()` with `TextOverrunVisible()`: widest full unwrapped line.
+// - `TextNoWrap()` with clip/ellipsis overrun: ellipsis width (or 0.0).
+fun measureMinTextWidth(
+  context: mutable SKStore.Context,
+  fonts: FontStore,
+  rawText: String,
+  spec: FontSpec,
+  layoutStyle: TextLayoutStyle = TextLayoutStyle::default,
+): Float {
+  optFace = fonts.face(context, spec);
+  transformed = applyTextTransform(rawText, layoutStyle.transform);
+  hardLines = splitHardLines(transformed);
+  layoutStyle.wrapping match {
+  | TextNoWrap() ->
+    layoutStyle.overrun match {
+    | TextOverrunVisible() ->
+      maxW = 0.0;
+      for (hl in hardLines) {
+        w = measureSliceWidth(
+          context,
+          fonts,
+          spec,
+          optFace,
+          hl.chars().collect(Array),
+        );
+        !maxW = Math.max(maxW, w)
+      };
+      maxW
+    | TextOverrunLeadingChar(optEl)
+    | TextOverrunCenterChar(optEl)
+    | TextOverrunEndingChar(optEl)
+    | TextOverrunLeadingWord(optEl, _)
+    | TextOverrunCenterWord(optEl, _)
+    | TextOverrunEndingWord(optEl, _) ->
+      optEl match {
+      | Some(ch) -> measureSliceWidth(context, fonts, spec, optFace, Array[ch])
+      | None() -> 0.0
+      }
+    }
+  | TextCharWrap() ->
+    maxW = 0.0;
+    for (hl in hardLines) {
+      steps = measureCharSteps(
+        context,
+        fonts,
+        spec,
+        optFace,
+        hl.chars().collect(Array),
+      );
+      for (s in steps) !maxW = Math.max(maxW, s)
+    };
+    maxW
+  | TextWordWrap(seps) ->
+    maxW = 0.0;
+    for (hl in hardLines) {
+      chars = hl.chars().collect(Array);
+      n = chars.size();
+      start = 0;
+      i = 0;
+      while (i < n) {
+        if (seps.test(chars[i])) {
+          if (i > start) {
+            w = measureSliceWidth(
+              context,
+              fonts,
+              spec,
+              optFace,
+              chars.slice(start, i),
+            );
+            !maxW = Math.max(maxW, w)
+          };
+          !start = i + 1
+        };
+        !i = i + 1
+      };
+      if (n > start) {
+        w = measureSliceWidth(
+          context,
+          fonts,
+          spec,
+          optFace,
+          chars.slice(start, n),
+        );
+        !maxW = Math.max(maxW, w)
+      }
+    };
+    maxW
+  }
+}
+
 // Draws a single horizontal decoration line (Solid, Double, Dashed, Dotted, Wavy).
 private fun emitDecorationStroke(
   support: Ui.DrawableSupport,
