@@ -521,6 +521,17 @@ private fun computeIntrinsic(
       };
       best
     }
+  | node @ Grid _ ->
+    computeGridIntrinsic(
+      context,
+      node,
+      element,
+      axis,
+      isMin,
+      crossExtent,
+      elementsHdl,
+      self,
+    )
   | Stack _ ->
     best = 0.0;
     for (cid in element.childIds) {
@@ -636,6 +647,7 @@ fun computeLayout(
   element.node match {
   | node @ Flex _ -> layoutFlex(context, node, element, constraints, layouter)
   | node @ Wrap _ -> layoutWrap(context, node, element, constraints, layouter)
+  | node @ Grid _ -> layoutGrid(context, node, element, constraints, layouter)
   | node @ Stack _ -> layoutStack(context, node, element, constraints, layouter)
   | node @ Padding _ ->
     layoutPadding(context, node, element, constraints, layouter)
@@ -2249,6 +2261,850 @@ fun layoutSplitted(
       ChildPlacement(element.childIds[1], secondOff, secondC),
     ],
   )
+}
+
+// ============================================================================
+// 2D Multi-Pass Grid Layout (`layoutGrid` + `computeGridIntrinsic`)
+// ============================================================================
+
+private class GridPlacedItem(
+  childIndex: Int,
+  col: Int,
+  row: Int,
+  colSpan: Int,
+  rowSpan: Int,
+  justifySelf: CrossAxisAlignment,
+  alignSelf: CrossAxisAlignment,
+)
+
+private fun trackMinEstimate(track: GridTrack, avail: Float): Float {
+  track match {
+  | GridPx(px) -> Math.max(0.0, px)
+  | GridPercent(p) ->
+    if (avail < Float::inf) Math.max(0.0, avail * p / 100.0) else 0.0
+  | GridMinMax(lo, hi) ->
+    loEst = trackMinEstimate(lo, avail);
+    if (loEst > 0.0) loEst else trackMinEstimate(hi, avail)
+  | GridRepeat(cnt, ts) ->
+    reps = if (cnt > 0) cnt else 1;
+    sum = 0.0;
+    for (t in ts) !sum = sum + trackMinEstimate(t, avail);
+    sum * reps.toFloat()
+  | _ -> 0.0
+  }
+}
+
+private fun expandGridTracks(
+  tracks: Array<GridTrack>,
+  avail: Float,
+  gap: Float,
+): (Array<GridTrack>, Array<Bool>) {
+  out = mutable Vector<GridTrack>[];
+  autoFit = mutable Vector<Bool>[];
+  for (tr in tracks) {
+    tr match {
+    | GridRepeat(cnt, sub) if (!sub.isEmpty()) ->
+      if (cnt > 0) {
+        for (_ in Range(0, cnt)) {
+          for (s in sub) {
+            out.push(s);
+            autoFit.push(false)
+          }
+        }
+      } else {
+        // Auto-fill (-1) or auto-fit (-2): fit as many repetitions as possible
+        // inside `avail` based on each sub-track's minimum definite size.
+        isAutoFit = cnt == -2;
+        repMin = gap * Math.max(0, sub.size() - 1).toFloat();
+        for (s in sub) !repMin = repMin + trackMinEstimate(s, avail);
+        reps = if (avail < Float::inf && repMin > 0.0) {
+          Math.max(1, Math.floor((avail + gap) / (repMin + gap)).toInt())
+        } else {
+          1
+        };
+        for (_ in Range(0, reps)) {
+          for (s in sub) {
+            out.push(s);
+            autoFit.push(isAutoFit)
+          }
+        }
+      }
+    | other ->
+      out.push(other);
+      autoFit.push(false)
+    }
+  };
+  (out.toArray(), autoFit.toArray())
+}
+
+private fun buildGridAreaRects(
+  areas: Array<Array<String>>,
+): (Map<String, (Int, Int, Int, Int)>, Int, Int) {
+  bounds = mutable Map<String, (Int, Int, Int, Int)>[]; // name -> (minC, minR, maxC, maxR)
+  numRows = areas.size();
+  numCols = 0;
+  for (r in Range(0, numRows)) {
+    row = areas[r];
+    if (row.size() > numCols) !numCols = row.size();
+    for (c in Range(0, row.size())) {
+      name = row[c].trim();
+      if (name.isEmpty() || name == ".") continue;
+      bounds.maybeGet(name) match {
+      | None() -> bounds.set(name, (c, r, c, r))
+      | Some((c0, r0, c1, r1)) ->
+        bounds.set(
+          name,
+          (Math.min(c0, c), Math.min(r0, r), Math.max(c1, c), Math.max(r1, r)),
+        )
+      }
+    }
+  };
+  out = mutable Map<String, (Int, Int, Int, Int)>[];
+  for (name => rect in bounds) {
+    (c0, r0, c1, r1) = rect;
+    out.set(name, (c0, r0, c1 - c0 + 1, r1 - r0 + 1))
+  };
+  (out.chill(), numCols, numRows)
+}
+
+// Places all Grid children (explicit areas/coords first, single-axis locked
+// second, auto-placed third respecting row/column flow and `dense` packing).
+private fun placeGridItems(
+  childCount: Int,
+  childGridData: Array<?GridData>,
+  explicitCols: Int,
+  explicitRows: Int,
+  areaRects: Map<String, (Int, Int, Int, Int)>,
+  autoFlow: GridAutoFlow,
+  defaultJustify: CrossAxisAlignment,
+  defaultAlign: CrossAxisAlignment,
+): (Array<GridPlacedItem>, Int, Int) {
+  (isRowFlow, dense) = autoFlow match {
+  | GridFlowRow(d) -> (true, d)
+  | GridFlowColumn(d) -> (false, d)
+  };
+  numCols = Math.max(1, explicitCols);
+  numRows = Math.max(if (isRowFlow) 0 else 1, explicitRows);
+  occupied = mutable Set<(Int, Int)>[];
+  placed = Array::mfill(childCount, (None() : ?GridPlacedItem));
+
+  isFree = (c0: Int, r0: Int, cs: Int, rs: Int) -> {
+    for (dc in Range(0, cs)) {
+      for (dr in Range(0, rs)) {
+        if (occupied.contains((c0 + dc, r0 + dr))) return false
+      }
+    };
+    true
+  };
+  markUsed = (c0: Int, r0: Int, cs: Int, rs: Int) -> {
+    for (dc in Range(0, cs)) {
+      for (dr in Range(0, rs)) {
+        occupied.add((c0 + dc, r0 + dr))
+      }
+    };
+    if (c0 + cs > numCols) !numCols = c0 + cs;
+    if (r0 + rs > numRows) !numRows = r0 + rs
+  };
+
+  // Pass 1a: Named areas & fully explicit (column + row) items.
+  for (i in Range(0, childCount)) {
+    gdOpt = childGridData[i];
+    jSelf = gdOpt.flatMap(g -> g.justifySelf).default(defaultJustify);
+    aSelf = gdOpt.flatMap(g -> g.alignSelf).default(defaultAlign);
+    gdOpt.each(gd -> {
+      gd.area.flatMap(a -> areaRects.maybeGet(a)) match {
+      | Some((c, r, cs, rs)) ->
+        markUsed(c, r, cs, rs);
+        placed.set(i, Some(GridPlacedItem(i, c, r, cs, rs, jSelf, aSelf)))
+      | None() ->
+        (gd.column, gd.row) match {
+        | (Some(c1), Some(r1)) ->
+          c = Math.max(0, c1 - 1);
+          r = Math.max(0, r1 - 1);
+          cs = Math.max(1, gd.columnSpan);
+          rs = Math.max(1, gd.rowSpan);
+          markUsed(c, r, cs, rs);
+          placed.set(i, Some(GridPlacedItem(i, c, r, cs, rs, jSelf, aSelf)))
+        | _ -> void
+        }
+      }
+    })
+  };
+
+  // Pass 1b: Items locked on one axis only (`row` or `column`).
+  for (i in Range(0, childCount)) {
+    if (placed[i].isSome()) continue;
+    childGridData[i].each(gd -> {
+      jSelf = gd.justifySelf.default(defaultJustify);
+      aSelf = gd.alignSelf.default(defaultAlign);
+      cs = Math.max(1, gd.columnSpan);
+      rs = Math.max(1, gd.rowSpan);
+      (gd.column, gd.row) match {
+      | (None(), Some(r1)) ->
+        r = Math.max(0, r1 - 1);
+        c = 0;
+        while (!isFree(c, r, cs, rs)) !c = c + 1;
+        markUsed(c, r, cs, rs);
+        placed.set(i, Some(GridPlacedItem(i, c, r, cs, rs, jSelf, aSelf)))
+      | (Some(c1), None()) ->
+        c = Math.max(0, c1 - 1);
+        r = 0;
+        while (!isFree(c, r, cs, rs)) !r = r + 1;
+        markUsed(c, r, cs, rs);
+        placed.set(i, Some(GridPlacedItem(i, c, r, cs, rs, jSelf, aSelf)))
+      | _ -> void
+      }
+    })
+  };
+
+  // Pass 1c: Auto-placed items following `GridFlowRow` / `GridFlowColumn`.
+  curC = 0;
+  curR = 0;
+  for (i in Range(0, childCount)) {
+    if (placed[i].isSome()) continue;
+    gdOpt = childGridData[i];
+    jSelf = gdOpt.flatMap(g -> g.justifySelf).default(defaultJustify);
+    aSelf = gdOpt.flatMap(g -> g.alignSelf).default(defaultAlign);
+    cs = gdOpt.map(g -> Math.max(1, g.columnSpan)).default(1);
+    rs = gdOpt.map(g -> Math.max(1, g.rowSpan)).default(1);
+
+    if (dense) {
+      !curC = 0;
+      !curR = 0
+    };
+    if (isRowFlow) {
+      if (cs > numCols) !numCols = cs;
+      loop {
+        if (curC + cs > numCols) {
+          !curC = 0;
+          !curR = curR + 1
+        };
+        if (isFree(curC, curR, cs, rs)) {
+          markUsed(curC, curR, cs, rs);
+          placed.set(
+            i,
+            Some(GridPlacedItem(i, curC, curR, cs, rs, jSelf, aSelf)),
+          );
+          !curC = curC + cs;
+          break void
+        };
+        !curC = curC + 1
+      }
+    } else {
+      if (rs > numRows) !numRows = rs;
+      loop {
+        if (curR + rs > numRows) {
+          !curR = 0;
+          !curC = curC + 1
+        };
+        if (isFree(curC, curR, cs, rs)) {
+          markUsed(curC, curR, cs, rs);
+          placed.set(
+            i,
+            Some(GridPlacedItem(i, curC, curR, cs, rs, jSelf, aSelf)),
+          );
+          !curR = curR + rs;
+          break void
+        };
+        !curR = curR + 1
+      }
+    }
+  };
+
+  result = Array::fillBy(childCount, i -> placed[i].fromSome());
+  (result, numCols, Math.max(1, numRows))
+}
+
+private fun decomposeTrack(tr: GridTrack): (GridTrack, GridTrack) {
+  tr match {
+  | GridMinMax(lo, hi) -> (lo, hi)
+  | GridFr(f) -> (GridMinContent(), GridFr(f))
+  | GridAuto() -> (GridMinContent(), GridMaxContent())
+  | other -> (other, other)
+  }
+}
+
+private fun trackIsIntrinsicSpec(spec: GridTrack): Bool {
+  spec match {
+  | GridAuto()
+  | GridMinContent()
+  | GridMaxContent() ->
+    true
+  | _ -> false
+  }
+}
+
+// Generic CSS Grid single-axis track sizing algorithm (used for columns first,
+// then for rows once exact cell widths are known).
+private fun resolveGridTrackSizes(
+  tracks: Array<GridTrack>,
+  autoFitFlags: Array<Bool>,
+  avail: Float,
+  gap: Float,
+  itemSpans: Array<(Int, Int, Int)>, // (itemIdx, startTrack, span)
+  measureMin: Int -> Float,
+  measureMax: Int -> Float,
+): Array<Float> {
+  n = tracks.size();
+  if (n == 0) return Array[];
+
+  minSpecs = Array::mfill(n, (GridAuto() : GridTrack));
+  maxSpecs = Array::mfill(n, (GridAuto() : GridTrack));
+  bases = Array::mfill(n, 0.0);
+  limits = Array::mfill(n, Float::inf);
+  fixedMax = Array::mfill(n, Float::inf);
+  frFactors = Array::mfill(n, 0.0);
+  isIntrinsicMin = Array::mfill(n, false);
+  isIntrinsicMax = Array::mfill(n, false);
+  hasItem = Array::mfill(n, false);
+
+  for (t in Range(0, n)) {
+    (lo, hi) = decomposeTrack(tracks[t]);
+    minSpecs.set(t, lo);
+    maxSpecs.set(t, hi);
+
+    loVal = lo match {
+    | GridPx(px) -> Math.max(0.0, px)
+    | GridPercent(p) ->
+      if (avail < Float::inf) Math.max(0.0, avail * p / 100.0) else 0.0
+    | _ ->
+      isIntrinsicMin.set(t, true);
+      0.0
+    };
+    bases.set(t, loVal);
+
+    hi match {
+    | GridPx(px) ->
+      cl = Math.max(loVal, px);
+      limits.set(t, cl);
+      fixedMax.set(t, cl)
+    | GridPercent(p) if (avail < Float::inf) ->
+      cl = Math.max(loVal, avail * p / 100.0);
+      limits.set(t, cl);
+      fixedMax.set(t, cl)
+    | GridFr(f) ->
+      frFactors.set(t, Math.max(0.0, f));
+      limits.set(t, Float::inf)
+    | _ ->
+      isIntrinsicMax.set(t, true);
+      limits.set(t, loVal)
+    }
+  };
+
+  // Mark which tracks contain at least one item (for `auto-fit` collapse).
+  for (sp in itemSpans) {
+    (_, t0, span) = sp;
+    for (k in Range(0, span)) {
+      if (t0 + k < n) hasItem.set(t0 + k, true)
+    }
+  };
+
+  // Intrinsic sizing pass 1: single-span items (span == 1).
+  for (sp in itemSpans) {
+    (itemIdx, t0, span) = sp;
+    if (span != 1 || t0 >= n) continue;
+    if (!isIntrinsicMin[t0] && !isIntrinsicMax[t0]) continue;
+    needMin = minSpecs[t0] is GridMinContent _ || minSpecs[t0] is GridAuto _;
+    needMax =
+      minSpecs[t0] is GridMaxContent _ ||
+      maxSpecs[t0] is GridMaxContent _ ||
+      maxSpecs[t0] is GridAuto _;
+    mMin = if (needMin || maxSpecs[t0] is GridMinContent _) {
+      measureMin(itemIdx)
+    } else {
+      0.0
+    };
+    mMax = if (needMax) measureMax(itemIdx) else mMin;
+
+    if (isIntrinsicMin[t0]) {
+      req = if (minSpecs[t0] is GridMaxContent _) mMax else mMin;
+      clamped = Math.min(req, fixedMax[t0]);
+      if (clamped > bases[t0]) bases.set(t0, clamped)
+    };
+    if (isIntrinsicMax[t0]) {
+      req = if (maxSpecs[t0] is GridMinContent _) mMin else mMax;
+      clamped = Math.min(Math.max(bases[t0], req), fixedMax[t0]);
+      if (clamped > limits[t0]) limits.set(t0, clamped)
+    }
+  };
+
+  // Intrinsic sizing pass 2: multi-span items (span > 1).
+  for (sp in itemSpans) {
+    (itemIdx, t0, span) = sp;
+    if (span <= 1) continue;
+    endT = Math.min(n, t0 + span);
+    intrMinTargets = mutable Vector<Int>[];
+    intrMaxTargets = mutable Vector<Int>[];
+    for (t in Range(t0, endT)) {
+      if (isIntrinsicMin[t]) intrMinTargets.push(t);
+      if (isIntrinsicMax[t]) intrMaxTargets.push(t)
+    };
+    if (intrMinTargets.isEmpty() && intrMaxTargets.isEmpty()) continue;
+    spanGaps = gap * Math.max(0, endT - t0 - 1).toFloat();
+    if (!intrMinTargets.isEmpty()) {
+      mMin = measureMin(itemIdx);
+      curSum = spanGaps;
+      for (t in Range(t0, endT)) !curSum = curSum + bases[t];
+      extra = mMin - curSum;
+      if (extra > 0.001) {
+        share = extra / intrMinTargets.size().toFloat();
+        for (t in intrMinTargets) {
+          nv = Math.min(fixedMax[t], bases[t] + share);
+          bases.set(t, nv);
+          if (limits[t] < nv) limits.set(t, nv)
+        }
+      }
+    };
+    if (!intrMaxTargets.isEmpty()) {
+      mMax = measureMax(itemIdx);
+      curSum = spanGaps;
+      for (t in Range(t0, endT)) {
+        lim = if (limits[t] < Float::inf) limits[t] else bases[t];
+        !curSum = curSum + lim
+      };
+      extra = mMax - curSum;
+      if (extra > 0.001) {
+        share = extra / intrMaxTargets.size().toFloat();
+        for (t in intrMaxTargets) {
+          nv = Math.min(fixedMax[t], Math.max(bases[t], limits[t]) + share);
+          limits.set(t, nv)
+        }
+      }
+    }
+  };
+
+  // Collapse empty `auto-fit` tracks to 0.
+  for (t in Range(0, n)) {
+    if (t < autoFitFlags.size() && autoFitFlags[t] && !hasItem[t]) {
+      bases.set(t, 0.0);
+      limits.set(t, 0.0);
+      frFactors.set(t, 0.0)
+    }
+  };
+
+  // Maximize non-fr tracks from `bases` up to finite `limits`.
+  sizes = Array::mfill(n, 0.0);
+  for (t in Range(0, n)) sizes.set(t, bases[t]);
+  totalGap = gap * Math.max(0, n - 1).toFloat();
+
+  if (avail >= Float::inf) {
+    for (t in Range(0, n)) {
+      if (frFactors[t] == 0.0 && limits[t] < Float::inf) {
+        sizes.set(t, Math.max(bases[t], limits[t]))
+      }
+    }
+  } else {
+    used = totalGap;
+    for (t in Range(0, n)) !used = used + sizes[t];
+    freeForGrowth = Math.max(0.0, avail - used);
+    if (freeForGrowth > 0.001) {
+      // Water-fill growth of non-fr tracks from `bases` to `limits`.
+      growDone = Array::mfill(n, false);
+      while (freeForGrowth > 0.001) {
+        active = 0;
+        for (t in Range(0, n)) {
+          if (
+            !growDone[t] &&
+            frFactors[t] == 0.0 &&
+            limits[t] < Float::inf &&
+            limits[t] > sizes[t] + 0.001
+          ) {
+            !active = active + 1
+          }
+        };
+        if (active == 0) break void;
+        share = freeForGrowth / active.toFloat();
+        anyHit = false;
+        for (t in Range(0, n)) {
+          if (
+            !growDone[t] &&
+            frFactors[t] == 0.0 &&
+            limits[t] < Float::inf &&
+            limits[t] > sizes[t] + 0.001
+          ) {
+            room = limits[t] - sizes[t];
+            if (share >= room) {
+              sizes.set(t, limits[t]);
+              !freeForGrowth = freeForGrowth - room;
+              growDone.set(t, true);
+              !anyHit = true
+            }
+          }
+        };
+        if (!anyHit) {
+          for (t in Range(0, n)) {
+            if (
+              !growDone[t] &&
+              frFactors[t] == 0.0 &&
+              limits[t] < Float::inf &&
+              limits[t] > sizes[t] + 0.001
+            ) {
+              sizes.set(t, sizes[t] + share)
+            }
+          };
+          !freeForGrowth = 0.0;
+          break void
+        }
+      }
+    }
+  };
+
+  // Expand flexible (`fr`) tracks (CSS Grid §11.7.1 water-filling).
+  hasAnyFr = false;
+  for (t in Range(0, n)) {
+    if (frFactors[t] > 0.0) {
+      !hasAnyFr = true;
+      break void
+    }
+  };
+  if (hasAnyFr) {
+    if (avail < Float::inf) {
+      lockedFr = Array::mfill(n, false);
+      loop {
+        fixedUsed = totalGap;
+        frSum = 0.0;
+        for (t in Range(0, n)) {
+          if (frFactors[t] > 0.0 && !lockedFr[t]) {
+            !frSum = frSum + frFactors[t]
+          } else {
+            !fixedUsed = fixedUsed + sizes[t]
+          }
+        };
+        if (frSum <= 0.0) break void;
+        freeFr = Math.max(0.0, avail - fixedUsed);
+        denom = Math.max(1.0, frSum);
+        pxPerFr = freeFr / denom;
+        anyLocked = false;
+        for (t in Range(0, n)) {
+          if (frFactors[t] > 0.0 && !lockedFr[t]) {
+            hyp = pxPerFr * frFactors[t];
+            if (hyp < bases[t] - 0.001) {
+              sizes.set(t, bases[t]);
+              lockedFr.set(t, true);
+              !anyLocked = true
+            }
+          }
+        };
+        if (!anyLocked) {
+          for (t in Range(0, n)) {
+            if (frFactors[t] > 0.0 && !lockedFr[t]) {
+              sizes.set(t, pxPerFr * frFactors[t])
+            }
+          };
+          break void
+        }
+      }
+    } else {
+      // Unbounded Grid axis: size `fr` tracks proportionally so every track
+      // fits its content base size cleanly.
+      pxPerFr = 0.0;
+      for (t in Range(0, n)) {
+        if (frFactors[t] > 0.0) {
+          !pxPerFr = Math.max(pxPerFr, bases[t] / frFactors[t])
+        }
+      };
+      for (t in Range(0, n)) {
+        if (frFactors[t] > 0.0) {
+          sizes.set(t, Math.max(bases[t], pxPerFr * frFactors[t]))
+        }
+      }
+    }
+  };
+
+  sizes.chill()
+}
+
+private fun alignInsideCell(
+  align: CrossAxisAlignment,
+  cellExtent: Float,
+  childExtent: Float,
+): Float {
+  align match {
+  | CrossStart()
+  | CrossStretch() ->
+    0.0
+  | CrossEnd() -> cellExtent - childExtent
+  | CrossCenter() -> (cellExtent - childExtent) * 0.5
+  }
+}
+
+private fun computeGridIntrinsic(
+  context: mutable SKStore.Context,
+  node: Grid,
+  element: Element,
+  axis: IntrinsicAxis,
+  isMin: Bool,
+  crossExtent: Float,
+  elementsHdl: SKStore.EHandle<ElementId, Element>,
+  self: SKStore.LHandle<IntrinsicKey, FloatFile>,
+): Float {
+  childIds = element.childIds;
+  n = childIds.size();
+  rawCols = node.columns.get(context);
+  rawRows = node.rows.get(context);
+  areas = node.areas.get(context);
+  autoCol = node.autoColumns.get(context);
+  autoRow = node.autoRows.get(context);
+  autoFlow = node.autoFlow.get(context);
+  rowGap = Math.max(0.0, node.rowGap.get(context));
+  colGap = Math.max(0.0, node.columnGap.get(context));
+  defJ = node.justifyItems.get(context);
+  defA = node.alignItems.get(context);
+
+  (areaRects, areaCols, areaRows) = buildGridAreaRects(areas);
+  (expCols, afCols) = expandGridTracks(rawCols, Float::inf, colGap);
+  (expRows, afRows) = expandGridTracks(rawRows, Float::inf, rowGap);
+  gridData = Array::fillBy(n, i ->
+    elementsHdl.get(context, childIds[i]).parentData match {
+    | Some(gd @ GridData _) -> Some(gd)
+    | _ -> None()
+    }
+  );
+  (placed, numCols, numRows) = placeGridItems(
+    n,
+    gridData,
+    Math.max(expCols.size(), areaCols),
+    Math.max(expRows.size(), areaRows),
+    areaRects,
+    autoFlow,
+    defJ,
+    defA,
+  );
+
+  query = (cid: ElementId, ax: IntrinsicAxis, mFlag: Bool, cross: Float) ->
+    self.get(context, IntrinsicKey(cid, ax, mFlag, cross)).value;
+
+  if (axis is IntrinsicWidth _) {
+    fullCols = Array::fillBy(numCols, c ->
+      if (c < expCols.size()) expCols[c] else autoCol
+    );
+    colSpans = placed.map(p -> (p.childIndex, p.col, p.colSpan));
+    colWidths = resolveGridTrackSizes(
+      fullCols,
+      afCols,
+      Float::inf,
+      colGap,
+      colSpans,
+      idx -> query(childIds[idx], IntrinsicWidth(), true, Float::inf),
+      idx -> query(childIds[idx], IntrinsicWidth(), isMin, Float::inf),
+    );
+    total = colGap * Math.max(0, numCols - 1).toFloat();
+    for (w in colWidths) !total = total + w;
+    total
+  } else {
+    // Height query: resolve column widths at `crossExtent` first so wrapped
+    // text inside grid cells reports exact row height!
+    availW = crossExtent;
+    (expColsH, afColsH) = expandGridTracks(rawCols, availW, colGap);
+    fullCols = Array::fillBy(numCols, c ->
+      if (c < expColsH.size()) expColsH[c] else autoCol
+    );
+    colSpans = placed.map(p -> (p.childIndex, p.col, p.colSpan));
+    colWidths = resolveGridTrackSizes(
+      fullCols,
+      afColsH,
+      availW,
+      colGap,
+      colSpans,
+      idx -> query(childIds[idx], IntrinsicWidth(), true, Float::inf),
+      idx -> query(childIds[idx], IntrinsicWidth(), false, Float::inf),
+    );
+    cellWFor = (p: GridPlacedItem) -> {
+      w = colGap * Math.max(0, p.colSpan - 1).toFloat();
+      for (dc in Range(0, p.colSpan)) {
+        if (p.col + dc < colWidths.size()) !w = w + colWidths[p.col + dc]
+      };
+      w
+    };
+    fullRows = Array::fillBy(numRows, r ->
+      if (r < expRows.size()) expRows[r] else autoRow
+    );
+    rowSpans = placed.map(p -> (p.childIndex, p.row, p.rowSpan));
+    placedByIdx = Array::mfill(n, (None() : ?GridPlacedItem));
+    for (p in placed) placedByIdx.set(p.childIndex, Some(p));
+    rowHeights = resolveGridTrackSizes(
+      fullRows,
+      afRows,
+      Float::inf,
+      rowGap,
+      rowSpans,
+      idx -> {
+        cw = placedByIdx[idx].map(cellWFor).default(Float::inf);
+        query(childIds[idx], IntrinsicHeight(), true, cw)
+      },
+      idx -> {
+        cw = placedByIdx[idx].map(cellWFor).default(Float::inf);
+        query(childIds[idx], IntrinsicHeight(), isMin, cw)
+      },
+    );
+    total = rowGap * Math.max(0, numRows - 1).toFloat();
+    for (h in rowHeights) !total = total + h;
+    total
+  }
+}
+
+fun layoutGrid(
+  context: mutable SKStore.Context,
+  node: Grid,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  childIds = element.childIds;
+  n = childIds.size();
+  rawCols = node.columns.get(context);
+  rawRows = node.rows.get(context);
+  areas = node.areas.get(context);
+  autoCol = node.autoColumns.get(context);
+  autoRow = node.autoRows.get(context);
+  autoFlow = node.autoFlow.get(context);
+  rowGap = Math.max(0.0, node.rowGap.get(context));
+  colGap = Math.max(0.0, node.columnGap.get(context));
+  defJ = node.justifyItems.get(context);
+  defA = node.alignItems.get(context);
+  jContent = node.justifyContent.get(context);
+  aContent = node.alignContent.get(context);
+
+  availW = if (constraints.hasBoundedWidth()) constraints.maxWidth else {
+    Float::inf
+  };
+  availH = if (constraints.hasBoundedHeight()) constraints.maxHeight else {
+    Float::inf
+  };
+
+  (areaRects, areaCols, areaRows) = buildGridAreaRects(areas);
+  (expCols, afCols) = expandGridTracks(rawCols, availW, colGap);
+  (expRows, afRows) = expandGridTracks(rawRows, availH, rowGap);
+
+  gridData = Array::fillBy(n, i ->
+    layouter.parentData(context, childIds[i]) match {
+    | Some(gd @ GridData _) -> Some(gd)
+    | _ -> None()
+    }
+  );
+  (placed, numCols, numRows) = placeGridItems(
+    n,
+    gridData,
+    Math.max(expCols.size(), areaCols),
+    Math.max(expRows.size(), areaRows),
+    areaRects,
+    autoFlow,
+    defJ,
+    defA,
+  );
+
+  fullCols = Array::fillBy(numCols, c ->
+    if (c < expCols.size()) expCols[c] else autoCol
+  );
+  fullRows = Array::fillBy(numRows, r ->
+    if (r < expRows.size()) expRows[r] else autoRow
+  );
+
+  // Pass 1: Resolve column track widths.
+  colSpans = placed.map(p -> (p.childIndex, p.col, p.colSpan));
+  colWidths = resolveGridTrackSizes(
+    fullCols,
+    afCols,
+    availW,
+    colGap,
+    colSpans,
+    idx -> layouter.minIntrinsicWidth(context, childIds[idx], Float::inf),
+    idx -> layouter.maxIntrinsicWidth(context, childIds[idx], Float::inf),
+  );
+
+  // Compute exact cell width for every placed item.
+  cellWidths = Array::mfill(n, 0.0);
+  placedByIdx = Array::mfill(n, (None() : ?GridPlacedItem));
+  for (p in placed) {
+    w = colGap * Math.max(0, p.colSpan - 1).toFloat();
+    for (dc in Range(0, p.colSpan)) {
+      if (p.col + dc < colWidths.size()) !w = w + colWidths[p.col + dc]
+    };
+    cellWidths.set(p.childIndex, w);
+    placedByIdx.set(p.childIndex, Some(p))
+  };
+
+  // Pass 2: Resolve row track heights using each item's exact cell width so
+  // wrapped Text & height-dependent children size their rows accurately!
+  measuredHeights = Array::mfill(n, (None() : ?Float));
+  measureHeightAtCellWidth = (idx: Int) -> {
+    measuredHeights[idx] match {
+    | Some(h) -> h
+    | None() ->
+      cw = cellWidths[idx];
+      jSelf = placedByIdx[idx].map(p -> p.justifySelf).default(defJ);
+      minW = if (jSelf is CrossStretch _) cw else 0.0;
+      sz = layouter.measure(
+        context,
+        childIds[idx],
+        BoxConstraints(minW, cw, 0.0, Float::inf),
+      );
+      measuredHeights.set(idx, Some(sz.height));
+      sz.height
+    }
+  };
+  rowSpans = placed.map(p -> (p.childIndex, p.row, p.rowSpan));
+  rowHeights = resolveGridTrackSizes(
+    fullRows,
+    afRows,
+    availH,
+    rowGap,
+    rowSpans,
+    measureHeightAtCellWidth,
+    measureHeightAtCellWidth,
+  );
+
+  // Compute total content extents & track positions respecting justify/alignContent.
+  contentW = colGap * Math.max(0, numCols - 1).toFloat();
+  for (w in colWidths) !contentW = contentW + w;
+  contentH = rowGap * Math.max(0, numRows - 1).toFloat();
+  for (h in rowHeights) !contentH = contentH + h;
+
+  containerSize = constraints.constrain(Geometry.Size(contentW, contentH));
+  remW = Math.max(0.0, containerSize.width - contentW);
+  remH = Math.max(0.0, containerSize.height - contentH);
+  (leadX, stepColGap) = distributeRunSpace(jContent, remW, colGap, numCols);
+  (leadY, stepRowGap) = distributeRunSpace(aContent, remH, rowGap, numRows);
+
+  colX = Array::mfill(numCols, 0.0);
+  cx = leadX;
+  for (c in Range(0, numCols)) {
+    colX.set(c, cx);
+    !cx = cx + colWidths[c] + stepColGap
+  };
+  rowY = Array::mfill(numRows, 0.0);
+  ry = leadY;
+  for (r in Range(0, numRows)) {
+    rowY.set(r, ry);
+    !ry = ry + rowHeights[r] + stepRowGap
+  };
+
+  // Pass 3: Place each child inside its resolved cell rect. Tight cells skip
+  // re-measuring the child (preserving SKStore layout invalidation boundaries!).
+  placements = mutable Vector<ChildPlacement>[];
+  for (p in placed) {
+    cid = childIds[p.childIndex];
+    x0 = colX[p.col];
+    y0 = rowY[p.row];
+    lastC = Math.min(numCols - 1, p.col + p.colSpan - 1);
+    lastR = Math.min(numRows - 1, p.row + p.rowSpan - 1);
+    cellW = (colX[lastC] + colWidths[lastC]) - x0;
+    cellH = (rowY[lastR] + rowHeights[lastR]) - y0;
+
+    minW = if (p.justifySelf is CrossStretch _) cellW else 0.0;
+    minH = if (p.alignSelf is CrossStretch _) cellH else 0.0;
+    ic = BoxConstraints(minW, cellW, minH, cellH);
+    sz = if (ic.isTight()) {
+      ic.biggest()
+    } else {
+      layouter.measure(context, cid, ic)
+    };
+    dx = alignInsideCell(p.justifySelf, cellW, sz.width);
+    dy = alignInsideCell(p.alignSelf, cellH, sz.height);
+    placements.push(ChildPlacement(cid, Geometry.Offset(x0 + dx, y0 + dy), ic))
+  };
+
+  LayoutResult(containerSize, placements.toArray())
 }
 
 module end;
