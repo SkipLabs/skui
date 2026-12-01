@@ -3,10 +3,14 @@
 #include "GLUtils.h"
 #include <algorithm>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#ifndef _WIN32
+#include <langinfo.h>
+#endif
 
 namespace skui {
 
@@ -104,6 +108,16 @@ void initialize() {
   SDL_SetHint(SDL_HINT_OPENGL_LIBRARY, (dir + kGLES).c_str());
   // Keys that type characters are reported in the current layout.
   SDL_SetHint(SDL_HINT_KEYCODE_OPTIONS, "");
+#ifndef _WIN32
+  // On X11, SDL converts the window title from the process locale, which is
+  // "C" unless set: a UTF-8 title (from Skip) is then encoded as Latin-1 and
+  // _NET_WM_NAME is not set. Only the character type is changed, so number
+  // formatting stays the C one.
+  const char *ctype = setlocale(LC_CTYPE, "");
+  if (ctype == nullptr || std::string(nl_langinfo(CODESET)) != "UTF-8") {
+    setlocale(LC_CTYPE, "C.UTF-8");
+  }
+#endif
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
     throw std::runtime_error(std::string("SDL_Init: ") + SDL_GetError());
   }
