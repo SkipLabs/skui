@@ -113,17 +113,21 @@ base class CssLayer uses Hashable, Orderable, Show {
 }
 
 // Finite interaction & semantic pseudo-state bitmask with canonical total order:
-//   hover (1) < focus (2) < active (4) < checked (8) < indeterminate (16) <
-//   invalid (32) < disabled (64).
+//   hover (1) < focus (2) < focus-visible (4) < active (8) < selected (16) <
+//   checked (32) < indeterminate (64) < read-only (128) < invalid (256) <
+//   disabled (512).
 value class StateMask(bits: Int = 0) uses Hashable, Orderable, Show {
   const none: StateMask = StateMask(0);
   const hover: StateMask = StateMask(1);
   const focus: StateMask = StateMask(2);
-  const active: StateMask = StateMask(4);
-  const checked: StateMask = StateMask(8);
-  const indeterminate: StateMask = StateMask(16);
-  const invalid: StateMask = StateMask(32);
-  const disabled: StateMask = StateMask(64);
+  const focusVisible: StateMask = StateMask(4);
+  const active: StateMask = StateMask(8);
+  const selected: StateMask = StateMask(16);
+  const checked: StateMask = StateMask(32);
+  const indeterminate: StateMask = StateMask(64);
+  const readOnly: StateMask = StateMask(128);
+  const invalid: StateMask = StateMask(256);
+  const disabled: StateMask = StateMask(512);
 
   fun union(other: StateMask): StateMask {
     StateMask(this.bits.or(other.bits))
@@ -150,7 +154,8 @@ value class StateMask(bits: Int = 0) uses Hashable, Orderable, Show {
 
   // Canonical state precedence: (stateCount, bitmask).
   // More specific combined states (e.g. `:hover:focus`, count=2) beat single
-  // states (count=1); among single states, `disabled > invalid > ... > hover`.
+  // states (count=1); among single states, `disabled > invalid > read-only >
+  // indeterminate > checked > selected > active > focus-visible > focus > hover`.
   fun precedence(): (Int, Int) {
     (this.count(), this.bits)
   }
@@ -158,10 +163,13 @@ value class StateMask(bits: Int = 0) uses Hashable, Orderable, Show {
   static fun fromPseudoName(name: String): ?StateMask {
     name.lowercase() match {
     | "hover" -> Some(StateMask::hover)
-    | "focus" | "focus-visible" -> Some(StateMask::focus)
+    | "focus" -> Some(StateMask::focus)
+    | "focus-visible" -> Some(StateMask::focusVisible)
     | "active" -> Some(StateMask::active)
+    | "selected" -> Some(StateMask::selected)
     | "checked" -> Some(StateMask::checked)
     | "indeterminate" -> Some(StateMask::indeterminate)
+    | "read-only" -> Some(StateMask::readOnly)
     | "invalid" -> Some(StateMask::invalid)
     | "disabled" -> Some(StateMask::disabled)
     | _ -> None()
@@ -173,9 +181,12 @@ value class StateMask(bits: Int = 0) uses Hashable, Orderable, Show {
     out = mutable Vector<String>[];
     if (this.contains(StateMask::hover)) out.push(":hover");
     if (this.contains(StateMask::focus)) out.push(":focus");
+    if (this.contains(StateMask::focusVisible)) out.push(":focus-visible");
     if (this.contains(StateMask::active)) out.push(":active");
+    if (this.contains(StateMask::selected)) out.push(":selected");
     if (this.contains(StateMask::checked)) out.push(":checked");
     if (this.contains(StateMask::indeterminate)) out.push(":indeterminate");
+    if (this.contains(StateMask::readOnly)) out.push(":read-only");
     if (this.contains(StateMask::invalid)) out.push(":invalid");
     if (this.contains(StateMask::disabled)) out.push(":disabled");
     out.join("")
@@ -218,8 +229,11 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropFontFamily()
   | PropFontSize()
   | PropFontWeight()
+  | PropFontStyle()
   | PropLineHeight()
+  | PropLetterSpacing()
   | PropTextAlign()
+  | PropTextTransform()
 
   // ---- Paint Plane (pure visual appearance; zero relayout) ----
   | PropColor()
@@ -229,14 +243,25 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropBorderRightColor()
   | PropBorderBottomColor()
   | PropBorderLeftColor()
+  | PropBorderTopStyle()
+  | PropBorderRightStyle()
+  | PropBorderBottomStyle()
+  | PropBorderLeftStyle()
   | PropBorderTopLeftRadius()
   | PropBorderTopRightRadius()
   | PropBorderBottomRightRadius()
   | PropBorderBottomLeftRadius()
+  | PropOutlineWidth()
+  | PropOutlineColor()
+  | PropOutlineStyle()
+  | PropOutlineOffset()
   | PropOpacity()
   | PropBoxShadow()
+  | PropTransform()
+  | PropTransformOrigin()
   | PropCursor()
   | PropTextDecoration()
+  | PropTextOverflow()
   | PropTransition()
 
   fun plane(): CssPlane {
@@ -253,8 +278,11 @@ base class CssProperty uses Hashable, Orderable, Show {
     | PropFontFamily()
     | PropFontSize()
     | PropFontWeight()
+    | PropFontStyle()
     | PropLineHeight()
-    | PropTextAlign() ->
+    | PropLetterSpacing()
+    | PropTextAlign()
+    | PropTextTransform() ->
       LayoutPlane()
     | PropColor()
     | PropBackgroundColor()
@@ -263,14 +291,25 @@ base class CssProperty uses Hashable, Orderable, Show {
     | PropBorderRightColor()
     | PropBorderBottomColor()
     | PropBorderLeftColor()
+    | PropBorderTopStyle()
+    | PropBorderRightStyle()
+    | PropBorderBottomStyle()
+    | PropBorderLeftStyle()
     | PropBorderTopLeftRadius()
     | PropBorderTopRightRadius()
     | PropBorderBottomRightRadius()
     | PropBorderBottomLeftRadius()
+    | PropOutlineWidth()
+    | PropOutlineColor()
+    | PropOutlineStyle()
+    | PropOutlineOffset()
     | PropOpacity()
     | PropBoxShadow()
+    | PropTransform()
+    | PropTransformOrigin()
     | PropCursor()
     | PropTextDecoration()
+    | PropTextOverflow()
     | PropTransition() ->
       PaintPlane()
     }
@@ -283,8 +322,11 @@ base class CssProperty uses Hashable, Orderable, Show {
     | PropFontFamily()
     | PropFontSize()
     | PropFontWeight()
+    | PropFontStyle()
     | PropLineHeight()
+    | PropLetterSpacing()
     | PropTextAlign()
+    | PropTextTransform()
     | PropCursor() ->
       true
     | _ -> false
@@ -292,8 +334,8 @@ base class CssProperty uses Hashable, Orderable, Show {
   }
 
   // Inherited typographic & cursor properties grouped by reactive plane so
-  // layout inheritance (`font-*`, `line-height`, `text-align`) stays strictly
-  // separated from paint inheritance (`color`, `cursor`).
+  // layout inheritance (`font-*`, `line-height`, `letter-spacing`, `text-*`)
+  // stays strictly separated from paint inheritance (`color`, `cursor`).
   static fun inheritedForPlane(plane: CssPlane): Array<CssProperty> {
     plane match {
     | LayoutPlane() ->
@@ -301,8 +343,11 @@ base class CssProperty uses Hashable, Orderable, Show {
         PropFontFamily(),
         PropFontSize(),
         PropFontWeight(),
+        PropFontStyle(),
         PropLineHeight(),
+        PropLetterSpacing(),
         PropTextAlign(),
+        PropTextTransform(),
       ]
     | PaintPlane() -> Array[PropColor(), PropCursor()]
     | TokenPlane() -> Array[]
@@ -316,10 +361,18 @@ base class CssProperty uses Hashable, Orderable, Show {
     | PropFontFamily() -> Some(ValString("sans"))
     | PropFontSize() -> Some(ValLength(14.0, UnitPx()))
     | PropFontWeight() -> Some(ValNumber(400.0))
+    | PropFontStyle() -> Some(ValKeyword("normal"))
     | PropLineHeight() -> Some(ValNumber(1.2))
+    | PropLetterSpacing() -> Some(ValLength(0.0, UnitPx()))
     | PropTextAlign() -> Some(ValKeyword("left"))
+    | PropTextTransform() -> Some(ValKeyword("none"))
     | PropColor() -> Some(ValColor(RgbaColor(15, 23, 42, 255)))
     | PropCursor() -> Some(ValKeyword("default"))
+    | PropOutlineWidth() -> Some(ValLength(0.0, UnitPx()))
+    | PropOutlineStyle() -> Some(ValKeyword("none"))
+    | PropOutlineOffset() -> Some(ValLength(0.0, UnitPx()))
+    | PropTextOverflow() -> Some(ValKeyword("clip"))
+    | PropTransform() -> Some(ValTransform(Array[]))
     | _ -> None()
     }
   }
@@ -337,8 +390,11 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropFontFamily() -> "font-family"
   | PropFontSize() -> "font-size"
   | PropFontWeight() -> "font-weight"
+  | PropFontStyle() -> "font-style"
   | PropLineHeight() -> "line-height"
+  | PropLetterSpacing() -> "letter-spacing"
   | PropTextAlign() -> "text-align"
+  | PropTextTransform() -> "text-transform"
   | PropColor() -> "color"
   | PropBackgroundColor() -> "background-color"
   | PropBackgroundImage() -> "background-image"
@@ -346,14 +402,25 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropBorderRightColor() -> "border-right-color"
   | PropBorderBottomColor() -> "border-bottom-color"
   | PropBorderLeftColor() -> "border-left-color"
+  | PropBorderTopStyle() -> "border-top-style"
+  | PropBorderRightStyle() -> "border-right-style"
+  | PropBorderBottomStyle() -> "border-bottom-style"
+  | PropBorderLeftStyle() -> "border-left-style"
   | PropBorderTopLeftRadius() -> "border-top-left-radius"
   | PropBorderTopRightRadius() -> "border-top-right-radius"
   | PropBorderBottomRightRadius() -> "border-bottom-right-radius"
   | PropBorderBottomLeftRadius() -> "border-bottom-left-radius"
+  | PropOutlineWidth() -> "outline-width"
+  | PropOutlineColor() -> "outline-color"
+  | PropOutlineStyle() -> "outline-style"
+  | PropOutlineOffset() -> "outline-offset"
   | PropOpacity() -> "opacity"
   | PropBoxShadow() -> "box-shadow"
+  | PropTransform() -> "transform"
+  | PropTransformOrigin() -> "transform-origin"
   | PropCursor() -> "cursor"
   | PropTextDecoration() -> "text-decoration"
+  | PropTextOverflow() -> "text-overflow"
   | PropTransition() -> "transition"
 
   fun toString(): String {
@@ -394,8 +461,11 @@ base class CssProperty uses Hashable, Orderable, Show {
     | "font-family" -> Some(PropFontFamily())
     | "font-size" -> Some(PropFontSize())
     | "font-weight" -> Some(PropFontWeight())
+    | "font-style" -> Some(PropFontStyle())
     | "line-height" -> Some(PropLineHeight())
+    | "letter-spacing" -> Some(PropLetterSpacing())
     | "text-align" -> Some(PropTextAlign())
+    | "text-transform" -> Some(PropTextTransform())
     | "color" -> Some(PropColor())
     | "background-color" | "background" -> Some(PropBackgroundColor())
     | "background-image" -> Some(PropBackgroundImage())
@@ -403,14 +473,25 @@ base class CssProperty uses Hashable, Orderable, Show {
     | "border-right-color" -> Some(PropBorderRightColor())
     | "border-bottom-color" -> Some(PropBorderBottomColor())
     | "border-left-color" -> Some(PropBorderLeftColor())
+    | "border-top-style" -> Some(PropBorderTopStyle())
+    | "border-right-style" -> Some(PropBorderRightStyle())
+    | "border-bottom-style" -> Some(PropBorderBottomStyle())
+    | "border-left-style" -> Some(PropBorderLeftStyle())
     | "border-top-left-radius" -> Some(PropBorderTopLeftRadius())
     | "border-top-right-radius" -> Some(PropBorderTopRightRadius())
     | "border-bottom-right-radius" -> Some(PropBorderBottomRightRadius())
     | "border-bottom-left-radius" -> Some(PropBorderBottomLeftRadius())
+    | "outline-width" -> Some(PropOutlineWidth())
+    | "outline-color" -> Some(PropOutlineColor())
+    | "outline-style" -> Some(PropOutlineStyle())
+    | "outline-offset" -> Some(PropOutlineOffset())
     | "opacity" -> Some(PropOpacity())
     | "box-shadow" -> Some(PropBoxShadow())
+    | "transform" -> Some(PropTransform())
+    | "transform-origin" -> Some(PropTransformOrigin())
     | "cursor" -> Some(PropCursor())
     | "text-decoration" -> Some(PropTextDecoration())
+    | "text-overflow" -> Some(PropTextOverflow())
     | "transition" -> Some(PropTransition())
     | _ -> None()
     }
@@ -694,6 +775,22 @@ base class GradientSpec uses Hashable, Orderable, Show {
       .join(", ")})`
 }
 
+// 2D CSS transform operations (`translate`, `scale`, `rotate`, `skew`).
+base class TransformOp uses Hashable, Orderable, Show {
+  children =
+  | TransTranslate(dx: CssValue, dy: CssValue)
+  | TransScale(sx: Float, sy: Float)
+  | TransRotate(angleDeg: Float)
+  | TransSkew(axDeg: Float, ayDeg: Float)
+
+  fun toString(): String
+  | TransTranslate(dx, dy) -> `translate(${dx}, ${dy})`
+  | TransScale(sx, sy) ->
+    if (sx == sy) `scale(${sx})` else `scale(${sx}, ${sy})`
+  | TransRotate(deg) -> `rotate(${deg}deg)`
+  | TransSkew(ax, ay) -> `skew(${ax}deg, ${ay}deg)`
+}
+
 // Declarative easing curves & transition specs (`transition: background-color 200ms ease-out`).
 base class EasingKind uses Hashable, Orderable, Show {
   children =
@@ -886,6 +983,7 @@ base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   | ValShadow(shadow: ShadowSpec)
   | ValShadows(shadows: Array<ShadowSpec>)
   | ValShadowExprs(shadows: Array<ShadowExpr>)
+  | ValTransform(ops: Array<TransformOp>)
   | ValTransitions(items: Array<TransitionSpec>)
   | ValVar(token: String, fallback: ?CssValue = None())
   | ValInherit()
@@ -914,6 +1012,8 @@ base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   | ValShadow(sh) -> sh.toString()
   | ValShadows(shs) -> shs.map(s -> s.toString()).join(", ")
   | ValShadowExprs(shs) -> shs.map(s -> s.toString()).join(", ")
+  | ValTransform(ops) ->
+    if (ops.isEmpty()) "none" else ops.map(o -> o.toString()).join(" ")
   | ValTransitions(items) -> items.map(t -> t.toString()).join(", ")
   | ValVar(t, optFb) ->
     optFb match {

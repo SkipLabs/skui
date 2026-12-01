@@ -972,4 +972,154 @@ fun modernColorsColorMixCurrentColorGradientsAndMultiShadows(): void {
   }
 }
 
+@test
+fun outlineTransformBorderStyleTypographyAndExtendedStates(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "rcss-phase2");
+  eng.setRootToken(ctx, "--ring", RCss.rgba(59, 130, 246, 255));
+
+  css = `
+    @layer theme {
+      .scope {
+        font-size: 20px;
+        font-style: italic;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+      }
+    }
+    @layer component {
+      .item {
+        border: 2px dashed #94a3b8;
+        text-overflow: ellipsis;
+        outline: none;
+        transform: none;
+      }
+      .item:focus {
+        outline: 1px solid #94a3b8;
+      }
+      .item:focus-visible {
+        outline: 2px solid var(--ring);
+        outline-offset: 3px;
+      }
+      .item:selected {
+        background-color: #dbeafe;
+        transform: translateY(-0.5em) scale(1.05) rotate(10deg);
+      }
+      .item:read-only {
+        background-color: #f1f5f9;
+        opacity: 0.7;
+      }
+    }
+  `;
+  diags = eng.addStyleSheet(ctx, css, "sheet-p2");
+  T.expectTrue(
+    diags.isEmpty(),
+    `Phase 2 CSS should parse cleanly: ${diags
+      .map(d -> d.toString())
+      .join("; ")}`,
+  );
+
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "p", tag => "div", classes => Array["scope"]},
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "it",
+      tag => "div",
+      classes => Array["item"],
+      parentId => Some("p"),
+    },
+  );
+  ctx.update();
+
+  // 1. Inherited LayoutPlane typography (`font-style`, `text-transform`, `letter-spacing: 0.1em` -> 2px).
+  itL = eng.unsafeLayoutStyle(ctx, "it");
+  T.expectEq(itL.get(RCss.PropFontStyle()), Some(RCss.ValKeyword("italic")));
+  T.expectEq(
+    itL.get(RCss.PropTextTransform()),
+    Some(RCss.ValKeyword("uppercase")),
+  );
+  T.expectEq(itL.get(RCss.PropLetterSpacing()), Some(RCss.px(2.0)));
+
+  // 2. Border style + text-overflow + base outline:none on PaintPlane.
+  itP = eng.unsafePaintStyle(ctx, "it");
+  T.expectEq(
+    itP.get(RCss.PropBorderTopStyle()),
+    Some(RCss.ValKeyword("dashed")),
+  );
+  T.expectEq(
+    itP.get(RCss.PropTextOverflow()),
+    Some(RCss.ValKeyword("ellipsis")),
+  );
+  T.expectEq(itP.get(RCss.PropOutlineStyle()), Some(RCss.ValKeyword("none")));
+
+  // 3. `:focus-visible` beats `:focus` (canonical state order) and leaves LayoutPlane unchanged.
+  eng.setState(
+    ctx,
+    "it",
+    RCss.StateMask::focus.union(RCss.StateMask::focusVisible),
+  );
+  ctx.update();
+  itP2 = eng.unsafePaintStyle(ctx, "it");
+  T.expectEq(itP2.get(RCss.PropOutlineWidth()), Some(RCss.px(2.0)));
+  T.expectEq(itP2.get(RCss.PropOutlineStyle()), Some(RCss.ValKeyword("solid")));
+  T.expectEq(
+    itP2.get(RCss.PropOutlineColor()),
+    Some(RCss.rgba(59, 130, 246, 255)),
+  );
+  T.expectEq(itP2.get(RCss.PropOutlineOffset()), Some(RCss.px(3.0)));
+
+  // 4. `:selected` resolves `translateY(-0.5em)` -> `-10px` (using inherited 20px font-size!).
+  eng.setState(ctx, "it", RCss.StateMask::selected);
+  ctx.update();
+  itP3 = eng.unsafePaintStyle(ctx, "it");
+  T.expectEq(
+    itP3.get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(219, 234, 254, 255)),
+  );
+  selTransform = itP3.get(RCss.PropTransform()).fromSome();
+  T.expectEq(
+    selTransform,
+    RCss.ValTransform(
+      Array[
+        RCss.TransTranslate(RCss.px(0.0), RCss.px(-10.0)),
+        RCss.TransScale(1.05, 1.05),
+        RCss.TransRotate(10.0),
+      ],
+    ),
+  );
+
+  // 5. Transform interpolation from `none` to `selTransform` at t=0.5 (linear).
+  midT = RCss.interpolateCssValue(
+    RCss.ValTransform(Array[]),
+    selTransform,
+    0.5,
+    RCss.EaseLinear(),
+  );
+  T.expectEq(
+    midT,
+    RCss.ValTransform(
+      Array[
+        RCss.TransTranslate(RCss.px(0.0), RCss.px(-5.0)),
+        RCss.TransScale(1.025, 1.025),
+        RCss.TransRotate(5.0),
+      ],
+    ),
+  );
+
+  // 6. `:read-only` beats `:selected` canonically (`readOnly = 128 > selected = 16`).
+  eng.setState(
+    ctx,
+    "it",
+    RCss.StateMask::selected.union(RCss.StateMask::readOnly),
+  );
+  ctx.update();
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "it").get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(241, 245, 249, 255)),
+  )
+}
+
 module end;
