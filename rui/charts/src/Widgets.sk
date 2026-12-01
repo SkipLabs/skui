@@ -1,0 +1,1316 @@
+module RUiCharts;
+
+// ============================================================================
+// Composable Reactive Dashboard Chart Widgets (`Widgets.sk`)
+//
+// Built on `RUi.Boundary` + `RUi.Stack` + isolated `RUi.Canvas` layers so:
+// - Axes/gridlines, individual data series, and interactive crosshair/tooltips
+//   occupy independent SKStore ElementIds.
+// - Hovering / synchronized crosshairs across N charts wake ONLY the tiny
+//   overlay canvases (ZERO repaint of axes or series geometry).
+// - Updating one series or appending a chunk wakes ONLY that series.
+// - Dimming/hiding series uses GPU `RUi.Opacity` (ZERO repaint of geometry).
+// ============================================================================
+
+class ChartMargins{
+  left: Float = 48.0,
+  top: Float = 14.0,
+  right: Float = 16.0,
+  bottom: Float = 26.0,
+} uses Hashable, Equality
+
+class ChartTheme{
+  background: .Color = .Color::rgbaInt(255, 255, 255, 255),
+  gridColor: .Color = .Color::rgbaInt(226, 232, 240, 255),
+  axisLineColor: .Color = .Color::rgbaInt(203, 213, 225, 255),
+  labelColor: .Color = .Color::rgbaInt(100, 116, 139, 255),
+  titleColor: .Color = .Color::rgbaInt(15, 23, 42, 255),
+  crosshairColor: .Color = .Color::rgbaInt(100, 116, 139, 180),
+  tooltipBg: .Color = .Color::rgbaInt(15, 23, 42, 235),
+  tooltipText: .Color = .Color::rgbaInt(248, 250, 252, 255),
+  gaugeTrack: .Color = .Color::rgbaInt(226, 232, 240, 255),
+  labelFont: RUi.FontSpec = RUi.FontSpec{
+    family => "sans",
+    size => 11.0,
+    msdfSize => 32.0,
+  },
+  valueFont: RUi.FontSpec = RUi.FontSpec{
+    family => "bold",
+    size => 20.0,
+    msdfSize => 32.0,
+  },
+} uses Hashable, Equality {
+  const light: ChartTheme = ChartTheme{};
+  const dark: ChartTheme = ChartTheme{
+    background => .Color::rgbaInt(30, 41, 59, 255),
+    gridColor => .Color::rgbaInt(51, 65, 85, 255),
+    axisLineColor => .Color::rgbaInt(71, 85, 105, 255),
+    labelColor => .Color::rgbaInt(148, 163, 184, 255),
+    titleColor => .Color::rgbaInt(248, 250, 252, 255),
+    crosshairColor => .Color::rgbaInt(148, 163, 184, 190),
+    tooltipBg => .Color::rgbaInt(15, 23, 42, 245),
+    tooltipText => .Color::rgbaInt(248, 250, 252, 255),
+    gaugeTrack => .Color::rgbaInt(51, 65, 85, 255),
+  };
+}
+
+private fun paintLabel(
+  pctx: mutable RUi.PaintContext,
+  text: String,
+  spec: RUi.FontSpec,
+  color: .Color,
+  origin: Geometry.Offset,
+  boxSize: Geometry.Size,
+  hAlign: RUi.TextAlign,
+  vAlign: RUi.TextVAlign,
+  out: mutable Vector<Ui.Drawable>,
+): void {
+  if (text.isEmpty()) return void;
+  ls = RUi.TextLayoutStyle{hAlign, vAlign};
+  shaped = RUi.shapeText(
+    pctx.context,
+    pctx.fonts,
+    text,
+    spec,
+    ls,
+    boxSize.width,
+  );
+  for (d in RUi.paintShapedText(
+    pctx.context,
+    pctx.fonts,
+    pctx.support,
+    shaped,
+    spec,
+    color,
+    origin,
+    boxSize,
+    ls,
+  )) {
+    out.push(d)
+  }
+}
+
+private fun plotRectFor(size: Geometry.Size, m: ChartMargins): Geometry.Rect {
+  left = Math.min(m.left, size.width * 0.4);
+  right = Math.max(left + 1.0, size.width - m.right);
+  top = Math.min(m.top, size.height * 0.4);
+  bottom = Math.max(top + 1.0, size.height - m.bottom);
+  Geometry.Rect(left, top, right, bottom)
+}
+
+// Clips an ordered polyline in pixel coordinates to `[minX, maxX]` using exact
+// linear interpolation at the left and right plot boundaries so curves and area
+// fills stop razor-sharp on the axis borders (never leaking across axes/cards).
+private fun clipPointsToX(
+  pts: Array<Geometry.Offset>,
+  minX: Float,
+  maxX: Float,
+): Array<Geometry.Offset> {
+  n = pts.size();
+  if (n < 2) return pts;
+  out = mutable Vector<Geometry.Offset>[];
+  pushUnique = (pt: Geometry.Offset) -> {
+    if (out.isEmpty()) {
+      out.push(pt)
+    } else {
+      last = out[out.size() - 1];
+      if (
+        Math.abs(pt.dx - last.dx) > 1e-4 ||
+        Math.abs(pt.dy - last.dy) > 1e-4
+      ) {
+        out.push(pt)
+      }
+    }
+  };
+  for (i in Range(0, n - 1)) {
+    a = pts[i];
+    b = pts[i + 1];
+    // Segment completely outside [minX, maxX].
+    if ((a.dx < minX && b.dx < minX) || (a.dx > maxX && b.dx > maxX)) {
+      continue
+    };
+    dx = b.dx - a.dx;
+    if (a.dx < minX && Math.abs(dx) > 1e-6) {
+      t = (minX - a.dx) / dx;
+      !a = Geometry.Offset(minX, a.dy + (b.dy - a.dy) * t)
+    } else if (a.dx > maxX && Math.abs(dx) > 1e-6) {
+      t = (maxX - a.dx) / dx;
+      !a = Geometry.Offset(maxX, a.dy + (b.dy - a.dy) * t)
+    };
+    dx2 = b.dx - a.dx;
+    if (b.dx > maxX && Math.abs(dx2) > 1e-6) {
+      t = (maxX - a.dx) / dx2;
+      !b = Geometry.Offset(maxX, a.dy + (b.dy - a.dy) * t)
+    } else if (b.dx < minX && Math.abs(dx2) > 1e-6) {
+      t = (minX - a.dx) / dx2;
+      !b = Geometry.Offset(minX, a.dy + (b.dy - a.dy) * t)
+    };
+    pushUnique(a);
+    pushUnique(b)
+  };
+  out.toArray()
+}
+
+// Computes combined X and Y domains across visible `series`, respecting
+// optional zoom window and optional `fixedYDomain`.
+private fun computeSeriesDomains(
+  context: mutable SKStore.Context,
+  series: Array<ReactiveSeries>,
+  hiddenIds: Array<String>,
+  optZoomX: ?Domain,
+  optFixedY: ?Domain,
+  includeZeroY: Bool,
+): (Domain, Domain) {
+  acc = ChunkStats::empty;
+  for (s in series) {
+    if (hiddenIds.contains(s.id)) continue;
+    !acc = acc.merge(s.overallStats(context))
+  };
+  dataX = if (acc.isEmpty()) Domain(0.0, 1.0) else Domain(acc.minX, acc.maxX);
+  domX = optZoomX.default(dataX);
+  rawY = if (acc.isEmpty()) Domain(0.0, 1.0) else Domain(acc.minY, acc.maxY);
+  domY = optFixedY match {
+  | Some(fy) -> fy
+  | None() ->
+    baseY = if (includeZeroY) rawY.includeZero() else rawY;
+    baseY.padded(0.08)
+  };
+  (domX, domY)
+}
+
+// ============================================================================
+// 1. Line & Area Chart (Multi-Series, Chunked LOD, Synchronized Crosshair)
+// ============================================================================
+
+fun lineAreaChart{
+  key: ?String = None(),
+  parentData: ?RUi.ParentData = None(),
+  series: Array<ReactiveSeries>,
+  sync: ?ChartSyncGroup = None(),
+  domainXProp: ?RUi.Prop<?Domain> = None(),
+  syncZoom: RUi.Value<Bool> = RUi.Const(false),
+  margins: ChartMargins = ChartMargins{},
+  theme: RUi.Value<ChartTheme> = RUi.Const(ChartTheme::light),
+  fixedYDomain: ?Domain = None(),
+  includeZeroY: Bool = false,
+  referenceLines: Array<ReferenceLine> = Array[],
+  showLegend: Bool = true,
+  enableWheelZoom: Bool = true,
+  xLabelFormatter: Float ~> String = formatCompactNumber,
+  yLabelFormatter: Float ~> String = formatCompactNumber,
+  preferredSize: Geometry.Size = Geometry.Size(420.0, 220.0),
+}: RUi.Node {
+  kPrefix = key.default("line-chart");
+
+  readZoomX = (ctx: mutable SKStore.Context) ~> {
+    if (syncZoom.get(ctx)) {
+      sync.flatMap(sg -> sg.domainX.get(ctx))
+    } else {
+      domainXProp.flatMap(p -> p.get(ctx))
+    }
+  };
+  unsafeReadZoomX = (ctx: readonly SKStore.Context) ~> {
+    if (syncZoom.unsafeGet(ctx)) {
+      sync.flatMap(sg -> sg.domainX.unsafeGet(ctx))
+    } else {
+      domainXProp.flatMap(p -> p.unsafeGet(ctx))
+    }
+  };
+  writeZoomX = (ctx: mutable SKStore.Context, next: ?Domain) ~> {
+    if (syncZoom.unsafeGet(ctx)) {
+      sync.each(sg -> sg.setDomainX(ctx, next))
+    } else {
+      domainXProp.each(p -> {
+        if (p.unsafeGet(ctx) != next) p.set(ctx, next)
+      })
+    }
+  };
+
+  // Layer 1: Gridlines, axis ticks, and reference lines.
+  // NEVER reads `sync.hoveredX` -> zero repaint on hover/crosshair movement!
+  axesCanvas = RUi.Canvas{
+    key => Some(`${kPrefix}-axes`),
+    preferredSize => RUi.Const(preferredSize),
+    paint => (pctx, size) ~> {
+      th = theme.get(pctx.context);
+      hidden = sync
+        .map(sg -> sg.hiddenSeries.get(pctx.context))
+        .default(Array[]);
+      optZoomX = readZoomX(pctx.context);
+      (domX, domY) = computeSeriesDomains(
+        pctx.context,
+        series,
+        hidden,
+        optZoomX,
+        fixedYDomain,
+        includeZeroY,
+      );
+      pr = plotRectFor(size, margins);
+      sx = LinearScale(domX, pr.left, pr.right);
+      sy = LinearScale(domY, pr.bottom, pr.top);
+
+      gridRects = mutable Vector<Ui.ColoredRect>[];
+      drawables = mutable Vector<Ui.Drawable>[];
+
+      // Horizontal Y gridlines + labels.
+      for (yv in niceTicks(domY, 5)) {
+        py = sy.toPixel(yv);
+        if (py >= pr.top - 1.0 && py <= pr.bottom + 1.0) {
+          gridRects.push(
+            Ui.ColoredRect(
+              Geometry.Rect::fromLTWH(pr.left, py, pr.width(), 1.0),
+              th.gridColor,
+            ),
+          );
+          paintLabel(
+            pctx,
+            yLabelFormatter(yv),
+            th.labelFont,
+            th.labelColor,
+            Geometry.Offset(2.0, py - 8.0),
+            Geometry.Size(Math.max(10.0, pr.left - 8.0), 16.0),
+            RUi.TextAlignRight(),
+            RUi.TextVAlignMiddle(),
+            drawables,
+          )
+        }
+      };
+
+      // Vertical X gridlines + labels.
+      for (xv in niceTicks(domX, 5)) {
+        px = sx.toPixel(xv);
+        if (px >= pr.left - 1.0 && px <= pr.right + 1.0) {
+          gridRects.push(
+            Ui.ColoredRect(
+              Geometry.Rect::fromLTWH(px, pr.top, 1.0, pr.height()),
+              th.gridColor,
+            ),
+          );
+          paintLabel(
+            pctx,
+            xLabelFormatter(xv),
+            th.labelFont,
+            th.labelColor,
+            Geometry.Offset(px - 28.0, pr.bottom + 4.0),
+            Geometry.Size(56.0, 16.0),
+            RUi.TextAlignCenter(),
+            RUi.TextVAlignTop(),
+            drawables,
+          )
+        }
+      };
+
+      // Baseline X & Y axis strokes.
+      gridRects.push(
+        Ui.ColoredRect(
+          Geometry.Rect::fromLTWH(pr.left, pr.bottom, pr.width(), 1.0),
+          th.axisLineColor,
+        ),
+      );
+      gridRects.push(
+        Ui.ColoredRect(
+          Geometry.Rect::fromLTWH(pr.left, pr.top, 1.0, pr.height()),
+          th.axisLineColor,
+        ),
+      );
+
+      // Reference threshold lines.
+      for (rl in referenceLines) {
+        ry = sy.toPixel(rl.value);
+        if (ry >= pr.top && ry <= pr.bottom) {
+          gridRects.push(
+            Ui.ColoredRect(
+              Geometry.Rect::fromLTWH(pr.left, ry, pr.width(), 1.5),
+              rl.color,
+            ),
+          );
+          paintLabel(
+            pctx,
+            rl.label,
+            th.labelFont,
+            rl.color,
+            Geometry.Offset(pr.left + 4.0, ry - 15.0),
+            Geometry.Size(120.0, 14.0),
+            RUi.TextAlignLeft(),
+            RUi.TextVAlignBottom(),
+            drawables,
+          )
+        }
+      };
+
+      out = mutable Vector<Ui.Drawable>[];
+      if (!gridRects.isEmpty()) {
+        out.push(
+          pctx.support.batchedRects(
+            Geometry.Offset::zero,
+            size,
+            gridRects.toArray(),
+          ),
+        )
+      };
+      for (d in drawables) out.push(d);
+      out.toArray()
+    },
+  };
+
+  // Layer 2: One isolated GPU `Opacity` + `Canvas` per series.
+  // - Never reads `sync.hoveredX` -> zero repaint on hover!
+  // - Dimming / hiding reads `sync.hoveredSeries` / `sync.hiddenSeries` in
+  //   `Opacity` -> GPU compositor-only update, zero geometry rebuild!
+  seriesNodes = series.map(s -> {
+    sCanvas = RUi.Canvas{
+      key => Some(`${kPrefix}-series-${s.id}`),
+      preferredSize => RUi.Const(preferredSize),
+      paint => (pctx, size) ~> {
+        hidden = sync
+          .map(sg -> sg.hiddenSeries.get(pctx.context))
+          .default(Array[]);
+        if (hidden.contains(s.id)) return Array[];
+        optZoomX = readZoomX(pctx.context);
+        (domX, domY) = computeSeriesDomains(
+          pctx.context,
+          series,
+          hidden,
+          optZoomX,
+          fixedYDomain,
+          includeZeroY,
+        );
+        pr = plotRectFor(size, margins);
+        sx = LinearScale(domX, pr.left, pr.right);
+        sy = LinearScale(domY, pr.bottom, pr.top);
+        maxBuckets = Math.max(32, Math.round(pr.width() * 0.5).toInt());
+        pts = s.sampleVisible(pctx.context, domX.min, domX.max, maxBuckets);
+        if (pts.size() < 2) return Array[];
+
+        rawPxPts = pts.map(p ->
+          Geometry.Offset(
+            sx.toPixel(p.x),
+            Math.clamp(sy.toPixel(p.y), pr.top, pr.bottom),
+          )
+        );
+        pxPts = clipPointsToX(rawPxPts, pr.left, pr.right);
+        if (pxPts.size() < 2) return Array[];
+        out = mutable Vector<Ui.Drawable>[];
+        if (s.style.showArea) {
+          baseY = Math.clamp(sy.toPixel(0.0), pr.top, pr.bottom);
+          basePts = pxPts.map(p -> Geometry.Offset(p.dx, baseY));
+          c = s.style.color;
+          topC = .Color::new(c.red, c.green, c.blue, s.style.areaTopAlpha);
+          botC = .Color::new(c.red, c.green, c.blue, s.style.areaBottomAlpha);
+          out.push(
+            pctx.support.area(
+              Geometry.Offset::zero,
+              size,
+              pxPts,
+              basePts,
+              topC,
+              botC,
+            ),
+          )
+        };
+        out.push(
+          pctx.support.polyline(
+            Geometry.Offset::zero,
+            size,
+            pxPts,
+            s.style.color,
+            s.style.lineWidth,
+          ),
+        );
+        out.toArray()
+      },
+    };
+    sync match {
+    | Some(sg) ->
+      (RUi.Component{
+        key => Some(`${kPrefix}-scomp-${s.id}`),
+        render => rctx ~> {
+          hs = sg.hoveredSeries.get(rctx);
+          op = hs match {
+          | Some(hid) if (hid != s.id) -> 0.25
+          | _ -> 1.0
+          };
+          RUi.Opacity{
+            key => Some(`${kPrefix}-sop-${s.id}`),
+            opacity => RUi.Const(op),
+            child => RUi.Const(sCanvas),
+          }
+        },
+      } : RUi.Node)
+    | None() -> (sCanvas : RUi.Node)
+    }
+  });
+
+  // Layer 3: Interactive Crosshair + Tooltip Overlay Canvas.
+  // Reads ONLY `sync.hoveredX` + O(log N) `nearestPoint` lookup!
+  overlayCanvas = RUi.Canvas{
+    key => Some(`${kPrefix}-overlay`),
+    preferredSize => RUi.Const(preferredSize),
+    paint => (pctx, size) ~> {
+      optHx = sync.flatMap(sg -> sg.hoveredX.get(pctx.context));
+      optHx match {
+      | None() -> Array[]
+      | Some(hx) ->
+        th = theme.get(pctx.context);
+        hidden = sync
+          .map(sg -> sg.hiddenSeries.get(pctx.context))
+          .default(Array[]);
+        optZoomX = readZoomX(pctx.context);
+        (domX, domY) = computeSeriesDomains(
+          pctx.context,
+          series,
+          hidden,
+          optZoomX,
+          fixedYDomain,
+          includeZeroY,
+        );
+        if (!domX.contains(hx)) return Array[];
+        pr = plotRectFor(size, margins);
+        sx = LinearScale(domX, pr.left, pr.right);
+        sy = LinearScale(domY, pr.bottom, pr.top);
+        cx = sx.toPixel(hx);
+
+        out = mutable Vector<Ui.Drawable>[];
+        // Vertical crosshair line.
+        out.push(
+          pctx.support.batchedRects(
+            Geometry.Offset::zero,
+            size,
+            Array[
+              Ui.ColoredRect(
+                Geometry.Rect::fromLTWH(cx, pr.top, 1.0, pr.height()),
+                th.crosshairColor,
+              ),
+            ],
+          ),
+        );
+
+        // Collect nearest point per visible series.
+        rows = mutable Vector<(SeriesStyle, DataPoint)>[];
+        for (s in series) {
+          if (hidden.contains(s.id)) continue;
+          s.nearestPoint(pctx.context, hx).each(pt -> {
+            rows.push((s.style, pt));
+            px = sx.toPixel(pt.x);
+            py = sy.toPixel(pt.y);
+            if (pr.contains(Geometry.Offset(px, py))) {
+              out.push(
+                pctx.support.ellipse(
+                  Geometry.Offset(px - 4.0, py - 4.0),
+                  Geometry.Size(8.0, 8.0),
+                  s.style.color,
+                ),
+              )
+            }
+          })
+        };
+
+        // Compact floating tooltip card anchored left or right of crosshair.
+        if (!rows.isEmpty()) {
+          tipW = 148.0;
+          tipH = 22.0 + rows.size().toFloat() * 16.0;
+          tipX = if (cx + 10.0 + tipW <= pr.right) {
+            cx + 10.0
+          } else {
+            Math.max(pr.left, cx - 10.0 - tipW)
+          };
+          tipY = pr.top + 6.0;
+          out.push(
+            pctx.support.roundedRectangle(
+              Geometry.Offset(tipX, tipY),
+              Geometry.Size(tipW, tipH),
+              th.tooltipBg,
+              6.0,
+            ),
+          );
+          paintLabel(
+            pctx,
+            `x: ${xLabelFormatter(hx)}`,
+            th.labelFont,
+            th.tooltipText,
+            Geometry.Offset(tipX + 8.0, tipY + 4.0),
+            Geometry.Size(tipW - 16.0, 14.0),
+            RUi.TextAlignLeft(),
+            RUi.TextVAlignTop(),
+            out,
+          );
+          rows.eachWithIndex((idx, pair) -> {
+            (st, pt) = pair;
+            ry = tipY + 20.0 + idx.toFloat() * 16.0;
+            out.push(
+              pctx.support.ellipse(
+                Geometry.Offset(tipX + 8.0, ry + 3.0),
+                Geometry.Size(7.0, 7.0),
+                st.color,
+              ),
+            );
+            paintLabel(
+              pctx,
+              `${st.name}: ${yLabelFormatter(pt.y)}`,
+              th.labelFont,
+              th.tooltipText,
+              Geometry.Offset(tipX + 20.0, ry),
+              Geometry.Size(tipW - 26.0, 14.0),
+              RUi.TextAlignLeft(),
+              RUi.TextVAlignTop(),
+              out,
+            )
+          })
+        };
+        out.toArray()
+      }
+    },
+    onPointerMove => sync.map(sg ->
+      (ctx, localPos, size) ~> {
+        pr = plotRectFor(size, margins);
+        if (localPos.dx >= pr.left && localPos.dx <= pr.right) {
+          optZoomX = unsafeReadZoomX(ctx);
+          acc = ChunkStats::empty;
+          for (s in series) {
+            !acc = acc.merge(s.unsafeOverallStats(ctx))
+          };
+          domX = optZoomX.default(
+            if (acc.isEmpty()) Domain(0.0, 1.0) else Domain(acc.minX, acc.maxX),
+          );
+          sx = LinearScale(domX, pr.left, pr.right);
+          sg.setHoveredX(ctx, Some(sx.fromPixel(localPos.dx)));
+          ctx.update()
+        } else {
+          if (sg.hoveredX.unsafeGet(ctx).isSome()) {
+            sg.setHoveredX(ctx, None());
+            ctx.update()
+          }
+        }
+      }
+    ),
+    onPointerLeave => sync.map(sg ->
+      ctx ~> {
+        if (sg.hoveredX.unsafeGet(ctx).isSome()) {
+          sg.setHoveredX(ctx, None());
+          ctx.update()
+        }
+      }
+    ),
+    onPointerWheel => if (
+      enableWheelZoom &&
+      (domainXProp.isSome() || sync.isSome())
+    ) {
+      Some((ctx, localPos, size, _dx, dy) ~> {
+        pr = plotRectFor(size, margins);
+        acc = ChunkStats::empty;
+        for (s in series) {
+          !acc = acc.merge(s.unsafeOverallStats(ctx))
+        };
+        if (acc.isEmpty()) return void;
+        fullX = Domain(acc.minX, acc.maxX);
+        curX = unsafeReadZoomX(ctx).default(fullX);
+        sx = LinearScale(curX, pr.left, pr.right);
+        anchorX = sx.fromPixel(Math.clamp(localPos.dx, pr.left, pr.right));
+        factor = if (dy < 0.0) 0.85 else 1.18;
+        nextX = curX.zoomAround(anchorX, factor);
+        clamped = Domain(
+          Math.max(fullX.min, nextX.min),
+          Math.min(fullX.max, nextX.max),
+        );
+        if (clamped.span() >= fullX.span() * 0.99) {
+          writeZoomX(ctx, None())
+        } else {
+          writeZoomX(ctx, Some(clamped))
+        };
+        ctx.update()
+      })
+    } else {
+      None()
+    },
+  };
+
+  stackNodes = mutable Vector<RUi.Node>[axesCanvas];
+  for (sn in seriesNodes) stackNodes.push(sn);
+  stackNodes.push(overlayCanvas);
+
+  plotStack = RUi.Stack{
+    key => Some(`${kPrefix}-stack`),
+    fit => RUi.Const(RUi.StackExpand()),
+    parentData => Some(RUi.FlexData{flex => 1}),
+    items => RUi.Const(RUi.NodeList::fromArray(stackNodes.toArray())),
+  };
+
+  chartBody: RUi.Node = if (showLegend && !series.isEmpty()) {
+    legendItems = series.map(s -> {
+      (RUi.Button{
+        key => Some(`${kPrefix}-leg-${s.id}`),
+        text => RUi.Const(s.style.name),
+        mode => RUi.Const(RUi.FlatButtonMode()),
+        onPress => sync.map(sg ->
+          ctx ~> {
+            sg.toggleSeriesHidden(ctx, s.id);
+            ctx.update()
+          }
+        ),
+      } : RUi.Node)
+    });
+    RUi.Flex{
+      key => Some(`${kPrefix}-col`),
+      direction => RUi.Const(Ui.VerticalAxis()),
+      crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+      gap => RUi.Const(4.0),
+      items => RUi.Const(
+        RUi.NodeList::fromArray(
+          Array[
+            plotStack,
+            RUi.Wrap{
+              key => Some(`${kPrefix}-legend`),
+              spacing => RUi.Const(8.0),
+              runSpacing => RUi.Const(4.0),
+              items => RUi.Const(RUi.NodeList::fromArray(legendItems)),
+            },
+          ],
+        ),
+      ),
+    }
+  } else {
+    plotStack
+  };
+
+  RUi.Boundary{
+    key,
+    parentData,
+    child => RUi.Const(
+      RUi.Clip{key => Some(`${kPrefix}-clip`), child => RUi.Const(chartBody)},
+    ),
+  }
+}
+
+// ============================================================================
+// 2. Grouped / Stacked Bar Chart (1 Batched GPU Draw Call for All Bars!)
+// ============================================================================
+
+fun barChart{
+  key: ?String = None(),
+  parentData: ?RUi.ParentData = None(),
+  seriesDefs: Array<BarSeriesDef>,
+  categories: RUi.Value<Array<BarCategory>>,
+  mode: BarMode = GroupedBars(),
+  margins: ChartMargins = ChartMargins{},
+  theme: RUi.Value<ChartTheme> = RUi.Const(ChartTheme::light),
+  hoveredCategoryProp: ?RUi.Prop<?Int> = None(),
+  valueFormatter: Float ~> String = formatCompactNumber,
+  preferredSize: Geometry.Size = Geometry.Size(420.0, 220.0),
+}: RUi.Node {
+  kPrefix = key.default("bar-chart");
+
+  computeBarDomainY = (cats: Array<BarCategory>) ~> {
+    maxY = 0.0;
+    minY = 0.0;
+    for (cat in cats) {
+      mode match {
+      | GroupedBars() ->
+        for (v in cat.values) {
+          if (v > maxY) !maxY = v;
+          if (v < minY) !minY = v
+        }
+      | StackedBars() ->
+        posSum = 0.0;
+        negSum = 0.0;
+        for (v in cat.values) {
+          if (v >= 0.0) !posSum = posSum + v else !negSum = negSum + v
+        };
+        if (posSum > maxY) !maxY = posSum;
+        if (negSum < minY) !minY = negSum
+      }
+    };
+    Domain(minY, Math.max(1e-6, maxY)).includeZero().padded(0.08)
+  };
+
+  // Layer 1: Grid + Bars in 1 single batchedRects GPU draw call!
+  barsCanvas = RUi.Canvas{
+    key => Some(`${kPrefix}-bars`),
+    preferredSize => RUi.Const(preferredSize),
+    paint => (pctx, size) ~> {
+      th = theme.get(pctx.context);
+      cats = categories.get(pctx.context);
+      pr = plotRectFor(size, margins);
+      domY = computeBarDomainY(cats);
+      sy = LinearScale(domY, pr.bottom, pr.top);
+      zeroY = sy.toPixel(0.0);
+
+      rects = mutable Vector<Ui.ColoredRect>[];
+      labels = mutable Vector<Ui.Drawable>[];
+
+      // Horizontal gridlines + Y labels.
+      for (yv in niceTicks(domY, 5)) {
+        py = sy.toPixel(yv);
+        if (py >= pr.top - 1.0 && py <= pr.bottom + 1.0) {
+          rects.push(
+            Ui.ColoredRect(
+              Geometry.Rect::fromLTWH(pr.left, py, pr.width(), 1.0),
+              th.gridColor,
+            ),
+          );
+          paintLabel(
+            pctx,
+            valueFormatter(yv),
+            th.labelFont,
+            th.labelColor,
+            Geometry.Offset(2.0, py - 8.0),
+            Geometry.Size(Math.max(10.0, pr.left - 8.0), 16.0),
+            RUi.TextAlignRight(),
+            RUi.TextVAlignMiddle(),
+            labels,
+          )
+        }
+      };
+
+      nCat = cats.size();
+      nSer = Math.max(1, seriesDefs.size());
+      if (nCat > 0) {
+        catSpan = pr.width() / nCat.toFloat();
+        groupPad = catSpan * 0.14;
+        groupW = Math.max(4.0, catSpan - groupPad * 2.0);
+        for (ci in Range(0, nCat)) {
+          cat = cats[ci];
+          gx = pr.left + ci.toFloat() * catSpan + groupPad;
+          mode match {
+          | GroupedBars() ->
+            barGap = if (nSer > 1) 2.0 else 0.0;
+            barW = Math.max(
+              2.0,
+              (groupW - barGap * (nSer - 1).toFloat()) / nSer.toFloat(),
+            );
+            for (si in Range(0, Math.min(nSer, cat.values.size()))) {
+              v = cat.values[si];
+              bx = gx + si.toFloat() * (barW + barGap);
+              vy = sy.toPixel(v);
+              top = Math.min(vy, zeroY);
+              h = Math.max(1.0, Math.abs(vy - zeroY));
+              rects.push(
+                Ui.ColoredRect(
+                  Geometry.Rect::fromLTWH(bx, top, barW, h),
+                  seriesDefs[si].color,
+                ),
+              )
+            }
+          | StackedBars() ->
+            posAcc = 0.0;
+            negAcc = 0.0;
+            for (si in Range(0, Math.min(nSer, cat.values.size()))) {
+              v = cat.values[si];
+              (y0, y1) = if (v >= 0.0) {
+                lo = posAcc;
+                !posAcc = posAcc + v;
+                (sy.toPixel(lo), sy.toPixel(posAcc))
+              } else {
+                hi = negAcc;
+                !negAcc = negAcc + v;
+                (sy.toPixel(hi), sy.toPixel(negAcc))
+              };
+              top = Math.min(y0, y1);
+              h = Math.max(1.0, Math.abs(y1 - y0));
+              rects.push(
+                Ui.ColoredRect(
+                  Geometry.Rect::fromLTWH(gx, top, groupW, h),
+                  seriesDefs[si].color,
+                ),
+              )
+            }
+          };
+          // Category X label.
+          paintLabel(
+            pctx,
+            cat.label,
+            th.labelFont,
+            th.labelColor,
+            Geometry.Offset(pr.left + ci.toFloat() * catSpan, pr.bottom + 4.0),
+            Geometry.Size(catSpan, 16.0),
+            RUi.TextAlignCenter(),
+            RUi.TextVAlignTop(),
+            labels,
+          )
+        }
+      };
+
+      // Baseline axis.
+      rects.push(
+        Ui.ColoredRect(
+          Geometry.Rect::fromLTWH(pr.left, pr.bottom, pr.width(), 1.0),
+          th.axisLineColor,
+        ),
+      );
+
+      out = mutable Vector<Ui.Drawable>[
+        pctx.support.batchedRects(Geometry.Offset::zero, size, rects.toArray()),
+      ];
+      for (d in labels) out.push(d);
+      out.toArray()
+    },
+  };
+
+  // Layer 2: Isolated hover highlight overlay (0 repaint of bars!).
+  hoverOverlay = RUi.Canvas{
+    key => Some(`${kPrefix}-hover`),
+    preferredSize => RUi.Const(preferredSize),
+    paint => (pctx, size) ~> {
+      optHi = hoveredCategoryProp.flatMap(p -> p.get(pctx.context));
+      optHi match {
+      | None() -> Array[]
+      | Some(ci) ->
+        cats = categories.get(pctx.context);
+        if (ci < 0 || ci >= cats.size()) return Array[];
+        th = theme.get(pctx.context);
+        pr = plotRectFor(size, margins);
+        catSpan = pr.width() / cats.size().toFloat();
+        cx = pr.left + ci.toFloat() * catSpan;
+        cat = cats[ci];
+
+        out = mutable Vector<Ui.Drawable>[
+          pctx.support.batchedRects(
+            Geometry.Offset::zero,
+            size,
+            Array[
+              Ui.ColoredRect(
+                Geometry.Rect::fromLTWH(cx, pr.top, catSpan, pr.height()),
+                .Color::rgbaInt(148, 163, 184, 34),
+              ),
+            ],
+          ),
+        ];
+        // Tooltip card.
+        nRows = Math.min(seriesDefs.size(), cat.values.size());
+        tipW = 140.0;
+        tipH = 22.0 + nRows.toFloat() * 16.0;
+        tipX = if (cx + catSpan + 6.0 + tipW <= pr.right) {
+          cx + catSpan + 6.0
+        } else {
+          Math.max(pr.left, cx - tipW - 6.0)
+        };
+        tipY = pr.top + 6.0;
+        out.push(
+          pctx.support.roundedRectangle(
+            Geometry.Offset(tipX, tipY),
+            Geometry.Size(tipW, tipH),
+            th.tooltipBg,
+            6.0,
+          ),
+        );
+        paintLabel(
+          pctx,
+          cat.label,
+          th.labelFont,
+          th.tooltipText,
+          Geometry.Offset(tipX + 8.0, tipY + 4.0),
+          Geometry.Size(tipW - 16.0, 14.0),
+          RUi.TextAlignLeft(),
+          RUi.TextVAlignTop(),
+          out,
+        );
+        for (si in Range(0, nRows)) {
+          ry = tipY + 20.0 + si.toFloat() * 16.0;
+          out.push(
+            pctx.support.ellipse(
+              Geometry.Offset(tipX + 8.0, ry + 3.0),
+              Geometry.Size(7.0, 7.0),
+              seriesDefs[si].color,
+            ),
+          );
+          paintLabel(
+            pctx,
+            `${seriesDefs[si].name}: ${valueFormatter(cat.values[si])}`,
+            th.labelFont,
+            th.tooltipText,
+            Geometry.Offset(tipX + 20.0, ry),
+            Geometry.Size(tipW - 26.0, 14.0),
+            RUi.TextAlignLeft(),
+            RUi.TextVAlignTop(),
+            out,
+          )
+        };
+        out.toArray()
+      }
+    },
+    onPointerMove => hoveredCategoryProp.map(hp ->
+      (ctx, localPos, size) ~> {
+        pr = plotRectFor(size, margins);
+        cats = categories.unsafeGet(ctx);
+        if (
+          !cats.isEmpty() &&
+          localPos.dx >= pr.left &&
+          localPos.dx <= pr.right
+        ) {
+          idx = Math.clamp(
+            Math.floor(
+              ((localPos.dx - pr.left) / pr.width()) * cats.size().toFloat(),
+            ).toInt(),
+            0,
+            cats.size() - 1,
+          );
+          if (hp.unsafeGet(ctx) != Some(idx)) {
+            hp.set(ctx, Some(idx));
+            ctx.update()
+          }
+        } else if (hp.unsafeGet(ctx).isSome()) {
+          hp.set(ctx, None());
+          ctx.update()
+        }
+      }
+    ),
+    onPointerLeave => hoveredCategoryProp.map(hp ->
+      ctx ~> {
+        if (hp.unsafeGet(ctx).isSome()) {
+          hp.set(ctx, None());
+          ctx.update()
+        }
+      }
+    ),
+  };
+
+  RUi.Boundary{
+    key,
+    parentData,
+    child => RUi.Const(
+      RUi.Stack{
+        key => Some(`${kPrefix}-stack`),
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(Array[barsCanvas, hoverOverlay]),
+        ),
+      },
+    ),
+  }
+}
+
+// ============================================================================
+// 3. Donut / Pie Chart & Radial KPI Gauge (Analytic SDF Arc Shader)
+// ============================================================================
+
+fun donutChart{
+  key: ?String = None(),
+  parentData: ?RUi.ParentData = None(),
+  slices: RUi.Value<Array<SliceItem>>,
+  innerRadiusRatio: Float = 0.62,
+  padAngleRad: Float = 0.025,
+  centerLabel: RUi.Value<String> = RUi.Const(""),
+  theme: RUi.Value<ChartTheme> = RUi.Const(ChartTheme::light),
+  hoveredSliceProp: ?RUi.Prop<?String> = None(),
+  valueFormatter: Float ~> String = formatCompactNumber,
+  preferredSize: Geometry.Size = Geometry.Size(200.0, 200.0),
+}: RUi.Node {
+  kPrefix = key.default("donut-chart");
+
+  donutCanvas = RUi.Canvas{
+    key => Some(`${kPrefix}-canvas`),
+    preferredSize => RUi.Const(preferredSize),
+    paint => (pctx, size) ~> {
+      items = slices.get(pctx.context);
+      th = theme.get(pctx.context);
+      hoveredId = hoveredSliceProp.flatMap(p -> p.get(pctx.context));
+
+      total = 0.0;
+      for (s in items) {
+        if (s.value > 0.0) !total = total + s.value
+      };
+      side = Math.min(size.width, size.height);
+      ox = (size.width - side) * 0.5;
+      oy = (size.height - side) * 0.5;
+      out = mutable Vector<Ui.Drawable>[];
+
+      if (total <= 1e-9) {
+        out.push(
+          pctx.support.arc(
+            Geometry.Offset(ox, oy),
+            Geometry.Size(side, side),
+            0.0,
+            Math.PI * 2.0,
+            innerRadiusRatio,
+            th.gaugeTrack,
+          ),
+        );
+        return out.toArray()
+      };
+
+      angle = -Math.PI * 0.5;
+      for (s in items) {
+        if (s.value <= 0.0) continue;
+        frac = s.value / total;
+        rawSweep = frac * Math.PI * 2.0;
+        gap = if (items.size() > 1) {
+          Math.min(padAngleRad, rawSweep * 0.25)
+        } else {
+          0.0
+        };
+        sweep = Math.max(0.001, rawSweep - gap);
+        isHovered = hoveredId == Some(s.id);
+        padPx = if (isHovered) 0.0 else 4.0;
+        arcSide = Math.max(4.0, side - padPx * 2.0);
+        col = hoveredId match {
+        | Some(hid) if (hid != s.id) ->
+          .Color::new(
+            s.color.red,
+            s.color.green,
+            s.color.blue,
+            s.color.alpha * 0.45,
+          )
+        | _ -> s.color
+        };
+        out.push(
+          pctx.support.arc(
+            Geometry.Offset(ox + padPx, oy + padPx),
+            Geometry.Size(arcSide, arcSide),
+            angle + gap * 0.5,
+            sweep,
+            innerRadiusRatio,
+            col,
+          ),
+        );
+        !angle = angle + rawSweep
+      };
+
+      // Center KPI text (total or hovered slice value) when donut hole is open.
+      if (innerRadiusRatio >= 0.4) {
+        (mainTxt, subTxt) = hoveredId match {
+        | Some(hid) ->
+          optFound: ?SliceItem = None();
+          for (s in items) {
+            if (s.id == hid) !optFound = Some(s)
+          };
+          optFound match {
+          | Some(s) -> (valueFormatter(s.value), s.label)
+          | None() -> (valueFormatter(total), centerLabel.get(pctx.context))
+          }
+        | None() -> (valueFormatter(total), centerLabel.get(pctx.context))
+        };
+        paintLabel(
+          pctx,
+          mainTxt,
+          th.valueFont,
+          th.titleColor,
+          Geometry.Offset(ox, oy + side * 0.34),
+          Geometry.Size(side, side * 0.22),
+          RUi.TextAlignCenter(),
+          RUi.TextVAlignMiddle(),
+          out,
+        );
+        if (!subTxt.isEmpty()) {
+          paintLabel(
+            pctx,
+            subTxt,
+            th.labelFont,
+            th.labelColor,
+            Geometry.Offset(ox, oy + side * 0.54),
+            Geometry.Size(side, side * 0.16),
+            RUi.TextAlignCenter(),
+            RUi.TextVAlignMiddle(),
+            out,
+          )
+        }
+      };
+      out.toArray()
+    },
+    onPointerMove => hoveredSliceProp.map(hp ->
+      (ctx, localPos, size) ~> {
+        items = slices.unsafeGet(ctx);
+        total = 0.0;
+        for (s in items) {
+          if (s.value > 0.0) !total = total + s.value
+        };
+        if (total <= 1e-9) return void;
+        side = Math.min(size.width, size.height);
+        cx = size.width * 0.5;
+        cy = size.height * 0.5;
+        dx = localPos.dx - cx;
+        dy = localPos.dy - cy;
+        r = Math.sqrt(dx * dx + dy * dy);
+        outerR = side * 0.5;
+        innerR = outerR * innerRadiusRatio;
+        nextHit: ?String = if (r >= innerR && r <= outerR) {
+          // Angle in [0, 2*PI) starting at 12 o'clock (-PI/2).
+          rawA = Math.atan2(dy, dx) + Math.PI * 0.5;
+          a = if (rawA < 0.0) rawA + Math.PI * 2.0 else rawA;
+          acc = 0.0;
+          found: ?String = None();
+          for (s in items) {
+            if (s.value <= 0.0) continue;
+            span = (s.value / total) * Math.PI * 2.0;
+            if (a >= acc && a <= acc + span) {
+              !found = Some(s.id);
+              break void
+            };
+            !acc = acc + span
+          };
+          found
+        } else {
+          None()
+        };
+        if (hp.unsafeGet(ctx) != nextHit) {
+          hp.set(ctx, nextHit);
+          ctx.update()
+        }
+      }
+    ),
+    onPointerLeave => hoveredSliceProp.map(hp ->
+      ctx ~> {
+        if (hp.unsafeGet(ctx).isSome()) {
+          hp.set(ctx, None());
+          ctx.update()
+        }
+      }
+    ),
+  };
+
+  RUi.Boundary{key, parentData, child => RUi.Const(donutCanvas)}
+}
+
+// Radial KPI Gauge (supports smooth animation via `value => Bound(anim.prop())`).
+fun radialGauge{
+  key: ?String = None(),
+  parentData: ?RUi.ParentData = None(),
+  value: RUi.Value<Float>,
+  min: Float = 0.0,
+  max: Float = 100.0,
+  label: RUi.Value<String> = RUi.Const(""),
+  color: RUi.Value<.Color> = RUi.Const(.Color::rgbaInt(37, 99, 235)),
+  innerRadiusRatio: Float = 0.74,
+  theme: RUi.Value<ChartTheme> = RUi.Const(ChartTheme::light),
+  valueFormatter: Float ~> String = v ~> `${Math.round(v).toInt()}%`,
+  preferredSize: Geometry.Size = Geometry.Size(160.0, 160.0),
+}: RUi.Node {
+  kPrefix = key.default("radial-gauge");
+  startAngle = Math.PI * 0.75; // 135 deg (bottom-left)
+  fullSweep = Math.PI * 1.5; // 270 deg horseshoe gauge
+
+  gaugeCanvas = RUi.Canvas{
+    key => Some(`${kPrefix}-canvas`),
+    preferredSize => RUi.Const(preferredSize),
+    paint => (pctx, size) ~> {
+      th = theme.get(pctx.context);
+      v = value.get(pctx.context);
+      col = color.get(pctx.context);
+      lbl = label.get(pctx.context);
+      t = Math.clamp((v - min) / Math.max(1e-6, max - min), 0.0, 1.0);
+      side = Math.min(size.width, size.height);
+      ox = (size.width - side) * 0.5;
+      oy = (size.height - side) * 0.5;
+      out = mutable Vector<Ui.Drawable>[
+        pctx.support.arc(
+          Geometry.Offset(ox, oy),
+          Geometry.Size(side, side),
+          startAngle,
+          fullSweep,
+          innerRadiusRatio,
+          th.gaugeTrack,
+          true,
+        ),
+      ];
+      if (t > 0.001) {
+        out.push(
+          pctx.support.arc(
+            Geometry.Offset(ox, oy),
+            Geometry.Size(side, side),
+            startAngle,
+            fullSweep * t,
+            innerRadiusRatio,
+            col,
+            true,
+          ),
+        )
+      };
+      paintLabel(
+        pctx,
+        valueFormatter(v),
+        th.valueFont,
+        th.titleColor,
+        Geometry.Offset(ox, oy + side * 0.34),
+        Geometry.Size(side, side * 0.24),
+        RUi.TextAlignCenter(),
+        RUi.TextVAlignMiddle(),
+        out,
+      );
+      if (!lbl.isEmpty()) {
+        paintLabel(
+          pctx,
+          lbl,
+          th.labelFont,
+          th.labelColor,
+          Geometry.Offset(ox, oy + side * 0.58),
+          Geometry.Size(side, side * 0.18),
+          RUi.TextAlignCenter(),
+          RUi.TextVAlignMiddle(),
+          out,
+        )
+      };
+      out.toArray()
+    },
+  };
+
+  RUi.Boundary{key, parentData, child => RUi.Const(gaugeCanvas)}
+}
+
+// ============================================================================
+// 4. Inline Sparkline (KPI Cards & Table / Spreadsheet Cells)
+// ============================================================================
+
+fun sparkline{
+  key: ?String = None(),
+  parentData: ?RUi.ParentData = None(),
+  series: ReactiveSeries,
+  showArea: Bool = true,
+  showEndDot: Bool = true,
+  preferredSize: Geometry.Size = Geometry.Size(120.0, 32.0),
+}: RUi.Node {
+  kPrefix = key.default("sparkline");
+  spCanvas = RUi.Canvas{
+    key => Some(`${kPrefix}-canvas`),
+    preferredSize => RUi.Const(preferredSize),
+    paint => (pctx, size) ~> {
+      st = series.overallStats(pctx.context);
+      if (st.count < 2) return Array[];
+      pad = 4.0;
+      domX = Domain(st.minX, st.maxX);
+      domY = Domain(st.minY, st.maxY).padded(0.12);
+      sx = LinearScale(domX, pad, Math.max(pad + 1.0, size.width - pad));
+      sy = LinearScale(domY, Math.max(pad + 1.0, size.height - pad), pad);
+      maxBuckets = Math.max(16, Math.round(size.width * 0.5).toInt());
+      pts = series.sampleVisible(pctx.context, domX.min, domX.max, maxBuckets);
+      if (pts.size() < 2) return Array[];
+      pxPts = pts.map(p -> Geometry.Offset(sx.toPixel(p.x), sy.toPixel(p.y)));
+      out = mutable Vector<Ui.Drawable>[];
+      c = series.style.color;
+      if (showArea) {
+        baseY = size.height - pad;
+        basePts = pxPts.map(p -> Geometry.Offset(p.dx, baseY));
+        out.push(
+          pctx.support.area(
+            Geometry.Offset::zero,
+            size,
+            pxPts,
+            basePts,
+            .Color::new(c.red, c.green, c.blue, 0.25),
+            .Color::new(c.red, c.green, c.blue, 0.0),
+          ),
+        )
+      };
+      out.push(
+        pctx.support.polyline(
+          Geometry.Offset::zero,
+          size,
+          pxPts,
+          c,
+          series.style.lineWidth,
+        ),
+      );
+      if (showEndDot) {
+        last = pxPts[pxPts.size() - 1];
+        out.push(
+          pctx.support.ellipse(
+            Geometry.Offset(last.dx - 3.0, last.dy - 3.0),
+            Geometry.Size(6.0, 6.0),
+            c,
+          ),
+        )
+      };
+      out.toArray()
+    },
+  };
+  RUi.Boundary{key, parentData, child => RUi.Const(spCanvas)}
+}
+
+module end;
