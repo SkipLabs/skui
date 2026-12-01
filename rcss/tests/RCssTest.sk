@@ -1122,4 +1122,112 @@ fun outlineTransformBorderStyleTypographyAndExtendedStates(): void {
   )
 }
 
+@test
+fun transitionControllerKeyframesAndReducedMotion(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "rcss-phase3");
+
+  css = `
+    @keyframes pulse {
+      from { opacity: 0; transform: scale(0.8); }
+      50% { opacity: 1; transform: scale(1.2); }
+      to { opacity: 0.5; transform: scale(1); }
+    }
+    @layer component {
+      .btn {
+        background-color: rgba(0, 0, 0, 255);
+        transition: background-color 200ms linear;
+        animation: pulse 400ms linear 100ms 2 alternate forwards;
+      }
+      .btn:hover {
+        background-color: rgba(100, 200, 50, 255);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      @layer override {
+        .btn {
+          transition: none;
+        }
+      }
+    }
+  `;
+  diags = eng.addStyleSheet(ctx, css, "sheet-p3");
+  T.expectTrue(
+    diags.isEmpty(),
+    `Phase 3 CSS should parse cleanly: ${diags
+      .map(d -> d.toString())
+      .join("; ")}`,
+  );
+
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "b", tag => "button", classes => Array["btn"]},
+  );
+  ctx.update();
+
+  // 1. TransitionController: sync base, hover, sample mid-flight, retarget mid-flight.
+  ctrl = mutable RCss.TransitionController();
+  baseStyle = eng.unsafePaintStyle(ctx, "b");
+  ctrl.syncNode("b", baseStyle, 0.0);
+  T.expectTrue(!ctrl.hasActive(0.0), "no active transition after initial sync");
+
+  eng.setState(ctx, "b", RCss.StateMask::hover);
+  ctx.update();
+  hoverStyle = eng.unsafePaintStyle(ctx, "b");
+  ctrl.syncNode("b", hoverStyle, 100.0);
+  T.expectTrue(ctrl.hasActive(150.0), "transition active at t=150ms");
+
+  midHover = ctrl.sampleStyle("b", hoverStyle, 200.0);
+  T.expectEq(
+    midHover.get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(50, 100, 25, 255)),
+  );
+
+  // Mid-flight retargeting back to base at t=200ms: starts from (50, 100, 25)!
+  eng.setState(ctx, "b", RCss.StateMask::none);
+  ctx.update();
+  ctrl.syncNode("b", baseStyle, 200.0);
+  midReturn = ctrl.sampleStyle("b", baseStyle, 300.0);
+  T.expectEq(
+    midReturn.get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(25, 50, 13, 255)),
+  );
+  doneStyle = ctrl.sampleStyle("b", baseStyle, 400.0);
+  T.expectEq(
+    doneStyle.get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(0, 0, 0, 255)),
+  );
+  T.expectTrue(!ctrl.hasActive(400.0), "transition done and pruned at t=400ms");
+
+  // 2. Keyframes sampling: delay, midpoint, alternate, fill-mode forwards, reducedMotion.
+  beforeDelay = eng.sampleAnimations(ctx, "b", 50.0);
+  T.expectEq(beforeDelay.size(), 0);
+
+  at25 = eng.sampleAnimations(ctx, "b", 200.0); // 100ms into 400ms => p=0.25 (halfway 0%..50%)
+  T.expectEq(at25.maybeGet(RCss.PropOpacity()), Some(RCss.ValNumber(0.5)));
+  T.expectEq(
+    at25.maybeGet(RCss.PropTransform()),
+    Some(RCss.ValTransform(Array[RCss.TransScale(1.0, 1.0)])),
+  );
+
+  at50 = eng.sampleAnimations(ctx, "b", 300.0); // p=0.5
+  T.expectEq(at50.maybeGet(RCss.PropOpacity()), Some(RCss.ValNumber(1.0)));
+
+  // After 2 iterations of `alternate` + `forwards` (t=1000ms): 2nd iter ran in reverse -> ends at 0%!
+  afterEnd = eng.sampleAnimations(ctx, "b", 1000.0);
+  T.expectEq(afterEnd.maybeGet(RCss.PropOpacity()), Some(RCss.ValNumber(0.0)));
+
+  // With `reducedMotion = true`: snaps straight to final 100% keyframe (opacity 0.5).
+  reduced = eng.sampleAnimations(ctx, "b", 200.0, true);
+  T.expectEq(reduced.maybeGet(RCss.PropOpacity()), Some(RCss.ValNumber(0.5)));
+
+  // 3. `@media (prefers-reduced-motion: reduce)` disables transitions reactively!
+  eng.setContainer(ctx, "root", RCss.ContainerMetrics{reducedMotion => true});
+  ctx.update();
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "b").get(RCss.PropTransition()),
+    Some(RCss.ValTransitions(Array[])),
+  )
+}
+
 module end;

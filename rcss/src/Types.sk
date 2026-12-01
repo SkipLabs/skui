@@ -263,6 +263,7 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropTextDecoration()
   | PropTextOverflow()
   | PropTransition()
+  | PropAnimation()
 
   fun plane(): CssPlane {
     this match {
@@ -310,7 +311,8 @@ base class CssProperty uses Hashable, Orderable, Show {
     | PropCursor()
     | PropTextDecoration()
     | PropTextOverflow()
-    | PropTransition() ->
+    | PropTransition()
+    | PropAnimation() ->
       PaintPlane()
     }
   }
@@ -422,6 +424,7 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropTextDecoration() -> "text-decoration"
   | PropTextOverflow() -> "text-overflow"
   | PropTransition() -> "transition"
+  | PropAnimation() -> "animation"
 
   fun toString(): String {
     this.cssName()
@@ -493,6 +496,7 @@ base class CssProperty uses Hashable, Orderable, Show {
     | "text-decoration" -> Some(PropTextDecoration())
     | "text-overflow" -> Some(PropTextOverflow())
     | "transition" -> Some(PropTransition())
+    | "animation" -> Some(PropAnimation())
     | _ -> None()
     }
   }
@@ -844,6 +848,98 @@ class TransitionSpec(
   }
 }
 
+base class AnimationDirection uses Hashable, Orderable, Show {
+  children =
+  | AnimNormal()
+  | AnimReverse()
+  | AnimAlternate()
+  | AnimAlternateReverse()
+
+  fun toString(): String
+  | AnimNormal() -> "normal"
+  | AnimReverse() -> "reverse"
+  | AnimAlternate() -> "alternate"
+  | AnimAlternateReverse() -> "alternate-reverse"
+
+  static fun parse(s: String): ?AnimationDirection {
+    s.trim().lowercase() match {
+    | "normal" -> Some(AnimNormal())
+    | "reverse" -> Some(AnimReverse())
+    | "alternate" -> Some(AnimAlternate())
+    | "alternate-reverse" -> Some(AnimAlternateReverse())
+    | _ -> None()
+    }
+  }
+}
+
+base class AnimationFillMode uses Hashable, Orderable, Show {
+  children =
+  | FillNone()
+  | FillForwards()
+  | FillBackwards()
+  | FillBoth()
+
+  fun toString(): String
+  | FillNone() -> "none"
+  | FillForwards() -> "forwards"
+  | FillBackwards() -> "backwards"
+  | FillBoth() -> "both"
+
+  static fun parse(s: String): ?AnimationFillMode {
+    s.trim().lowercase() match {
+    | "none" -> Some(FillNone())
+    | "forwards" -> Some(FillForwards())
+    | "backwards" -> Some(FillBackwards())
+    | "both" -> Some(FillBoth())
+    | _ -> None()
+    }
+  }
+}
+
+// Declarative `@keyframes` animation binding (`animation: pulse 600ms ease-in-out infinite alternate`).
+// `iterations < 0.0` denotes `infinite`.
+class AnimationSpec(
+  name: String,
+  durationMs: Float,
+  easing: EasingKind = EaseOut(),
+  delayMs: Float = 0.0,
+  iterations: Float = 1.0,
+  direction: AnimationDirection = AnimNormal(),
+  fillMode: AnimationFillMode = FillNone(),
+) uses Hashable, Orderable, Show {
+  fun isInfinite(): Bool {
+    this.iterations < 0.0
+  }
+
+  fun toString(): String {
+    iterStr = if (this.isInfinite()) "infinite" else `${this.iterations}`;
+    `${this.name} ${this.durationMs}ms ${this.easing} ${
+      this.delayMs
+    }ms ${iterStr} ${this.direction} ${this.fillMode}`
+  }
+}
+
+class KeyframeStop(
+  offset: Float,
+  declarations: Array<CssDecl>,
+) uses Hashable, Equality, Show {
+  fun toString(): String {
+    `${this.offset * 100.0}% { ${this.declarations.map(d -> d.toString()).join(
+      " ",
+    )} }`
+  }
+}
+
+class KeyframesRule(
+  name: String,
+  stops: Array<KeyframeStop>,
+  loc: SourceLoc = SourceLoc(),
+) extends SKStore.File uses Hashable, Equality, Show {
+  fun toString(): String {
+    `@keyframes ${this.name} { ${this.stops.map(s -> s.toString()).join(" ")} }`
+  }
+}
+
 // Deterministic AST for `calc(...)`, `min(...)`, `max(...)`, and `clamp(...)`
 // expressions (`+`, `-`, `*`, `/`, nested parens, and `var(--token)` operands).
 base class CalcOp uses Hashable, Orderable, Show {
@@ -985,6 +1081,7 @@ base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   | ValShadowExprs(shadows: Array<ShadowExpr>)
   | ValTransform(ops: Array<TransformOp>)
   | ValTransitions(items: Array<TransitionSpec>)
+  | ValAnimations(items: Array<AnimationSpec>)
   | ValVar(token: String, fallback: ?CssValue = None())
   | ValInherit()
   | ValInitial()
@@ -1015,6 +1112,7 @@ base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   | ValTransform(ops) ->
     if (ops.isEmpty()) "none" else ops.map(o -> o.toString()).join(" ")
   | ValTransitions(items) -> items.map(t -> t.toString()).join(", ")
+  | ValAnimations(items) -> items.map(a -> a.toString()).join(", ")
   | ValVar(t, optFb) ->
     optFb match {
     | Some(fb) -> `var(${t}, ${fb})`
@@ -1081,6 +1179,7 @@ class QueryCondition{
   minHeight: ?Float = None(),
   maxHeight: ?Float = None(),
   prefersDark: ?Bool = None(),
+  prefersReducedMotion: ?Bool = None(),
 } uses Hashable, Orderable, Show {
   const always: QueryCondition = QueryCondition{};
 
@@ -1089,7 +1188,8 @@ class QueryCondition{
       this.maxWidth.isNone() &&
       this.minHeight.isNone() &&
       this.maxHeight.isNone() &&
-      this.prefersDark.isNone()
+      this.prefersDark.isNone() &&
+      this.prefersReducedMotion.isNone()
   }
 
   fun matches(metrics: ContainerMetrics): Bool {
@@ -1113,6 +1213,10 @@ class QueryCondition{
     | Some(dark) if (metrics.darkMode != dark) -> return false
     | _ -> void
     };
+    this.prefersReducedMotion match {
+    | Some(rm) if (metrics.reducedMotion != rm) -> return false
+    | _ -> void
+    };
     true
   }
 
@@ -1126,6 +1230,11 @@ class QueryCondition{
     this.prefersDark.each(d ->
       parts.push(`prefers-color-scheme: ${if (d) "dark" else "light"}`)
     );
+    this.prefersReducedMotion.each(rm ->
+      parts.push(
+        `prefers-reduced-motion: ${if (rm) "reduce" else "no-preference"}`,
+      )
+    );
     `(${parts.join(" and ")})`
   }
 }
@@ -1134,6 +1243,7 @@ class ContainerMetrics{
   width: Float = 0.0,
   height: Float = 0.0,
   darkMode: Bool = false,
+  reducedMotion: Bool = false,
   scale: Float = 1.0,
 } extends SKStore.File uses Hashable, Equality
 

@@ -17,7 +17,11 @@ module RCss;
 //   and `box-shadow`.
 // ============================================================================
 
-class ParseResult(rules: Array<StyleRule>, diagnostics: Array<CssDiagnostic>) {
+class ParseResult(
+  rules: Array<StyleRule>,
+  diagnostics: Array<CssDiagnostic>,
+  keyframes: Array<KeyframesRule> = Array[],
+) {
   fun isOk(): Bool {
     this.diagnostics.isEmpty()
   }
@@ -702,6 +706,77 @@ private fun parseDurationMs(raw: String): ?Float {
   } else {
     None()
   }
+}
+
+private fun parseAnimationValue(raw: String): ?CssValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (lower == "none") return Some(ValAnimations(Array[]));
+  if (lower == "inherit") return Some(ValInherit());
+  if (lower == "initial") return Some(ValInitial());
+  if (lower.startsWith("var(")) return parseVarExpr(s);
+  entries = splitTopLevelCommas(s);
+  if (entries.isEmpty()) return None();
+  out = mutable Vector<AnimationSpec>[];
+  for (entry in entries) {
+    toks = splitCssTokens(entry);
+    if (toks.size() < 2) return None();
+    optName: ?String = None();
+    optDur: ?Float = None();
+    delay = 0.0;
+    easing: EasingKind = EaseOut();
+    iterations = 1.0;
+    direction: AnimationDirection = AnimNormal();
+    fillMode: AnimationFillMode = FillNone();
+    for (t in toks) {
+      tl = t.lowercase();
+      parseDurationMs(t) match {
+      | Some(ms) -> if (optDur.isNone()) !optDur = Some(ms) else !delay = ms
+      | None() ->
+        EasingKind::parse(t) match {
+        | Some(ek) -> !easing = ek
+        | None() ->
+          AnimationDirection::parse(t) match {
+          | Some(dir) -> !direction = dir
+          | None() ->
+            AnimationFillMode::parse(t) match {
+            | Some(fm) -> !fillMode = fm
+            | None() ->
+              if (tl == "infinite") {
+                !iterations = -1.0
+              } else {
+                t.toFloatOption() match {
+                | Some(n) if (n >= 0.0) -> !iterations = n
+                | _ ->
+                  if (optName.isNone()) {
+                    !optName = Some(t)
+                  } else {
+                    return None()
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+    (optName, optDur) match {
+    | (Some(nm), Some(durMs)) if (durMs >= 0.0) ->
+      out.push(
+        AnimationSpec(
+          nm,
+          durMs,
+          easing,
+          delay,
+          iterations,
+          direction,
+          fillMode,
+        ),
+      )
+    | _ -> return None()
+    }
+  };
+  Some(ValAnimations(out.toArray()))
 }
 
 private fun parseTransitionValue(raw: String): ?CssValue {
@@ -1490,6 +1565,16 @@ private fun desugarDeclaration(
     | PropBoxShadow() -> parseShadowValue(trimmedVal)
     | PropTransform() -> parseTransformValue(trimmedVal)
     | PropTransition() -> parseTransitionValue(trimmedVal)
+    | PropAnimation() -> parseAnimationValue(trimmedVal)
+    | PropOpacity()
+    | PropFontWeight()
+    | PropLineHeight() ->
+      parseSingleValue(trimmedVal).map(v ->
+        v match {
+        | ValLength(0.0, UnitPx()) if (trimmedVal == "0") -> ValNumber(0.0)
+        | other -> other
+        }
+      )
     | _ -> parseSingleValue(trimmedVal)
     };
     parsed match {
@@ -1806,6 +1891,20 @@ private fun parseQueryCondition(
           ),
         )
       }
+    | "prefers-reduced-motion" ->
+      if (v == "reduce") {
+        !cond = cond with {prefersReducedMotion => Some(true)}
+      } else if (v == "no-preference") {
+        !cond = cond with {prefersReducedMotion => Some(false)}
+      } else {
+        diags.push(
+          CssDiagnostic(
+            InvalidValue(),
+            `Invalid prefers-reduced-motion '${v}'`,
+            loc,
+          ),
+        )
+      }
     | _ ->
       diags.push(
         CssDiagnostic(
@@ -1830,6 +1929,7 @@ private mutable class ParserState(
   mutable col: Int = 1,
   mutable nextRuleSeq: Int = 1,
   rules: mutable Vector<StyleRule> = mutable Vector[],
+  keyframes: mutable Vector<KeyframesRule> = mutable Vector[],
   diags: mutable Vector<CssDiagnostic> = mutable Vector[],
 ) {
   readonly fun eof(): Bool {
@@ -1955,6 +2055,8 @@ private mutable class ParserState(
         } else if (atName == "container" || atName == "media") {
           nextQ = parseQueryCondition(atArg, query, itemLoc, this.diags);
           this.parseBlockItems(layer, nextQ, true)
+        } else if (atName == "keyframes") {
+          this.parseKeyframesBlock(atArg, itemLoc)
         } else {
           this.diags.push(
             CssDiagnostic(
@@ -2004,6 +2106,77 @@ private mutable class ParserState(
           })
         }
       }
+    }
+  }
+
+  mutable fun parseKeyframesBlock(name: String, loc: SourceLoc): void {
+    trimmedName = name.trim();
+    if (trimmedName.isEmpty()) {
+      this.diags.push(
+        CssDiagnostic(SyntaxError(), "Missing name in `@keyframes` rule", loc),
+      )
+    };
+    stopsByOffset = mutable Map<Float, Array<CssDecl>>[];
+    loop {
+      this.skipWsAndComments();
+      if (this.eof()) break void;
+      if (this.chars[this.pos] == '}') {
+        _ = this.advance();
+        break void
+      };
+      sLoc = this.loc();
+      selHeader = this.readUntil('{', '}').trim();
+      if (this.eof()) break void;
+      if (this.chars[this.pos] == '}') {
+        _ = this.advance();
+        break void
+      };
+      _ = this.advance(); // consume '{'
+      decls = this.parseDeclarations();
+      for (part in selHeader.split(",")) {
+        p = part.trim().lowercase();
+        optOff: ?Float = if (p == "from") {
+          Some(0.0)
+        } else if (p == "to") {
+          Some(1.0)
+        } else if (p.endsWith("%") && p.length() > 1) {
+          ch = p.chars().collect(Array);
+          String::fromChars(ch.slice(0, ch.size() - 1))
+            .toFloatOption()
+            .flatMap(v ->
+              if (v >= 0.0 && v <= 100.0) Some(v / 100.0) else None()
+            )
+        } else {
+          None()
+        };
+        optOff match {
+        | Some(off) ->
+          if (stopsByOffset.containsKey(off)) {
+            this.diags.push(
+              CssDiagnostic(
+                DuplicatePropertyInRule(),
+                `Duplicate keyframe stop '${p}' in @keyframes ${trimmedName}`,
+                sLoc,
+              ),
+            )
+          } else {
+            stopsByOffset.set(off, decls)
+          }
+        | None() ->
+          this.diags.push(
+            CssDiagnostic(
+              InvalidValue(),
+              `Invalid keyframe offset '${p}' (expected from, to, or 0%..100%)`,
+              sLoc,
+            ),
+          )
+        }
+      }
+    };
+    if (!trimmedName.isEmpty() && !stopsByOffset.isEmpty()) {
+      sortedOffsets = stopsByOffset.keys().collect(Array).sorted();
+      stops = sortedOffsets.map(off -> KeyframeStop(off, stopsByOffset[off]));
+      this.keyframes.push(KeyframesRule(trimmedName, stops, loc))
     }
   }
 
@@ -2075,7 +2248,7 @@ fun parseStyleSheet(
 ): ParseResult {
   st = mutable ParserState(source.chars().collect(Array), sourceName, scope);
   st.parseBlockItems(defaultLayer, QueryCondition::always, false);
-  ParseResult(st.rules.toArray(), st.diags.toArray())
+  ParseResult(st.rules.toArray(), st.diags.toArray(), st.keyframes.toArray())
 }
 
 // ---- Typed Skip Builder API (produces the exact same `StyleRule` IR) ----
