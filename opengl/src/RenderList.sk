@@ -4,14 +4,29 @@ module GLRender;
 // shaders via the shared clip prelude (no GL viewports).
 class Clip(rect: Geometry.Rect, radius: Float = 0.0)
 
+// 2D affine transform in logical window coordinates, applied in vertex shaders
+// via the shared effect prelude (zero paint/layout invalidation).
+//   x' = scaleX * x + skewX * y + translateX
+//   y' = skewY  * x + scaleY * y + translateY
+class AffineTransform(
+  scaleX: Float,
+  skewX: Float,
+  skewY: Float,
+  scaleY: Float,
+  translateX: Float,
+  translateY: Float,
+)
+
 // One entry of a sorted draw list: a GLDrawable plus its stacking order
-// (painter's order, ascending = back to front), NDC depth z in (-1, 1), and
-// optional rounded clip.
+// (painter's order, ascending = back to front), NDC depth z in (-1, 1),
+// optional rounded clip, opacity, and optional 2D affine transform.
 class Item(
   drawable: GLDrawable,
   order: Int = 0,
   z: Float = 0.0,
   optClip: ?Clip = None(),
+  opacity: Float = 1.0,
+  optTransform: ?AffineTransform = None(),
 )
 
 // Prepared draw item ready to submit every frame.
@@ -20,6 +35,8 @@ private class PreparedItem(
   seq: Int,
   z: Float,
   optClip: ?Clip,
+  opacity: Float,
+  optTransform: ?AffineTransform,
   handles: Array<Ui.Handle>,
 ) uses Orderable {
   fun compare(other: PreparedItem): Order {
@@ -63,7 +80,15 @@ class DrawList private (items: Array<PreparedItem>) {
         handles,
       );
       prepared.push(
-        PreparedItem(item.order, idx, item.z, item.optClip, handles.toArray()),
+        PreparedItem(
+          item.order,
+          idx,
+          item.z,
+          item.optClip,
+          item.opacity,
+          item.optTransform,
+          handles.toArray(),
+        ),
       )
     });
     DrawList(prepared.toArray().sorted())
@@ -91,12 +116,27 @@ class DrawList private (items: Array<PreparedItem>) {
       | None() -> ctx.clearClip()
       };
       ctx.setDepth(item.z);
+      ctx.setOpacity(item.opacity);
+      item.optTransform match {
+      | Some(xf) ->
+        ctx.setTransform(
+          xf.scaleX,
+          xf.skewX,
+          xf.skewY,
+          xf.scaleY,
+          xf.translateX * ratio,
+          xf.translateY * ratio,
+        )
+      | None() -> ctx.clearTransform()
+      };
       for (h in item.handles) {
         h.draw(shift, window, height, ratio, frame)
       }
     };
     ctx.clearClip();
-    ctx.setDepth(0.0)
+    ctx.setDepth(0.0);
+    ctx.setOpacity(1.0);
+    ctx.clearTransform()
   }
 }
 
@@ -154,13 +194,16 @@ class TexId(webgl: Int, name: String) extends SKStore.Key {
 
 // Descriptor supplied by a UI framework (such as RUi) for one visible element
 // at frame time: local handles are cached per key K in `ReactiveRenderer`,
-// while offset, clip, order and z are resolved cheaply at draw time.
+// while offset, clip, order, z, opacity, and 2D transform are resolved cheaply
+// at draw time.
 class RenderSlot<K: SKStore.Key>(
   key: K,
   offset: Geometry.Offset,
   order: Int,
   z: Float,
   optClip: ?Clip,
+  opacity: Float = 1.0,
+  optTransform: ?AffineTransform = None(),
 )
 
 // Incremental SKStore-backed GL renderer for a local-coordinate paint dir:
@@ -416,6 +459,19 @@ class ReactiveRenderer<K: SKStore.Key> private (
         | None() -> ctx.clearClip()
         };
         ctx.setDepth(slot.z);
+        ctx.setOpacity(slot.opacity);
+        slot.optTransform match {
+        | Some(xf) ->
+          ctx.setTransform(
+            xf.scaleX,
+            xf.skewX,
+            xf.skewY,
+            xf.scaleY,
+            xf.translateX * ratio,
+            xf.translateY * ratio,
+          )
+        | None() -> ctx.clearTransform()
+        };
         shift = Ui.Shift(
           Math.round(slot.offset.dx).toInt(),
           Math.round(slot.offset.dy).toInt(),
@@ -426,7 +482,9 @@ class ReactiveRenderer<K: SKStore.Key> private (
       })
     };
     ctx.clearClip();
-    ctx.setDepth(0.0)
+    ctx.setDepth(0.0);
+    ctx.setOpacity(1.0);
+    ctx.clearTransform()
   }
 }
 

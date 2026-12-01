@@ -12,6 +12,11 @@ const clipRadiusUniformName: String = "u_skui_clipRadius";
 const clipEnabledUniformName: String = "u_skui_clipEnabled";
 const clipHeightUniformName: String = "u_skui_clipHeight";
 const depthUniformName: String = "u_skui_depth";
+const opacityUniformName: String = "u_skui_opacity";
+const xformEnabledUniformName: String = "u_skui_xformEnabled";
+const xform0UniformName: String = "u_skui_xform0";
+const xform1UniformName: String = "u_skui_xform1";
+const viewportUniformName: String = "u_skui_viewport";
 
 const fragmentClipPrelude: String = source(
   Array[
@@ -19,6 +24,7 @@ const fragmentClipPrelude: String = source(
     "uniform float u_skui_clipRadius;",
     "uniform float u_skui_clipEnabled;",
     "uniform float u_skui_clipHeight;",
+    "uniform float u_skui_opacity;",
     "float skui_clipCoverage() {",
     "  if (u_skui_clipEnabled < 0.5) return 1.0;",
     "  vec2 p = vec2(gl_FragCoord.x, u_skui_clipHeight - gl_FragCoord.y);",
@@ -35,7 +41,16 @@ const fragmentClipPrelude: String = source(
   ],
 );
 
-const vertexDepthPrelude: String = "uniform float u_skui_depth;\n";
+const vertexDepthPrelude: String = source(
+  Array[
+    "uniform float u_skui_depth;",
+    "uniform float u_skui_xformEnabled;",
+    "uniform vec4 u_skui_xform0;",
+    "uniform vec2 u_skui_xform1;",
+    "uniform vec2 u_skui_viewport;",
+    "",
+  ],
+);
 
 // Inserts `block` right after `#version ...` (if present) and the first
 // `precision ...;` directive (if present), or at the start of the shader.
@@ -97,31 +112,49 @@ private fun wrapMain(src: String, epilogue: String): String {
   }
 }
 
-// Instruments a fragment shader with the shared rounded-clip prelude.
+// Instruments a fragment shader with the shared rounded-clip and opacity prelude.
 // Runs `skui_main()` first (so `fwidth` in MSDF runs in uniform control flow
-// before clipping), then multiplies the output alpha by `skui_clipCoverage()`.
+// before clipping), then multiplies output alpha by `skui_clipCoverage() * u_skui_opacity`.
 fun instrumentFragmentClip(src: String): String {
   if (src.contains(clipEnabledUniformName)) return src;
   outVar = detectFragmentOutput(src);
   withPrelude = insertAfterHeader(src, fragmentClipPrelude);
-  wrapMain(withPrelude, `${outVar}.a *= skui_clipCoverage();`)
+  wrapMain(withPrelude, `${outVar}.a *= skui_clipCoverage() * u_skui_opacity;`)
 }
 
-// Instruments a vertex shader so `gl_Position.z` carries `u_skui_depth * w`
-// (NDC z = u_skui_depth).
+// Instruments a vertex shader so optional 2D affine transforms apply in device
+// pixel space and `gl_Position.z` carries `u_skui_depth * w` (NDC z = u_skui_depth).
 fun instrumentVertexDepth(src: String): String {
   if (src.contains(depthUniformName)) return src;
   withPrelude = insertAfterHeader(src, vertexDepthPrelude);
-  wrapMain(withPrelude, "gl_Position.z = u_skui_depth * gl_Position.w;")
+  epilogue = source(
+    Array[
+      "  if (u_skui_xformEnabled > 0.5 && u_skui_viewport.x > 0.0 && u_skui_viewport.y > 0.0) {",
+      "    vec2 skui_ndc = gl_Position.xy / gl_Position.w;",
+      "    vec2 skui_px = vec2((skui_ndc.x + 1.0) * 0.5 * u_skui_viewport.x, (1.0 - skui_ndc.y) * 0.5 * u_skui_viewport.y);",
+      "    vec2 skui_tpx = vec2(u_skui_xform0.x * skui_px.x + u_skui_xform0.y * skui_px.y + u_skui_xform1.x, u_skui_xform0.z * skui_px.x + u_skui_xform0.w * skui_px.y + u_skui_xform1.y);",
+      "    vec2 skui_tndc = vec2((2.0 * skui_tpx.x / u_skui_viewport.x) - 1.0, 1.0 - (2.0 * skui_tpx.y / u_skui_viewport.y));",
+      "    gl_Position.xy = skui_tndc * gl_Position.w;",
+      "  }",
+      "  gl_Position.z = u_skui_depth * gl_Position.w;",
+    ],
+  );
+  wrapMain(withPrelude, epilogue)
 }
 
-// Cached locations of the shared clip and depth uniforms on a linked program.
+// Cached locations of the shared clip, depth, opacity, and transform uniforms
+// on a linked program.
 class DrawStateLocations(
   clipRect: GL.UniformLocation,
   clipRadius: GL.UniformLocation,
   clipEnabled: GL.UniformLocation,
   clipHeight: GL.UniformLocation,
   depth: GL.UniformLocation,
+  opacity: GL.UniformLocation,
+  xformEnabled: GL.UniformLocation,
+  xform0: GL.UniformLocation,
+  xform1: GL.UniformLocation,
+  viewport: GL.UniformLocation,
 ) {
   static fun lookup(program: GL.Prepared): DrawStateLocations {
     DrawStateLocations(
@@ -130,6 +163,11 @@ class DrawStateLocations(
       program.getUniformLocation(clipEnabledUniformName),
       program.getUniformLocation(clipHeightUniformName),
       program.getUniformLocation(depthUniformName),
+      program.getUniformLocation(opacityUniformName),
+      program.getUniformLocation(xformEnabledUniformName),
+      program.getUniformLocation(xform0UniformName),
+      program.getUniformLocation(xform1UniformName),
+      program.getUniformLocation(viewportUniformName),
     )
   }
 
@@ -140,6 +178,13 @@ class DrawStateLocations(
       this.clipEnabled,
       this.clipHeight,
       this.depth,
+    );
+    ctx.applyEffectState(
+      this.opacity,
+      this.xformEnabled,
+      this.xform0,
+      this.xform1,
+      this.viewport,
     )
   }
 }

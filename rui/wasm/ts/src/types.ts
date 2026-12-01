@@ -112,6 +112,8 @@ export const rui = {
   shape: (fields: Record<string, any>): NodeDesc => ({ type: "shape", fields }),
   padding: (fields: Record<string, any>): NodeDesc => ({ type: "padding", fields }),
   decorated: (fields: Record<string, any>): NodeDesc => ({ type: "decorated", fields }),
+  opacity: (fields: Record<string, any>): NodeDesc => ({ type: "opacity", fields }),
+  transform: (fields: Record<string, any>): NodeDesc => ({ type: "transform", fields }),
   constrained: (fields: Record<string, any>): NodeDesc => ({ type: "constrained", fields }),
   center: (child: NodeDesc, configuration?: LayoutConfig): NodeDesc => ({
     type: "center",

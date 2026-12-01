@@ -225,6 +225,25 @@ interface ToWasm {
     depthLoc: int,
     ctxId: int,
   ): void;
+  SKIP_GL_setOpacity(opacity: number, ctxId: int): void;
+  SKIP_GL_setTransform(
+    scaleX: number,
+    skewX: number,
+    skewY: number,
+    scaleY: number,
+    translateX: number,
+    translateY: number,
+    enabled: boolean,
+    ctxId: int,
+  ): void;
+  SKIP_GL_applyEffectState(
+    opacityLoc: int,
+    xformEnabledLoc: int,
+    xform0Loc: int,
+    xform1Loc: int,
+    viewportLoc: int,
+    ctxId: int,
+  ): void;
 }
 
 interface Webgl extends Environment {
@@ -419,6 +438,11 @@ class Manager implements ToWasmManager {
     toWasm.SKIP_GL_setClip = this.factory.setClip.bind(this.factory);
     toWasm.SKIP_GL_setDepth = this.factory.setDepth.bind(this.factory);
     toWasm.SKIP_GL_applyDrawState = this.factory.applyDrawState.bind(
+      this.factory,
+    );
+    toWasm.SKIP_GL_setOpacity = this.factory.setOpacity.bind(this.factory);
+    toWasm.SKIP_GL_setTransform = this.factory.setTransform.bind(this.factory);
+    toWasm.SKIP_GL_applyEffectState = this.factory.applyEffectState.bind(
       this.factory,
     );
     return links;
@@ -800,6 +824,46 @@ class ToConsole implements ToWasmManager {
         clipEnabledLoc,
         clipHeightLoc,
         depthLoc,
+        ctxId,
+      ]);
+    toWasm.SKIP_GL_setOpacity = (opacity: number, ctxId: int) =>
+      console.log(["setOpacity", opacity, ctxId]);
+    toWasm.SKIP_GL_setTransform = (
+      scaleX: number,
+      skewX: number,
+      skewY: number,
+      scaleY: number,
+      translateX: number,
+      translateY: number,
+      enabled: boolean,
+      ctxId: int,
+    ) =>
+      console.log([
+        "setTransform",
+        scaleX,
+        skewX,
+        skewY,
+        scaleY,
+        translateX,
+        translateY,
+        enabled,
+        ctxId,
+      ]);
+    toWasm.SKIP_GL_applyEffectState = (
+      opacityLoc: int,
+      xformEnabledLoc: int,
+      xform0Loc: int,
+      xform1Loc: int,
+      viewportLoc: int,
+      ctxId: int,
+    ) =>
+      console.log([
+        "applyEffectState",
+        opacityLoc,
+        xformEnabledLoc,
+        xform0Loc,
+        xform1Loc,
+        viewportLoc,
         ctxId,
       ]);
     return null;

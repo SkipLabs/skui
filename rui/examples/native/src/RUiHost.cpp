@@ -16,7 +16,7 @@ void SKIP_destroy_Obstack(void *saved);
 
 void SKIP_RUiDemo_init(uint64_t demoId, uint64_t width, uint64_t height);
 void SKIP_RUiDemo_frame(uint32_t ctxId, uint64_t width, uint64_t height,
-                        uint32_t ratio, uint32_t frames);
+                        uint32_t ratio, uint32_t frames, double nowMs);
 void SKIP_RUiDemo_resize(uint64_t width, uint64_t height);
 void SKIP_RUiDemo_pointerMove(double x, double y);
 void SKIP_RUiDemo_pointerButton(double x, double y, uint32_t button,
@@ -47,7 +47,9 @@ public:
       withObstack([&] { SKIP_RUiDemo_init(demoId, width, height); });
       initialized = true;
     }
-    withObstack([&] { SKIP_RUiDemo_frame(wId, width, height, ratio, frames); });
+    double nowMs = (double)SDL_GetTicks();
+    withObstack(
+        [&] { SKIP_RUiDemo_frame(wId, width, height, ratio, frames, nowMs); });
   }
 
   void resize(uint32_t /*wId*/, uint32_t width, uint32_t height,

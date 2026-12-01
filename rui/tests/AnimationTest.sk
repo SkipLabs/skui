@@ -1,0 +1,534 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for RUi Animation system (`Animation.sk`, `Opacity`, `Transform`,
+// `FrameTick`, and SKStore zero-repaint / O(1) incremental isolation).
+
+private fun assertNear(
+  actual: Float,
+  expected: Float,
+  eps: Float = 1e-3,
+): void {
+  T.expectTrue(
+    Math.abs(actual - expected) <= eps,
+    `expected ${expected} +/- ${eps}, got ${actual}`,
+  )
+}
+
+@test
+fun animationEasingsAndSprings(): void {
+  // Endpoints exact for all easings.
+  easings = Array<RUi.Easing>[
+    RUi.LinearEasing(),
+    RUi.EaseIn(),
+    RUi.EaseOut(),
+    RUi.EaseInOut(),
+    RUi.CubicBezier(0.25, 0.1, 0.25, 1.0),
+    RUi.StepsEasing(4, false),
+    RUi.StepsEasing(4, true),
+    RUi.SpringEasing(180.0, 12.0, 1.0),
+    RUi.SpringEasing(180.0, 26.8328, 1.0),
+    RUi.SpringEasing(180.0, 40.0, 1.0),
+  ];
+  for (e in easings) {
+    assertNear(e.sample(1.0), 1.0, 1e-5);
+    e match {
+    | RUi.StepsEasing(_, true) -> T.expectTrue(e.sample(0.0) > 0.0)
+    | _ -> assertNear(e.sample(0.0), 0.0, 1e-5)
+    }
+  };
+
+  // EaseIn starts slow (< 0.5 at midpoint), EaseOut starts fast (> 0.5 at midpoint).
+  T.expectTrue(RUi.EaseIn().sample(0.5) < 0.4);
+  T.expectTrue(RUi.EaseOut().sample(0.5) > 0.6);
+  assertNear(RUi.EaseInOut().sample(0.5), 0.5, 0.02);
+
+  // StepsEasing discrete jumps.
+  stEnd = RUi.StepsEasing(4, false);
+  assertNear(stEnd.sample(0.24), 0.0, 1e-5);
+  assertNear(stEnd.sample(0.26), 0.25, 1e-5);
+  assertNear(stEnd.sample(0.76), 0.75, 1e-5);
+  stStart = RUi.StepsEasing(4, true);
+  assertNear(stStart.sample(0.01), 0.25, 1e-5);
+  assertNear(stStart.sample(0.51), 0.75, 1e-5);
+
+  // Underdamped spring overshoots > 1.0 cleanly; critically damped does not.
+  underdamped = RUi.SpringEasing(200.0, 10.0, 1.0);
+  maxUnder = 0.0;
+  for (i in Range(1, 50)) {
+    v = underdamped.sample(i.toFloat() / 50.0);
+    if (v > maxUnder) !maxUnder = v
+  };
+  T.expectTrue(maxUnder > 1.05, `expected spring overshoot, got ${maxUnder}`);
+
+  // Critically damped: c = 2 * sqrt(k * m) = 2 * sqrt(200) ~= 28.2843.
+  critical = RUi.SpringEasing(200.0, 28.2843, 1.0);
+  maxCrit = 0.0;
+  for (i in Range(1, 50)) {
+    v = critical.sample(i.toFloat() / 50.0);
+    if (v > maxCrit) !maxCrit = v
+  };
+  T.expectTrue(
+    maxCrit <= 1.001,
+    `expected no overshoot for critically damped spring, got ${maxCrit}`,
+  )
+}
+
+@test
+fun animationInterpolatorsAndTransformDecomposition(): void {
+  assertNear(RUi.lerpFloat(10.0, 30.0, 0.25), 15.0);
+
+  // sRGB & OKLab color interpolation.
+  red = .Color::rgbaInt(255, 0, 0, 255);
+  blue = .Color::rgbaInt(0, 0, 255, 255);
+  midSrgb = RUi.lerpColor(red, blue, 0.5);
+  assertNear(midSrgb.red, 0.5, 0.01);
+  assertNear(midSrgb.blue, 0.5, 0.01);
+  midLab = RUi.lerpColorOklab(red, blue, 0.5);
+  T.expectTrue(midLab.alpha > 0.99);
+  assertNear(RUi.lerpColorOklab(red, blue, 0.0).red, 1.0, 0.01);
+  assertNear(RUi.lerpColorOklab(red, blue, 1.0).blue, 1.0, 0.01);
+
+  // Premultiplied alpha to transparent preserves source hue without black mud.
+  trans = .Color::rgbaInt(0, 0, 0, 0);
+  halfRed = RUi.lerpColorOklab(red, trans, 0.5);
+  assertNear(halfRed.alpha, 0.5, 0.01);
+  T.expectTrue(halfRed.red > 0.9);
+
+  // Geometry interpolators.
+  off = RUi.lerpOffset(
+    Geometry.Offset(0.0, 10.0),
+    Geometry.Offset(20.0, 30.0),
+    0.5,
+  );
+  assertNear(off.dx, 10.0);
+  assertNear(off.dy, 20.0);
+  sz = RUi.lerpSize(Geometry.Size(10.0, 20.0), Geometry.Size(50.0, 60.0), 0.25);
+  assertNear(sz.width, 20.0);
+  assertNear(sz.height, 30.0);
+  ins = RUi.lerpInsets(
+    Geometry.Insets::all(0.0),
+    Geometry.Insets::fromLTRB(10.0, 20.0, 30.0, 40.0),
+    0.5,
+  );
+  assertNear(ins.left, 5.0);
+  assertNear(ins.top, 10.0);
+  assertNear(ins.right, 15.0);
+  assertNear(ins.bottom, 20.0);
+
+  // Transform2D shortest-arc rotation: 350 deg -> 10 deg interpolates through 0 deg!
+  a = RUi.Transform2D::fromRotation(Math.toRad(350.0));
+  b = RUi.Transform2D::fromRotation(Math.toRad(10.0));
+  midRot = RUi.lerpTransform2D(a, b, 0.5);
+  pt = midRot.mapPoint(Geometry.Offset(10.0, 0.0));
+  assertNear(pt.dx, 10.0, 0.02);
+  assertNear(pt.dy, 0.0, 0.02);
+
+  // Combined translate + scale interpolation.
+  t0 = RUi.Transform2D::fromTranslate(0.0, 0.0).scale(1.0, 1.0);
+  t1 = RUi.Transform2D::fromTranslate(100.0, 50.0).scale(2.0, 3.0);
+  tm = RUi.lerpTransform2D(t0, t1, 0.5);
+  p = tm.mapPoint(Geometry.Offset(10.0, 10.0));
+  // At t=0.5: translate=(50, 25), scale=(1.5, 2.0) => (10*1.5 + 50, 10*2.0 + 25) = (65, 45).
+  assertNear(p.dx, 65.0, 0.05);
+  assertNear(p.dy, 45.0, 0.05)
+}
+
+@test
+fun animationSpecDirectionFillAndReducedMotion(): void {
+  spec = RUi.AnimationSpec{
+    durationMs => 100.0,
+    delayMs => 50.0,
+    easing => RUi.LinearEasing(),
+    iterations => 2.0,
+    direction => RUi.AnimAlternate(),
+    fillMode => RUi.FillBoth(),
+  };
+
+  // Before delay: FillBoth holds start (0.0).
+  assertNear(spec.sampleProgress(25.0).fromSome(), 0.0);
+  // First iteration (forward): 50..150 -> at 100ms elapsed, progress = 0.5.
+  assertNear(spec.sampleProgress(100.0).fromSome(), 0.5);
+  // Second iteration (alternate = reverse): 150..250 -> at 175ms (25% into iter 1) => 0.75.
+  assertNear(spec.sampleProgress(175.0).fromSome(), 0.75);
+  // Completed at 250ms: second iteration ends at 0.0!
+  T.expectTrue(spec.isCompleted(250.0));
+  assertNear(spec.sampleProgress(300.0).fromSome(), 0.0);
+
+  // FillNone returns None before delay and after completion.
+  noFill = spec with {fillMode => RUi.FillNone()};
+  T.expectTrue(noFill.sampleProgress(10.0).isNone());
+  T.expectTrue(noFill.sampleProgress(300.0).isNone());
+
+  // Reduced motion snaps immediately to final endpoint & reports completed.
+  T.expectTrue(spec.isCompleted(0.0, true));
+  assertNear(spec.sampleProgress(0.0, true).fromSome(), 1.0);
+  revSpec = spec with {direction => RUi.AnimReverse()};
+  assertNear(revSpec.sampleProgress(0.0, true).fromSome(), 0.0)
+}
+
+@test
+fun animatedPropMidFlightRetargetPauseResumeAndCallback(): void {
+  context = SKStore.Context::create{}.mclone();
+  store = RUi.AnimationStore::create(context, "anim-retarget");
+  anim = RUi.AnimatedProp::create(
+    context,
+    store,
+    "x",
+    0.0,
+    RUi.lerpFloat,
+    RUi.AnimationSpec{durationMs => 200.0, easing => RUi.LinearEasing()},
+  );
+  context.update();
+
+  T.expectFalse(store.hasActiveAnimations(context));
+  assertNear(anim.unsafeValue(context), 0.0);
+
+  completed = RUi.Prop::create(context, "anim-retarget-done", 0);
+  // Auto-anchored start (optNowMs = None()).
+  anim.animateTo(
+    context,
+    100.0,
+    None(),
+    None(),
+    Some(ctx ~> {
+      completed.set(ctx, completed.unsafeGet(ctx) + 1);
+      ctx.update()
+    }),
+  );
+  context.update();
+  T.expectTrue(store.hasActiveAnimations(context));
+  T.expectEq(anim.status(context), RUi.AnimRunning());
+
+  // First tick anchors at t=1000ms (elapsed=0 -> 0.0).
+  _ = store.tick(context, 1000.0);
+  assertNear(anim.unsafeValue(context), 0.0);
+
+  // Halfway at t=1100ms -> 50.0.
+  _ = store.tick(context, 1100.0);
+  assertNear(anim.unsafeValue(context), 50.0);
+  T.expectEq(completed.unsafeGet(context), 0);
+
+  // Mid-flight retarget to 200.0 over 100ms starting from current 50.0!
+  anim.animateTo(
+    context,
+    200.0,
+    Some(RUi.AnimationSpec{durationMs => 100.0, easing => RUi.LinearEasing()}),
+    Some(1100.0),
+    Some(ctx ~> {
+      completed.set(ctx, completed.unsafeGet(ctx) + 10);
+      ctx.update()
+    }),
+  );
+  context.update();
+
+  // At t=1150ms (50% of 50 -> 200) => 125.0 (zero jump!).
+  _ = store.tick(context, 1150.0);
+  assertNear(anim.unsafeValue(context), 125.0);
+
+  // Pause at t=1150ms; ticking at 1500ms must not advance.
+  anim.pause(context, 1150.0);
+  context.update();
+  T.expectEq(anim.status(context), RUi.AnimPaused());
+  T.expectFalse(store.hasActiveAnimations(context));
+  _ = store.tick(context, 1500.0);
+  assertNear(anim.unsafeValue(context), 125.0);
+
+  // Resume at t=2000ms -> remaining 50ms completes at t=2050ms.
+  anim.resume(context, Some(2000.0));
+  context.update();
+  T.expectTrue(store.hasActiveAnimations(context));
+  _ = store.tick(context, 2025.0);
+  assertNear(anim.unsafeValue(context), 162.5);
+  _ = store.tick(context, 2050.0);
+  assertNear(anim.unsafeValue(context), 200.0);
+  T.expectEq(anim.status(context), RUi.AnimCompleted());
+  T.expectFalse(store.hasActiveAnimations(context));
+  T.expectEq(completed.unsafeGet(context), 10)
+}
+
+@test
+fun keyframePropAndImplicitTransitionProp(): void {
+  context = SKStore.Context::create{}.mclone();
+  store = RUi.AnimationStore::create(context, "anim-kf-tr");
+
+  // Multi-stop looping keyframe animation: 0 -> 100 at 0.5 -> 20 at 1.0.
+  track = RUi.KeyframeTrack(
+    Array[
+      RUi.KeyframeStop(0.0, 0.0),
+      RUi.KeyframeStop(0.5, 100.0),
+      RUi.KeyframeStop(1.0, 20.0),
+    ],
+    RUi.lerpFloat,
+  );
+  kf = RUi.KeyframeProp::create(
+    context,
+    store,
+    "pulse",
+    track,
+    RUi.AnimationSpec{
+      durationMs => 200.0,
+      easing => RUi.LinearEasing(),
+      iterations => -1.0,
+    },
+    true,
+    Some(0.0),
+  );
+
+  // Implicit transition watching a source Prop.
+  targetProp = RUi.Prop::create(context, "anim-kf-target", 0.0);
+  smoothProp = store.transitionProp(
+    context,
+    "smooth-val",
+    targetProp,
+    RUi.lerpFloat,
+    RUi.AnimationSpec{durationMs => 100.0, easing => RUi.LinearEasing()},
+  );
+  context.update();
+
+  _ = store.tick(context, 50.0);
+  assertNear(kf.unsafeValue(context), 50.0);
+  _ = store.tick(context, 100.0);
+  assertNear(kf.unsafeValue(context), 100.0);
+  _ = store.tick(context, 150.0);
+  assertNear(kf.unsafeValue(context), 60.0);
+  // Loops cleanly past 200ms (250ms => 50ms into iter 1 => 50.0).
+  _ = store.tick(context, 250.0);
+  assertNear(kf.unsafeValue(context), 50.0);
+
+  // Stop infinite keyframe so we can test idle/active strictly for transitionProp.
+  kf.stop(context);
+  context.update();
+  T.expectFalse(store.hasActiveAnimations(context));
+
+  // Mutating `targetProp` automatically marks `hasActiveAnimations == true`.
+  targetProp.set(context, 100.0);
+  context.update();
+  T.expectTrue(store.hasActiveAnimations(context));
+
+  // Tick at t=500ms anchors the transition, t=550ms reaches 50.0, t=600ms reaches 100.0.
+  _ = store.tick(context, 500.0);
+  assertNear(smoothProp.unsafeGet(context), 0.0);
+  _ = store.tick(context, 550.0);
+  assertNear(smoothProp.unsafeGet(context), 50.0);
+  _ = store.tick(context, 600.0);
+  assertNear(smoothProp.unsafeGet(context), 100.0);
+  T.expectFalse(store.hasActiveAnimations(context));
+
+  // Reduced motion snaps implicit transitions immediately without frames.
+  store.setReducedMotion(context, true);
+  targetProp.set(context, 250.0);
+  context.update();
+  _ = store.tick(context, 700.0);
+  assertNear(smoothProp.unsafeGet(context), 250.0);
+  T.expectFalse(store.hasActiveAnimations(context))
+}
+
+@test
+fun opacityAndTransformCompositorZeroRepaintAndHitTest(): void {
+  context = SKStore.Context::create{}.mclone();
+  store = RUi.AnimationStore::create(context, "anim-comp");
+  opAnim = RUi.AnimatedProp::create(
+    context,
+    store,
+    "op",
+    1.0,
+    RUi.lerpFloat,
+    RUi.AnimationSpec{durationMs => 200.0, easing => RUi.LinearEasing()},
+  );
+  xfAnim = RUi.AnimatedProp::create(
+    context,
+    store,
+    "xf",
+    RUi.Transform2D::identity,
+    RUi.lerpTransform2D,
+    RUi.AnimationSpec{durationMs => 200.0, easing => RUi.LinearEasing()},
+  );
+  clicks = RUi.Prop::create(context, "anim-comp-clicks", 0);
+
+  // Stack with a stable background sibling + an Opacity/Transform animated Button.
+  root = RUi.Stack{
+    key => Some("root-stack"),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Constrained{
+            key => Some("sib-box"),
+            parentData => Some(
+              RUi.StackData{left => Some(0.0), top => Some(0.0)},
+            ),
+            constraints => RUi.Const(RUi.BoxConstraints::tight(80.0, 40.0)),
+            child => RUi.Const(
+              RUi.Shape{
+                key => Some("sib-shape"),
+                color => RUi.Const(.Color::rgbaInt(200, 200, 200)),
+              },
+            ),
+          },
+          RUi.Opacity{
+            key => Some("outer-op"),
+            parentData => Some(
+              RUi.StackData{left => Some(10.0), top => Some(10.0)},
+            ),
+            opacity => RUi.Const(0.8),
+            child => RUi.Const(
+              RUi.Opacity{
+                key => Some("inner-op"),
+                opacity => RUi.Bound(opAnim.prop()),
+                child => RUi.Const(
+                  RUi.Transform{
+                    key => Some("btn-xf"),
+                    transform => RUi.Bound(xfAnim.prop()),
+                    origin => RUi.Const(RUi.Alignment::center),
+                    child => RUi.Const(
+                      RUi.Constrained{
+                        key => Some("btn-box"),
+                        constraints => RUi.Const(
+                          RUi.BoxConstraints::tight(100.0, 40.0),
+                        ),
+                        child => RUi.Const(
+                          RUi.Button{
+                            key => Some("anim-btn"),
+                            text => RUi.Const("Go"),
+                            onPress => Some(ctx ~> {
+                              clicks.set(ctx, clicks.unsafeGet(ctx) + 1);
+                              ctx.update()
+                            }),
+                          },
+                        ),
+                      },
+                    ),
+                  },
+                ),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 300.0),
+    MockSupport(),
+    "anim-comp",
+    None(),
+    None(),
+    None(),
+    Some(store),
+  );
+  // Stamp ticks on paintHdl, depthHdl, and sibling geometry to verify
+  // compositor-only animation causes ZERO repaint, ZERO depth recalc, and
+  // ZERO sibling geometry invalidation!
+  paintTick = pipe.paintHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("anim-comp", "paint-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  depthTick = pipe.depthHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("anim-comp", "depth-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  geomTick = pipe.geometryHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("anim-comp", "geom-tick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  context.update();
+
+  btnId = RUi.ElementId::root.child(RUi.NamedKey("outer-op"))
+    .child(RUi.NamedKey("inner-op"))
+    .child(RUi.NamedKey("btn-xf"))
+    .child(RUi.NamedKey("btn-box"))
+    .child(RUi.NamedKey("anim-btn"));
+  sibId = RUi.ElementId::root.child(RUi.NamedKey("sib-box")).child(
+    RUi.NamedKey("sib-shape"),
+  );
+
+  btnPaint0 = paintTick.unsafeGet(context, btnId).value;
+  sibPaint0 = paintTick.unsafeGet(context, sibId).value;
+  btnDepth0 = depthTick.unsafeGet(context, btnId).value;
+  sibGeom0 = geomTick.unsafeGet(context, sibId).value;
+
+  // Initial nested opacity = 0.8 * 1.0 = 0.8.
+  g0 = pipe.geometryHdl.unsafeGet(context, btnId);
+  assertNear(g0.opacity, 0.8);
+  T.expectTrue(g0.transform.isIdentity());
+
+  // Animate opacity 1.0 -> 0.5 and translate (0,0) -> (100, 60) via FrameTick!
+  opAnim.animateTo(context, 0.5, None(), Some(0.0));
+  xfAnim.animateTo(
+    context,
+    RUi.Transform2D::fromTranslate(100.0, 60.0),
+    None(),
+    Some(0.0),
+  );
+  context.update();
+
+  _ = pipe.dispatch(context, RUi.FrameTick{timeMs => 200});
+
+  // Nested opacity = 0.8 * 0.5 = 0.4; translated rect moved from (10,10)-(110,50)
+  // to (110,70)-(210,110).
+  g1 = pipe.geometryHdl.unsafeGet(context, btnId);
+  assertNear(g1.opacity, 0.4);
+  vb = g1.visualBounds();
+  assertNear(vb.left, 110.0, 0.1);
+  assertNear(vb.top, 70.0, 0.1);
+  assertNear(vb.right, 210.0, 0.1);
+  assertNear(vb.bottom, 110.0, 0.1);
+
+  // VisibleSlot and DrawEntry carry the exact compositor opacity and transform.
+  btnSlots = pipe.visibleSlots(context).filter(s -> s.id == btnId);
+  T.expectEq(btnSlots.size(), 1);
+  assertNear(btnSlots[0].opacity, 0.4);
+  T.expectFalse(btnSlots[0].transform.isIdentity());
+
+  // CRITICAL INVARIANT: ZERO repaint on animated button, ZERO repaint on
+  // sibling, ZERO depth recalculation, ZERO sibling geometry invalidation!
+  T.expectEq(paintTick.unsafeGet(context, btnId).value, btnPaint0);
+  T.expectEq(paintTick.unsafeGet(context, sibId).value, sibPaint0);
+  T.expectEq(depthTick.unsafeGet(context, btnId).value, btnDepth0);
+  T.expectEq(geomTick.unsafeGet(context, sibId).value, sibGeom0);
+
+  // Hit-testing & click dispatch follow the transformed coordinates!
+  // Old un-transformed center (60, 30) now hits sibling, NOT the button.
+  T.expectTrue(
+    pipe.hitTest(context, Geometry.Offset(60.0, 30.0)) != Some(btnId),
+  );
+  // New transformed center (160, 90) hits the button!
+  T.expectEq(pipe.hitTest(context, Geometry.Offset(160.0, 90.0)), Some(btnId));
+
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerDown{position => Geometry.Offset(160.0, 90.0), timeMs => 210},
+  );
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerUp{position => Geometry.Offset(160.0, 90.0), timeMs => 220},
+  );
+  T.expectEq(clicks.unsafeGet(context), 1);
+
+  // Opacity 0.0 culls the element from visibleSlots & drawList.
+  opAnim.snapTo(context, 0.0);
+  context.update();
+  T.expectEq(pipe.visibleSlots(context).filter(s -> s.id == btnId).size(), 0);
+  T.expectEq(pipe.drawList(context).filter(d -> d.id == btnId).size(), 0)
+}
+
+module end;

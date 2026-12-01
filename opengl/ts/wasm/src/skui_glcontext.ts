@@ -62,6 +62,10 @@ class State {
   clipRect: number[];
   clipRadius: number;
   depth: number;
+  opacity: number;
+  xformEnabled: boolean;
+  xform0: number[];
+  xform1: number[];
 
   constructor(
     viewport: number[],
@@ -73,6 +77,10 @@ class State {
     clipRect: number[] = [0, 0, 0, 0],
     clipRadius: number = 0,
     depth: number = 0,
+    opacity: number = 1.0,
+    xformEnabled: boolean = false,
+    xform0: number[] = [1, 0, 0, 1],
+    xform1: number[] = [0, 0],
   ) {
     this.viewport = viewport;
     this.color = color;
@@ -83,6 +91,10 @@ class State {
     this.clipRect = clipRect;
     this.clipRadius = clipRadius;
     this.depth = depth;
+    this.opacity = opacity;
+    this.xformEnabled = xformEnabled;
+    this.xform0 = xform0;
+    this.xform1 = xform1;
   }
 
   copy() {
@@ -96,6 +108,10 @@ class State {
       [...this.clipRect],
       this.clipRadius,
       this.depth,
+      this.opacity,
+      this.xformEnabled,
+      [...this.xform0],
+      [...this.xform1],
     );
   }
 }
@@ -535,6 +551,52 @@ export class Factory {
         clipEnabledLoc,
         clipHeightLoc,
         depthLoc,
+      ),
+    );
+  }
+
+  setOpacity(opacity: float, ctxId: int) {
+    this.doOnContext(ctxId, (ctx) => ctx.setOpacity(opacity));
+  }
+
+  setTransform(
+    scaleX: float,
+    skewX: float,
+    skewY: float,
+    scaleY: float,
+    translateX: float,
+    translateY: float,
+    enabled: boolean,
+    ctxId: int,
+  ) {
+    this.doOnContext(ctxId, (ctx) =>
+      ctx.setTransform(
+        scaleX,
+        skewX,
+        skewY,
+        scaleY,
+        translateX,
+        translateY,
+        enabled,
+      ),
+    );
+  }
+
+  applyEffectState(
+    opacityLoc: int,
+    xformEnabledLoc: int,
+    xform0Loc: int,
+    xform1Loc: int,
+    viewportLoc: int,
+    ctxId: int,
+  ) {
+    this.doOnContext(ctxId, (ctx) =>
+      ctx.applyEffectState(
+        opacityLoc,
+        xformEnabledLoc,
+        xform0Loc,
+        xform1Loc,
+        viewportLoc,
       ),
     );
   }
@@ -1315,6 +1377,73 @@ export class Context {
     const depthObj = this.getGlObject<WebGLUniformLocation | null>(depthLoc);
     if (depthObj != null) {
       this.gl.uniform1f(depthObj, this.gState.depth);
+    }
+  }
+
+  setOpacity(opacity: float) {
+    this.gState.opacity = opacity;
+  }
+
+  setTransform(
+    scaleX: float,
+    skewX: float,
+    skewY: float,
+    scaleY: float,
+    translateX: float,
+    translateY: float,
+    enabled: boolean,
+  ) {
+    this.gState.xformEnabled = enabled;
+    this.gState.xform0 = [scaleX, skewX, skewY, scaleY];
+    this.gState.xform1 = [translateX, translateY];
+  }
+
+  applyEffectState(
+    opacityLoc: int,
+    xformEnabledLoc: int,
+    xform0Loc: int,
+    xform1Loc: int,
+    viewportLoc: int,
+  ) {
+    const opacityObj = this.getGlObject<WebGLUniformLocation | null>(
+      opacityLoc,
+    );
+    if (opacityObj != null) {
+      this.gl.uniform1f(opacityObj, this.gState.opacity);
+    }
+    const xfEnObj = this.getGlObject<WebGLUniformLocation | null>(
+      xformEnabledLoc,
+    );
+    if (xfEnObj != null) {
+      this.gl.uniform1f(xfEnObj, this.gState.xformEnabled ? 1.0 : 0.0);
+    }
+    if (this.gState.xformEnabled) {
+      const xf0Obj = this.getGlObject<WebGLUniformLocation | null>(xform0Loc);
+      if (xf0Obj != null) {
+        this.gl.uniform4f(
+          xf0Obj,
+          this.gState.xform0[0]!,
+          this.gState.xform0[1]!,
+          this.gState.xform0[2]!,
+          this.gState.xform0[3]!,
+        );
+      }
+      const xf1Obj = this.getGlObject<WebGLUniformLocation | null>(xform1Loc);
+      if (xf1Obj != null) {
+        this.gl.uniform2f(
+          xf1Obj,
+          this.gState.xform1[0]!,
+          this.gState.xform1[1]!,
+        );
+      }
+      const vpObj = this.getGlObject<WebGLUniformLocation | null>(viewportLoc);
+      if (vpObj != null) {
+        this.gl.uniform2f(
+          vpObj,
+          this.gState.viewport[2]!,
+          this.gState.viewport[3]!,
+        );
+      }
     }
   }
 

@@ -522,6 +522,38 @@ class Transform2D private (
     }
   }
 
+  fun isInvertible(): Bool {
+    if (this.flags == TransformFlags::identity) {
+      true
+    } else if (this.flags.isScaleTranslate()) {
+      !this.flags.hasScale() ||
+        (Math.abs(this.scaleX) > 1e-6 && Math.abs(this.scaleY) > 1e-6)
+    } else {
+      det = this.scaleX * this.scaleY - this.skewX * this.skewY;
+      Math.abs(det) > 1e-9
+    }
+  }
+
+  fun tryInvert(): ?Transform2D {
+    if (!this.isInvertible()) None() else Some(this.invert())
+  }
+
+  // Axis-aligned bounding box of `rect` after applying this 2D transform.
+  fun mapRectBounds(rect: Geometry.Rect): Geometry.Rect {
+    if (this.flags == TransformFlags::identity) {
+      return rect
+    };
+    p0 = this.mapPoint(Geometry.Offset(rect.left, rect.top));
+    p1 = this.mapPoint(Geometry.Offset(rect.right, rect.top));
+    p2 = this.mapPoint(Geometry.Offset(rect.right, rect.bottom));
+    p3 = this.mapPoint(Geometry.Offset(rect.left, rect.bottom));
+    minX = Math.min(Math.min(p0.dx, p1.dx), Math.min(p2.dx, p3.dx));
+    maxX = Math.max(Math.max(p0.dx, p1.dx), Math.max(p2.dx, p3.dx));
+    minY = Math.min(Math.min(p0.dy, p1.dy), Math.min(p2.dy, p3.dy));
+    maxY = Math.max(Math.max(p0.dy, p1.dy), Math.max(p2.dy, p3.dy));
+    Geometry.Rect(minX, minY, maxX, maxY)
+  }
+
   fun invert(): Transform2D {
     if (this.flags == TransformFlags::identity) {
       this

@@ -1268,4 +1268,47 @@ fun customMaterialWithUniformsTextureAndClip(): void {
   expectPixel(img, 11, 11, white, "custom material rounded corner clipped");
 }
 
+@test
+fun opacityAndAffineTransformInPrelude(): void {
+  // 1. Opaque red square drawn with GPU `opacity = 0.5` over white -> pink ~(255, 128, 128).
+  redSq = GLDrawable.rectangle(
+    Geometry.Offset(10.0, 10.0),
+    Geometry.Size(20.0, 20.0),
+    Colors.red(),
+  );
+  opImg = renderList(
+    "gpu_opacity",
+    Array[GLRender.Item(redSq, 0, 0.0, None(), 0.5, None())],
+    40,
+    40,
+  );
+  expectPixel(opImg, 20, 20, (255, 128, 128), "red at 0.5 opacity over white");
+  expectPixel(opImg, 5, 5, white, "background outside square");
+
+  // 2. Blue square at (0, 0, 20x20) translated by (+30, +20) and scaled 1.5x
+  //    via GPU vertex prelude -> covers (30..60, 20..50).
+  blueSq = GLDrawable.rectangle(
+    Geometry.Offset(0.0, 0.0),
+    Geometry.Size(20.0, 20.0),
+    .Color::rgbaInt(0, 0, 255, 255),
+  );
+  xf = GLRender.AffineTransform(1.5, 0.0, 0.0, 1.5, 30.0, 20.0);
+  xfImg = renderList(
+    "gpu_transform",
+    Array[GLRender.Item(blueSq, 0, 0.0, None(), 1.0, Some(xf))],
+    80,
+    80,
+  );
+  expectPixel(xfImg, 10, 10, white, "original rect is now empty");
+  expectPixel(xfImg, 45, 35, (0, 0, 255), "transformed blue rect center");
+  expectPixel(
+    xfImg,
+    58,
+    48,
+    (0, 0, 255),
+    "scaled corner inside (30..60, 20..50)",
+  );
+  expectPixel(xfImg, 65, 55, white, "outside transformed rect");
+}
+
 module end;

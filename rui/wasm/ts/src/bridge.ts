@@ -141,6 +141,9 @@ export interface RUiWasmExports {
     ratio: int,
     frames: int,
   ): ptr<any>;
+  SKIP_RUiWasm_hasActiveAnimations?(app: ptr<any>): boolean;
+  SKIP_RUiWasm_tickAnimations?(app: ptr<any>, nowMs: float): ptr<any>;
+  SKIP_RUiWasm_setReducedMotion?(app: ptr<any>, enabled: boolean): ptr<any>;
   SKIP_RUiWasm_pointerMove(app: ptr<any>, x: float, y: float): ptr<any>;
   SKIP_RUiWasm_pointerButton(
     app: ptr<any>,
@@ -629,9 +632,31 @@ export class RUiWasmBridge implements Links, ToWasmImports {
     win.addEventListener("keydown", onKeyDown);
     win.addEventListener("resize", onResize);
 
+    const reducedQuery = win.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const applyReducedMotion = () => {
+      if (this.appPtr != null && this.exports.SKIP_RUiWasm_setReducedMotion) {
+        this.appPtr = this.exports.SKIP_RUiWasm_setReducedMotion(
+          this.appPtr,
+          Boolean(reducedQuery?.matches),
+        );
+      }
+    };
+    applyReducedMotion();
+    reducedQuery?.addEventListener?.("change", applyReducedMotion);
+
     let rafId = 0;
-    const renderLoop = () => {
+    const renderLoop = (nowMs: number) => {
       if (this.appPtr != null) {
+        if (
+          this.exports.SKIP_RUiWasm_hasActiveAnimations &&
+          this.exports.SKIP_RUiWasm_tickAnimations &&
+          this.exports.SKIP_RUiWasm_hasActiveAnimations(this.appPtr)
+        ) {
+          this.appPtr = this.exports.SKIP_RUiWasm_tickAnimations(
+            this.appPtr,
+            nowMs,
+          );
+        }
         const w = Math.trunc(canvas.clientWidth || win.innerWidth);
         const h = Math.trunc(canvas.clientHeight || win.innerHeight);
         const ratio = Math.round((win.devicePixelRatio || 1) * 100);
@@ -650,6 +675,7 @@ export class RUiWasmBridge implements Links, ToWasmImports {
 
     return () => {
       win.cancelAnimationFrame(rafId);
+      reducedQuery?.removeEventListener?.("change", applyReducedMotion);
       canvas.removeEventListener("mousemove", onMouseMove);
       canvas.removeEventListener("mousedown", downHandler);
       win.removeEventListener("mouseup", upHandler);

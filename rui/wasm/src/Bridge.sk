@@ -358,6 +358,26 @@ class WasmApp(
     (this with {context => ctx.clone()}, effects)
   }
 
+  // ---- Animations ----
+
+  fun hasActiveAnimations(): Bool {
+    this.pipeline.hasActiveAnimations(this.context)
+  }
+
+  fun tickAnimations(nowMs: Float): WasmApp {
+    if (!this.pipeline.hasActiveAnimations(this.context)) return this;
+    ctx = this.context.mclone();
+    changed = this.pipeline.tickAnimations(ctx, nowMs);
+    if (!changed) this else this with {context => ctx.clone()}
+  }
+
+  fun setReducedMotion(enabled: Bool): WasmApp {
+    ctx = this.context.mclone();
+    this.pipeline.setReducedMotion(ctx, enabled);
+    ctx.update();
+    this with {context => ctx.clone()}
+  }
+
   // ---- Frame Rendering (WebGL / OpenGL) ----
 
   fun renderFrame(
@@ -382,15 +402,31 @@ class WasmApp(
     nextSlots = if (this.lastTick == curTick) {
       this.slots
     } else {
-      this.pipeline.visibleSlots(ctxObj).map(s ->
+      this.pipeline.visibleSlots(ctxObj).map(s -> {
+        optXf = if (s.transform.isIdentity()) {
+          None()
+        } else {
+          Some(
+            GLRender.AffineTransform(
+              s.transform.scaleX,
+              s.transform.skewX,
+              s.transform.skewY,
+              s.transform.scaleY,
+              s.transform.translateX,
+              s.transform.translateY,
+            ),
+          )
+        };
         GLRender.RenderSlot(
           s.id,
           s.offset,
           s.depth.order,
           s.depth.z,
           s.optClip.map(c -> GLRender.Clip(c.rect, c.radius)),
+          s.opacity,
+          optXf,
         )
-      )
+      })
     };
 
     gl.bindMainFrameBuffer();
