@@ -482,10 +482,113 @@ fun decodeParentData(optRaw: ?JSON.Value): ?RUi.ParentData {
           opaque => objGet(o, "opaque").map(x -> jsonAsBool(x)).default(false),
         } : RUi.ParentData),
       )
+    } else if (
+      objGet(o, "column").isSome() ||
+      objGet(o, "row").isSome() ||
+      objGet(o, "columnSpan").isSome() ||
+      objGet(o, "rowSpan").isSome() ||
+      objGet(o, "area").isSome() ||
+      objGet(o, "justifySelf").isSome() ||
+      objGet(o, "alignSelf").isSome()
+    ) {
+      Some(
+        (RUi.GridData{
+          column => objGet(o, "column").map(x -> jsonAsInt(x)),
+          row => objGet(o, "row").map(x -> jsonAsInt(x)),
+          columnSpan => objGet(o, "columnSpan")
+            .map(x -> jsonAsInt(x, 1))
+            .default(1),
+          rowSpan => objGet(o, "rowSpan").map(x -> jsonAsInt(x, 1)).default(1),
+          area => objGet(o, "area").map(x -> jsonAsString(x)),
+          justifySelf => objGet(o, "justifySelf").map(decodeCrossAlign),
+          alignSelf => objGet(o, "alignSelf").map(decodeCrossAlign),
+        } : RUi.ParentData),
+      )
     } else {
       None()
     }
   })
+}
+
+fun decodeGridTrack(v: JSON.Value): RUi.GridTrack {
+  v match {
+  | JSON.IntNumber(n) -> RUi.GridPx(n.toFloat())
+  | JSON.FloatNumber(f) -> RUi.GridPx(f)
+  | JSON.String(raw) ->
+    s = raw.trim().lowercase();
+    if (s == "auto") {
+      RUi.GridAuto()
+    } else if (s == "min-content") {
+      RUi.GridMinContent()
+    } else if (s == "max-content") {
+      RUi.GridMaxContent()
+    } else if (s.endsWith("fr") && s.length() > 2) {
+      ch = s.chars().collect(Array);
+      f = String::fromChars(ch.slice(0, ch.size() - 2))
+        .toFloatOption()
+        .default(1.0);
+      RUi.GridFr(f)
+    } else if (s.endsWith("%") && s.length() > 1) {
+      ch = s.chars().collect(Array);
+      p = String::fromChars(ch.slice(0, ch.size() - 1))
+        .toFloatOption()
+        .default(0.0);
+      RUi.GridPercent(p)
+    } else if (s.endsWith("px") && s.length() > 2) {
+      ch = s.chars().collect(Array);
+      px = String::fromChars(ch.slice(0, ch.size() - 2))
+        .toFloatOption()
+        .default(0.0);
+      RUi.GridPx(px)
+    } else {
+      RUi.GridPx(s.toFloatOption().default(0.0))
+    }
+  | o @ JSON.Object _ ->
+    t = o.maybeGetString("kind").default("px");
+    t match {
+    | "fr" ->
+      RUi.GridFr(objGet(o, "value").map(x -> jsonAsFloat(x, 1.0)).default(1.0))
+    | "percent" ->
+      RUi.GridPercent(objGet(o, "value").map(x -> jsonAsFloat(x)).default(0.0))
+    | "auto" -> RUi.GridAuto()
+    | "min-content" -> RUi.GridMinContent()
+    | "max-content" -> RUi.GridMaxContent()
+    | "minmax" ->
+      lo = objGet(o, "min").map(decodeGridTrack).default(RUi.GridAuto());
+      hi = objGet(o, "max").map(decodeGridTrack).default(RUi.GridFr(1.0));
+      RUi.GridMinMax(lo, hi)
+    | "repeat" ->
+      cnt = objGet(o, "count").map(x -> jsonAsInt(x, 1)).default(1);
+      sub = objGet(o, "tracks")
+        .map(decodeGridTracks)
+        .default(Array[RUi.GridFr(1.0)]);
+      RUi.GridRepeat(cnt, sub)
+    | _ -> RUi.GridPx(objGet(o, "value").map(x -> jsonAsFloat(x)).default(0.0))
+    }
+  | _ -> RUi.GridAuto()
+  }
+}
+
+fun decodeGridTracks(v: JSON.Value): Array<RUi.GridTrack> {
+  v match {
+  | JSON.Array(arr) -> arr.toArray().map(decodeGridTrack)
+  | _ -> Array[RUi.GridFr(1.0)]
+  }
+}
+
+fun decodeGridAreas(v: JSON.Value): Array<Array<String>> {
+  v match {
+  | JSON.Array(rows) ->
+    rows.toArray().map(r ->
+      r match {
+      | JSON.Array(cells) -> cells.toArray().map(c -> jsonAsString(c))
+      | JSON.String(line) ->
+        line.trim().split(" ").filter(c -> !c.isEmpty()).toArray()
+      | _ -> Array[]
+      }
+    )
+  | _ -> Array[]
+  }
 }
 
 fun decodeBadge(optRaw: ?JSON.Value): ?RUi.BadgeSpec {
@@ -778,6 +881,69 @@ fun decodeNode(
       ).default(scopeHint);
       id = objGet(fields, "id").map(x -> jsonAsInt(x)).default(0);
       decodeRenderableComponent(dctx, scope, id, key, parentData, scopeHint)
+
+    | "grid" ->
+      gapDefault = objGet(fields, "gap").map(x -> jsonAsFloat(x)).default(0.0);
+      RUi.Grid{
+        key,
+        parentData,
+        columns => decodeValue(
+          dctx,
+          objGet(fields, "columns"),
+          Array[RUi.GridFr(1.0)],
+          decodeGridTracks,
+        ),
+        rows => decodeValue(
+          dctx,
+          objGet(fields, "rows"),
+          Array[],
+          decodeGridTracks,
+        ),
+        areas => decodeValue(
+          dctx,
+          objGet(fields, "areas"),
+          Array[],
+          decodeGridAreas,
+        ),
+        rowGap => decodeValue(dctx, objGet(fields, "rowGap"), gapDefault, x ~>
+          jsonAsFloat(x)
+        ),
+        columnGap => decodeValue(
+          dctx,
+          objGet(fields, "columnGap"),
+          gapDefault,
+          x ~> jsonAsFloat(x),
+        ),
+        justifyItems => decodeValue(
+          dctx,
+          objGet(fields, "justifyItems"),
+          RUi.CrossStretch(),
+          decodeCrossAlign,
+        ),
+        alignItems => decodeValue(
+          dctx,
+          objGet(fields, "alignItems"),
+          RUi.CrossStretch(),
+          decodeCrossAlign,
+        ),
+        justifyContent => decodeValue(
+          dctx,
+          objGet(fields, "justifyContent"),
+          RUi.MainStart(),
+          decodeMainAlign,
+        ),
+        alignContent => decodeValue(
+          dctx,
+          objGet(fields, "alignContent"),
+          RUi.MainStart(),
+          decodeMainAlign,
+        ),
+        items => decodeChildrenList(
+          dctx,
+          objGet(fields, "children"),
+          `${scopeHint}/grid`,
+        ),
+      }
 
     | "text" ->
       RUi.Text{

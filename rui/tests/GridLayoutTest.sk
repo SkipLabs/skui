@@ -1,0 +1,451 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for `RUi.Grid`:
+// - Fixed px, percentage, fr, auto, minmax, repeat(N / auto-fill / auto-fit)
+// - Named `areas`, explicit `(column, row)` + `columnSpan`/`rowSpan`, dense flow
+// - Multi-pass column->row sizing (wrapping Text inside 1fr column sizes auto row)
+// - Per-cell alignment (`justifyItems`/`alignItems`/`justifySelf`/`alignSelf`)
+//   and track distribution (`justifyContent`/`alignContent`)
+// - Tight-cell SKStore layout invalidation boundary (editing one pane never
+//   touches a sibling cell's geometry or paint)
+
+@test
+fun gridFixedFrAutoTracksAndGaps(): void {
+  context = SKStore.Context::create{}.mclone();
+  // 420x200 container, colGap=10, rowGap=8:
+  // columns: [100px, 1fr, 2fr] -> remaining 420 - 100 - 20 = 300 => [100, 100, 200]
+  // rows: [40px, auto] -> row 0 = 40, row 1 = max(25, 65, 30) = 65
+  root = RUi.Grid{
+    key => Some("g"),
+    columns => RUi.Const(
+      Array[RUi.GridPx(100.0), RUi.GridFr(1.0), RUi.GridFr(2.0)],
+    ),
+    rows => RUi.Const(Array[RUi.GridPx(40.0), RUi.GridAuto()]),
+    columnGap => RUi.Const(10.0),
+    rowGap => RUi.Const(8.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          box(10.0, 10.0, Colors.red(), Some("a0")),
+          box(10.0, 10.0, Colors.green(), Some("a1")),
+          box(10.0, 10.0, Colors.blue(), Some("a2")),
+          box(10.0, 25.0, Colors.red(), Some("b0")),
+          box(10.0, 65.0, Colors.green(), Some("b1")),
+          box(10.0, 30.0, Colors.blue(), Some("b2")),
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(420.0, 200.0),
+    MockSupport(),
+    "grid-basic",
+  );
+  context.update();
+
+  expectRect(
+    pipe.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("a0"))
+      .rect(),
+    0.0,
+    0.0,
+    100.0,
+    40.0,
+    "a0 (col 0, row 0)",
+  );
+  expectRect(
+    pipe.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("a1"))
+      .rect(),
+    110.0,
+    0.0,
+    100.0,
+    40.0,
+    "a1 (col 1 = 1fr = 100)",
+  );
+  expectRect(
+    pipe.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("a2"))
+      .rect(),
+    220.0,
+    0.0,
+    200.0,
+    40.0,
+    "a2 (col 2 = 2fr = 200)",
+  );
+  expectRect(
+    pipe.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("b0"))
+      .rect(),
+    0.0,
+    48.0,
+    100.0,
+    65.0,
+    "b0 stretched to auto row height 65",
+  );
+  expectRect(
+    pipe.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("b2"))
+      .rect(),
+    220.0,
+    48.0,
+    200.0,
+    65.0,
+    "b2 stretched to auto row height 65",
+  );
+}
+
+@test
+fun gridNamedAreasAndSpans(): void {
+  context = SKStore.Context::create{}.mclone();
+  // App shell 500x300, gap 10x10:
+  // cols: [120px, minmax(0px, 1fr)] => [120, 370]
+  // rows: [50px, minmax(0px, 1fr), 30px] => [50, 200, 30]
+  root = RUi.Grid{
+    key => Some("shell"),
+    columns => RUi.Const(
+      Array[
+        RUi.GridPx(120.0),
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+      ],
+    ),
+    rows => RUi.Const(
+      Array[
+        RUi.GridPx(50.0),
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+        RUi.GridPx(30.0),
+      ],
+    ),
+    areas => RUi.Const(
+      Array[Array["hdr", "hdr"], Array["nav", "main"], Array["nav", "ftr"]],
+    ),
+    rowGap => RUi.Const(10.0),
+    columnGap => RUi.Const(10.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          box(
+            0.0,
+            0.0,
+            Colors.blue(),
+            Some("hdr"),
+            Some(RUi.GridData{area => Some("hdr")}),
+          ),
+          box(
+            0.0,
+            0.0,
+            Colors.green(),
+            Some("nav"),
+            Some(RUi.GridData{area => Some("nav")}),
+          ),
+          box(
+            0.0,
+            0.0,
+            Colors.white(),
+            Some("main"),
+            Some(RUi.GridData{area => Some("main")}),
+          ),
+          box(
+            0.0,
+            0.0,
+            Colors.gray(),
+            Some("ftr"),
+            Some(RUi.GridData{area => Some("ftr")}),
+          ),
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(500.0, 300.0),
+    MockSupport(),
+    "grid-areas",
+  );
+  context.update();
+
+  expectRect(
+    pipe.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("hdr"))
+      .rect(),
+    0.0,
+    0.0,
+    500.0,
+    50.0,
+    "hdr spans both cols + gap",
+  );
+  expectRect(
+    pipe.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("nav"))
+      .rect(),
+    0.0,
+    60.0,
+    120.0,
+    240.0,
+    "nav spans rows 1..2 + gap (200 + 10 + 30)",
+  );
+  expectRect(
+    pipe.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("main"))
+      .rect(),
+    130.0,
+    60.0,
+    370.0,
+    200.0,
+    "main cell",
+  );
+  expectRect(
+    pipe.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("ftr"))
+      .rect(),
+    130.0,
+    270.0,
+    370.0,
+    30.0,
+    "ftr cell",
+  );
+}
+
+@test
+fun gridWrappedTextInFrColumnDeterminesAutoRowHeight(): void {
+  context = SKStore.Context::create{}.mclone();
+  longText = "one two three four five six seven eight nine ten eleven twelve";
+  // 220px wide Grid inside Align: col 0 = 60px, col 1 = minmax(0, 1fr) = 160px.
+  // Row 0 is `auto`: must measure the wrapped Text at 160px and grow to fit!
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        key => Some("frame"),
+        constraints => RUi.Const(
+          RUi.BoxConstraints(220.0, 220.0, 0.0, Float::inf),
+        ),
+        child => RUi.Const(
+          RUi.Grid{
+            key => Some("g"),
+            columns => RUi.Const(
+              Array[
+                RUi.GridPx(60.0),
+                RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+              ],
+            ),
+            rows => RUi.Const(Array[RUi.GridAuto()]),
+            items => RUi.Const(
+              RUi.NodeList::fromArray(
+                Array[
+                  box(60.0, 20.0, Colors.red(), Some("lbl")),
+                  RUi.Text{
+                    key => Some("body"),
+                    text => RUi.Const(longText),
+                    wrapping => RUi.Const(RUi.TextWordWrap()),
+                  },
+                ],
+              ),
+            ),
+          },
+        ),
+      },
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 400.0),
+    MockSupport(),
+    "grid-wrap-row",
+  );
+  context.update();
+
+  gId = RUi.ElementId::root.childNamed("frame").childNamed("g");
+  lbl = pipe.geometryHdl.unsafeGet(context, gId.childNamed("lbl")).rect();
+  body = pipe.geometryHdl.unsafeGet(context, gId.childNamed("body")).rect();
+
+  T.expectTrue(Math.abs(body.left - 60.0) < 0.1, `body starts at x=60`);
+  T.expectTrue(
+    Math.abs(body.width() - 160.0) < 0.1,
+    `body width matches 1fr col (160), got ${body.width()}`,
+  );
+  T.expectTrue(
+    body.height() > 30.0,
+    `wrapped text expanded auto row height (${body.height()})`,
+  );
+  T.expectTrue(
+    Math.abs(lbl.height() - body.height()) < 0.1,
+    `lbl stretched to same auto row height (${lbl.height()} vs ${body.height()})`,
+  );
+}
+
+@test
+fun gridAutoFitCollapsesEmptyTracksAndDenseFlowBackfillsHoles(): void {
+  context = SKStore.Context::create{}.mclone();
+  // Width 340, colGap=10, repeat(auto-fit, minmax(80px, 1fr)) -> 3 tracks fit,
+  // only 2 items present: auto-fit collapses 3rd empty track to 0 so each item
+  // gets (340 - 10) / 2 = 165px (note: gap of collapsed track still sits between
+  // tracks 1 & 2 -> check actual span: col0=160, col1=160, col2=0 with 2 gaps = 20 -> 340!).
+  root = RUi.Grid{
+    key => Some("af"),
+    columns => RUi.Const(
+      Array[
+        RUi.GridRepeat(
+          -2,
+          Array[RUi.GridMinMax(RUi.GridPx(80.0), RUi.GridFr(1.0))],
+        ),
+      ],
+    ),
+    rows => RUi.Const(Array[RUi.GridPx(40.0)]),
+    columnGap => RUi.Const(10.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          box(10.0, 10.0, Colors.red(), Some("x0")),
+          box(10.0, 10.0, Colors.blue(), Some("x1")),
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(340.0, 100.0),
+    MockSupport(),
+    "grid-autofit",
+  );
+  context.update();
+
+  x0 = pipe.geometryHdl
+    .unsafeGet(context, RUi.ElementId::root.childNamed("x0"))
+    .rect();
+  x1 = pipe.geometryHdl
+    .unsafeGet(context, RUi.ElementId::root.childNamed("x1"))
+    .rect();
+  T.expectTrue(
+    x0.width() > 140.0 && Math.abs(x0.width() - x1.width()) < 0.1,
+    `auto-fit expanded 2 items to share collapsed track space (w0=${x0.width()}, w1=${x1.width()})`,
+  );
+
+  // Dense auto-flow: 2-column Grid where item 0 is at (col 1, row 1), item 1
+  // spans 2 columns (goes to row 2), and item 2 (1x1) backfills the hole at
+  // (col 2, row 1)!
+  denseRoot = RUi.Grid{
+    key => Some("dg"),
+    columns => RUi.Const(Array[RUi.GridPx(100.0), RUi.GridPx(100.0)]),
+    rows => RUi.Const(Array[RUi.GridPx(40.0), RUi.GridPx(40.0)]),
+    autoFlow => RUi.Const(RUi.GridFlowRow(true)),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          box(10.0, 10.0, Colors.red(), Some("d0")),
+          box(
+            10.0,
+            10.0,
+            Colors.green(),
+            Some("wide"),
+            Some(RUi.GridData{columnSpan => 2}),
+          ),
+          box(10.0, 10.0, Colors.blue(), Some("fill")),
+        ],
+      ),
+    ),
+  };
+  pipe2 = RUi.Pipeline::create(
+    context,
+    denseRoot,
+    Geometry.Size(200.0, 80.0),
+    MockSupport(),
+    "grid-dense",
+  );
+  context.update();
+
+  expectRect(
+    pipe2.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("wide"))
+      .rect(),
+    0.0,
+    40.0,
+    200.0,
+    40.0,
+    "wide item moved to row 1",
+  );
+  expectRect(
+    pipe2.geometryHdl
+      .unsafeGet(context, RUi.ElementId::root.childNamed("fill"))
+      .rect(),
+    100.0,
+    0.0,
+    100.0,
+    40.0,
+    "dense flow backfilled hole at (col 1, row 0)",
+  );
+}
+
+@test
+fun gridAlignmentAndTightCellSKStoreIsolation(): void {
+  context = SKStore.Context::create{}.mclone();
+  leftText = RUi.Prop::create(context, "grid-left-txt", "A");
+
+  // 2-column tight Grid (minmax(0, 1fr) x minmax(0, 1fr)): editing `leftText`
+  // inside cell 0 must NOT recompute geometry or paint of cell 1!
+  root = RUi.Grid{
+    key => Some("iso"),
+    columns => RUi.Const(
+      Array[
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+      ],
+    ),
+    rows => RUi.Const(Array[RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0))]),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Boundary{
+            key => Some("c0"),
+            child => RUi.Const(
+              RUi.Text{key => Some("t0"), text => RUi.Bound(leftText)},
+            ),
+          },
+          RUi.Boundary{
+            key => Some("c1"),
+            child => RUi.Const(box(40.0, 20.0, Colors.blue(), Some("b1"))),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 200.0),
+    MockSupport(),
+    "grid-iso",
+  );
+  context.update();
+
+  t0 = context.getTick();
+  leftText.set(context, "Updated text in left cell");
+  context.update();
+
+  geomChanges = context
+    .unsafeGetEagerDir(pipe.geometryHdl.dirName)
+    .getChangesAfter(t0).i1;
+  paintChanges = context
+    .unsafeGetEagerDir(pipe.paintHdl.dirName)
+    .getChangesAfter(t0).i1;
+
+  c1Id = RUi.ElementId::root.childNamed("c1");
+  b1Id = c1Id.childNamed("b1");
+  T.expectTrue(
+    !geomChanges.contains(c1Id) && !geomChanges.contains(b1Id),
+    "sibling cell geometry must NOT recompute on tight Grid cell edit",
+  );
+  T.expectTrue(
+    !paintChanges.contains(b1Id),
+    "sibling cell paint must NOT recompute on tight Grid cell edit",
+  )
+}
+
+module end;

@@ -16,6 +16,53 @@ class FlexData{
   shrink: Float = 1.0,
 } extends ParentData
 
+// Track sizing definition for `Grid.columns` / `Grid.rows`.
+// In `GridRepeat(count, tracks)`: `count > 0` repeats `count` times,
+// `count == -1` is `auto-fill`, and `count == -2` is `auto-fit`.
+base class GridTrack uses Hashable, Orderable, Show {
+  children =
+  | GridPx(pixels: Float)
+  | GridPercent(percent: Float)
+  | GridFr(fr: Float)
+  | GridAuto()
+  | GridMinContent()
+  | GridMaxContent()
+  | GridMinMax(minTrack: GridTrack, maxTrack: GridTrack)
+  | GridRepeat(count: Int, tracks: Array<GridTrack>)
+
+  fun toString(): String
+  | GridPx(px) -> `${px}px`
+  | GridPercent(p) -> `${p}%`
+  | GridFr(f) -> `${f}fr`
+  | GridAuto() -> "auto"
+  | GridMinContent() -> "min-content"
+  | GridMaxContent() -> "max-content"
+  | GridMinMax(lo, hi) -> `minmax(${lo}, ${hi})`
+  | GridRepeat(cnt, ts) ->
+    cStr = if (cnt == -1) "auto-fill" else if (cnt == -2) "auto-fit" else {
+      `${cnt}`
+    };
+    `repeat(${cStr}, ${ts.map(t -> t.toString()).join(" ")})`
+}
+
+base class GridAutoFlow uses Hashable, Equality {
+  children =
+  | GridFlowRow(dense: Bool = false)
+  | GridFlowColumn(dense: Bool = false)
+}
+
+// Per-child grid placement & cell alignment (1-based `column`/`row` indices,
+// optional named `area`, spans, and per-item alignment overrides).
+class GridData{
+  column: ?Int = None(),
+  row: ?Int = None(),
+  columnSpan: Int = 1,
+  rowSpan: Int = 1,
+  area: ?String = None(),
+  justifySelf: ?CrossAxisAlignment = None(),
+  alignSelf: ?CrossAxisAlignment = None(),
+} extends ParentData
+
 // Alignment within a rectangle: (-1.0, -1.0) is top-left, (0.0, 0.0) is center,
 // (1.0, 1.0) is bottom-right.
 value class Alignment(x: Float, y: Float) uses Hashable, Orderable, Show {
@@ -119,6 +166,26 @@ class Wrap{
   runSpacing: Value<Float> = Const(0.0),
   mainReversed: Value<Bool> = Const(false),
   crossReversed: Value<Bool> = Const(false),
+  items: Value<NodeList>,
+} extends Node
+
+// 2D CSS-style Grid layout container (tracks: px/%/fr/auto/min-content/
+// max-content/minmax/repeat(N|auto-fill|auto-fit), named areas, explicit or
+// dense auto-placement, row/column spans, per-cell alignment, tight-cell
+// SKStore layout invalidation boundaries).
+class Grid{
+  columns: Value<Array<GridTrack>> = Const(Array[GridFr(1.0)]),
+  rows: Value<Array<GridTrack>> = Const(Array[]),
+  areas: Value<Array<Array<String>>> = Const(Array[]),
+  autoColumns: Value<GridTrack> = Const(GridAuto()),
+  autoRows: Value<GridTrack> = Const(GridAuto()),
+  autoFlow: Value<GridAutoFlow> = Const(GridFlowRow()),
+  rowGap: Value<Float> = Const(0.0),
+  columnGap: Value<Float> = Const(0.0),
+  justifyItems: Value<CrossAxisAlignment> = Const(CrossStretch()),
+  alignItems: Value<CrossAxisAlignment> = Const(CrossStretch()),
+  justifyContent: Value<MainAxisAlignment> = Const(MainStart()),
+  alignContent: Value<MainAxisAlignment> = Const(MainStart()),
   items: Value<NodeList>,
 } extends Node
 
