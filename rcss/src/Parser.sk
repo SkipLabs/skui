@@ -49,6 +49,82 @@ private fun parseHexByte(a: Char, b: Char): ?Int {
   }
 }
 
+private fun parseAlphaComponent(raw: String): ?Float {
+  s = raw.trim().lowercase();
+  if (s.endsWith("%") && s.length() > 1) {
+    chars = s.chars().collect(Array);
+    String::fromChars(chars.slice(0, chars.size() - 1))
+      .toFloatOption()
+      .map(p -> p / 100.0)
+  } else {
+    s.toFloatOption().map(v -> if (v <= 1.0) v else v / 255.0)
+  }
+}
+
+private fun parseAngleDeg(raw: String): ?Float {
+  s = raw.trim().lowercase();
+  if (s.endsWith("deg") && s.length() > 3) {
+    chars = s.chars().collect(Array);
+    String::fromChars(chars.slice(0, chars.size() - 3)).toFloatOption()
+  } else if (s.endsWith("turn") && s.length() > 4) {
+    chars = s.chars().collect(Array);
+    String::fromChars(chars.slice(0, chars.size() - 4))
+      .toFloatOption()
+      .map(v -> v * 360.0)
+  } else if (s.endsWith("rad") && s.length() > 3) {
+    chars = s.chars().collect(Array);
+    String::fromChars(chars.slice(0, chars.size() - 3))
+      .toFloatOption()
+      .map(v -> v * 180.0 / 3.141592653589793)
+  } else if (s.endsWith("grad") && s.length() > 4) {
+    chars = s.chars().collect(Array);
+    String::fromChars(chars.slice(0, chars.size() - 4))
+      .toFloatOption()
+      .map(v -> v * 0.9)
+  } else {
+    s.toFloatOption()
+  }
+}
+
+private fun parsePctOrUnit(raw: String, maxScale: Float = 1.0): ?Float {
+  s = raw.trim().lowercase();
+  if (s.endsWith("%") && s.length() > 1) {
+    chars = s.chars().collect(Array);
+    String::fromChars(chars.slice(0, chars.size() - 1))
+      .toFloatOption()
+      .map(p -> (p / 100.0) * maxScale)
+  } else {
+    s.toFloatOption()
+  }
+}
+
+// Splits modern CSS color function args supporting both comma-separated
+// (`a, b, c[, alpha]`) and CSS Color 4 space/slash (`a b c [/ alpha]`).
+private fun splitColorFnArgs(inner: String): ?(Array<String>, ?String) {
+  s = inner.trim();
+  if (s.contains(",")) {
+    parts = s.split(",").map(p -> p.trim()).toArray();
+    if (parts.size() == 3) {
+      Some((parts, None()))
+    } else if (parts.size() == 4) {
+      Some((parts.slice(0, 3), Some(parts[3])))
+    } else {
+      None()
+    }
+  } else {
+    slashParts = s.split("/");
+    if (slashParts.size() > 2) return None();
+    channels = splitCssTokens(slashParts[0]);
+    if (channels.size() != 3) return None();
+    optAlpha = if (slashParts.size() == 2) {
+      Some(slashParts[1].trim())
+    } else {
+      None()
+    };
+    Some((channels, optAlpha))
+  }
+}
+
 fun parseRgbaColor(raw: String): ?RgbaColor {
   s = raw.trim().lowercase();
   if (s.startsWith("#")) {
@@ -81,32 +157,86 @@ fun parseRgbaColor(raw: String): ?RgbaColor {
     start = if (s.startsWith("rgba(")) 5 else 4;
     chars = s.chars().collect(Array);
     inner = String::fromChars(chars.slice(start, chars.size() - 1));
-    parts = inner.split(",").map(p -> p.trim());
-    if (parts.size() == 3 || parts.size() == 4) {
-      r = parts[0].toFloatOption();
-      g = parts[1].toFloatOption();
-      b = parts[2].toFloatOption();
-      a = if (parts.size() == 4) {
-        parts[3].toFloatOption().map(v ->
-          if (v <= 1.0) Math.round(v * 255.0).toInt() else v.toInt()
-        )
-      } else {
-        Some(255)
+    return splitColorFnArgs(inner).flatMap(pair -> {
+      (ch, optAlphaStr) = pair;
+      r = parsePctOrUnit(ch[0], 255.0);
+      g = parsePctOrUnit(ch[1], 255.0);
+      b = parsePctOrUnit(ch[2], 255.0);
+      a = optAlphaStr match {
+      | Some(aStr) -> parseAlphaComponent(aStr)
+      | None() -> Some(1.0)
       };
-      return (r, g, b, a) match {
+      (r, g, b, a) match {
       | (Some(rv), Some(gv), Some(bv), Some(av)) ->
         Some(
           RgbaColor(
-            clampByte(rv.toInt()),
-            clampByte(gv.toInt()),
-            clampByte(bv.toInt()),
-            clampByte(av),
+            clampByte(Math.round(rv).toInt()),
+            clampByte(Math.round(gv).toInt()),
+            clampByte(Math.round(bv).toInt()),
+            clampByte(Math.round(av * 255.0).toInt()),
           ),
         )
       | _ -> None()
       }
-    };
-    return None()
+    })
+  };
+  if ((s.startsWith("hsl(") || s.startsWith("hsla(")) && s.endsWith(")")) {
+    start = if (s.startsWith("hsla(")) 5 else 4;
+    chars = s.chars().collect(Array);
+    inner = String::fromChars(chars.slice(start, chars.size() - 1));
+    return splitColorFnArgs(inner).flatMap(pair -> {
+      (ch, optAlphaStr) = pair;
+      h = parseAngleDeg(ch[0]);
+      sat = parsePctOrUnit(ch[1], 100.0);
+      lit = parsePctOrUnit(ch[2], 100.0);
+      a = optAlphaStr match {
+      | Some(aStr) -> parseAlphaComponent(aStr)
+      | None() -> Some(1.0)
+      };
+      (h, sat, lit, a) match {
+      | (Some(hv), Some(sv), Some(lv), Some(av)) ->
+        Some(RgbaColor::fromHsl(hv, sv, lv, av))
+      | _ -> None()
+      }
+    })
+  };
+  if (s.startsWith("oklch(") && s.endsWith(")")) {
+    chars = s.chars().collect(Array);
+    inner = String::fromChars(chars.slice(6, chars.size() - 1));
+    return splitColorFnArgs(inner).flatMap(pair -> {
+      (ch, optAlphaStr) = pair;
+      l = parsePctOrUnit(ch[0], 1.0);
+      c = parsePctOrUnit(ch[1], 0.4);
+      h = parseAngleDeg(ch[2]);
+      a = optAlphaStr match {
+      | Some(aStr) -> parseAlphaComponent(aStr)
+      | None() -> Some(1.0)
+      };
+      (l, c, h, a) match {
+      | (Some(lv), Some(cv), Some(hv), Some(av)) ->
+        Some(RgbaColor::fromOklch(lv, cv, hv, av))
+      | _ -> None()
+      }
+    })
+  };
+  if (s.startsWith("oklab(") && s.endsWith(")")) {
+    chars = s.chars().collect(Array);
+    inner = String::fromChars(chars.slice(6, chars.size() - 1));
+    return splitColorFnArgs(inner).flatMap(pair -> {
+      (ch, optAlphaStr) = pair;
+      l = parsePctOrUnit(ch[0], 1.0);
+      oa = parsePctOrUnit(ch[1], 0.4);
+      ob = parsePctOrUnit(ch[2], 0.4);
+      a = optAlphaStr match {
+      | Some(aStr) -> parseAlphaComponent(aStr)
+      | None() -> Some(1.0)
+      };
+      (l, oa, ob, a) match {
+      | (Some(lv), Some(av_), Some(bv_), Some(alp)) ->
+        Some(RgbaColor::fromOklab(lv, av_, bv_, alp))
+      | _ -> None()
+      }
+    })
   };
   s match {
   | "transparent" -> Some(RgbaColor(0, 0, 0, 0))
@@ -611,13 +741,242 @@ private fun parseTransitionValue(raw: String): ?CssValue {
   Some(ValTransitions(out.toArray()))
 }
 
+private fun parseColorExprValue(raw: String): ?CssValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (lower == "currentcolor") return Some(ValCurrentColor());
+  if (lower.startsWith("var(")) return parseVarExpr(s);
+  if (lower.startsWith("color-mix(")) return parseColorMixExpr(s);
+  parseRgbaColor(s).map(c -> ValColor(c))
+}
+
+private fun parseColorMixComponent(raw: String): ?(CssValue, ?Float) {
+  toks = splitCssTokens(raw.trim());
+  if (toks.isEmpty() || toks.size() > 2) return None();
+  if (toks.size() == 1) {
+    return parseColorExprValue(toks[0]).map(cv -> (cv, None()))
+  };
+  // Either `<color> <pct>%` or `<pct>% <color>`.
+  parsePct = (t: String) -> {
+    tl = t.trim();
+    if (tl.endsWith("%") && tl.length() > 1) {
+      ch = tl.chars().collect(Array);
+      String::fromChars(ch.slice(0, ch.size() - 1)).toFloatOption()
+    } else {
+      None()
+    }
+  };
+  (parseColorExprValue(toks[0]), parsePct(toks[1])) match {
+  | (Some(cv), Some(p)) -> Some((cv, Some(p)))
+  | _ ->
+    (parsePct(toks[0]), parseColorExprValue(toks[1])) match {
+    | (Some(p), Some(cv)) -> Some((cv, Some(p)))
+    | _ -> None()
+    }
+  }
+}
+
+// Parses `color-mix(in <srgb|oklab|oklch>, <c1> [<p1>%], <c2> [<p2>%])`.
+// Folds immediately to `ValColor` when both operands are concrete colors;
+// preserves `ValColorMix` when either operand uses `var()` or `currentColor`.
+fun parseColorMixExpr(raw: String): ?CssValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (!lower.startsWith("color-mix(") || !s.endsWith(")")) return None();
+  chars = s.chars().collect(Array);
+  inner = String::fromChars(chars.slice(10, chars.size() - 1)).trim();
+  args = splitTopLevelCommas(inner);
+  if (args.size() != 3) return None();
+  spaceToks = splitCssTokens(args[0].trim());
+  if (spaceToks.size() < 2 || spaceToks[0].lowercase() != "in") return None();
+  space = ColorSpace::parse(spaceToks[1]) match {
+  | Some(sp) -> sp
+  | None() -> return None()
+  };
+  (c1, p1) = parseColorMixComponent(args[1]) match {
+  | Some(pair) -> pair
+  | None() -> return None()
+  };
+  (c2, p2) = parseColorMixComponent(args[2]) match {
+  | Some(pair) -> pair
+  | None() -> return None()
+  };
+  (c1, c2) match {
+  | (ValColor(col1), ValColor(col2)) ->
+    Some(ValColor(RgbaColor::mix(space, col1, p1, col2, p2)))
+  | _ -> Some(ValColorMix(space, c1, p1, c2, p2))
+  }
+}
+
+private fun parseGradientStop(raw: String): ?GradientStop {
+  toks = splitCssTokens(raw.trim());
+  if (toks.isEmpty() || toks.size() > 2) return None();
+  col = parseColorExprValue(toks[0]) match {
+  | Some(cv) -> cv
+  | None() -> return None()
+  };
+  optPos: ?Float = if (toks.size() == 2) {
+    t = toks[1].trim();
+    if (t.endsWith("%") && t.length() > 1) {
+      ch = t.chars().collect(Array);
+      String::fromChars(ch.slice(0, ch.size() - 1)).toFloatOption().map(p ->
+        p / 100.0
+      )
+    } else {
+      return None()
+    }
+  } else {
+    None()
+  };
+  Some(GradientStop(col, optPos))
+}
+
+private fun parseLinearDirectionDeg(raw: String): ?Float {
+  s = raw.trim().lowercase();
+  if (s.startsWith("to ")) {
+    rest = s.stripPrefix("to ").trim();
+    rest match {
+    | "top" -> Some(0.0)
+    | "top right" | "right top" -> Some(45.0)
+    | "right" -> Some(90.0)
+    | "bottom right" | "right bottom" -> Some(135.0)
+    | "bottom" -> Some(180.0)
+    | "bottom left" | "left bottom" -> Some(225.0)
+    | "left" -> Some(270.0)
+    | "top left" | "left top" -> Some(315.0)
+    | _ -> None()
+    }
+  } else {
+    if (
+      s.endsWith("deg") ||
+      s.endsWith("turn") ||
+      s.endsWith("rad") ||
+      s.endsWith("grad")
+    ) {
+      parseAngleDeg(s)
+    } else {
+      None()
+    }
+  }
+}
+
+private fun parseRadialCoord(tok: String, isX: Bool): ?Float {
+  t = tok.trim().lowercase();
+  t match {
+  | "center" -> Some(0.5)
+  | "left" if (isX) -> Some(0.0)
+  | "right" if (isX) -> Some(1.0)
+  | "top" if (!isX) -> Some(0.0)
+  | "bottom" if (!isX) -> Some(1.0)
+  | _ ->
+    if (t.endsWith("%") && t.length() > 1) {
+      ch = t.chars().collect(Array);
+      String::fromChars(ch.slice(0, ch.size() - 1)).toFloatOption().map(p ->
+        p / 100.0
+      )
+    } else {
+      None()
+    }
+  }
+}
+
+private fun parseRadialPrelude(raw: String): ?(Float, Float) {
+  toks = splitCssTokens(raw.trim().lowercase());
+  if (toks.isEmpty()) return None();
+  i = 0;
+  hasShape = false;
+  if (toks[i] == "circle" || toks[i] == "ellipse") {
+    !hasShape = true;
+    !i = i + 1
+  };
+  if (i == toks.size()) {
+    return if (hasShape) Some((0.5, 0.5)) else None()
+  };
+  if (toks[i] != "at") return None();
+  !i = i + 1;
+  rem = toks.size() - i;
+  if (rem == 1) {
+    t = toks[i];
+    t match {
+    | "center" -> Some((0.5, 0.5))
+    | "left" -> Some((0.0, 0.5))
+    | "right" -> Some((1.0, 0.5))
+    | "top" -> Some((0.5, 0.0))
+    | "bottom" -> Some((0.5, 1.0))
+    | _ -> parseRadialCoord(t, true).map(x -> (x, 0.5))
+    }
+  } else if (rem == 2) {
+    (
+      parseRadialCoord(toks[i], true),
+      parseRadialCoord(toks[i + 1], false),
+    ) match {
+    | (Some(x), Some(y)) -> Some((x, y))
+    | _ -> None()
+    }
+  } else {
+    None()
+  }
+}
+
+fun parseGradientExpr(raw: String): ?CssValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (lower.startsWith("linear-gradient(") && s.endsWith(")")) {
+    chars = s.chars().collect(Array);
+    inner = String::fromChars(chars.slice(16, chars.size() - 1)).trim();
+    args = splitTopLevelCommas(inner);
+    if (args.size() < 2) return None();
+    (angleDeg, startIdx) = parseLinearDirectionDeg(args[0]) match {
+    | Some(deg) -> (deg, 1)
+    | None() -> (180.0, 0)
+    };
+    if (args.size() - startIdx < 2) return None();
+    stops = mutable Vector<GradientStop>[];
+    for (i in Range(startIdx, args.size())) {
+      parseGradientStop(args[i]) match {
+      | Some(st) -> stops.push(st)
+      | None() -> return None()
+      }
+    };
+    return Some(ValGradient(LinearGradient(angleDeg, stops.toArray())))
+  };
+  if (lower.startsWith("radial-gradient(") && s.endsWith(")")) {
+    chars = s.chars().collect(Array);
+    inner = String::fromChars(chars.slice(16, chars.size() - 1)).trim();
+    args = splitTopLevelCommas(inner);
+    if (args.size() < 2) return None();
+    (cx, cy, startIdx) = parseRadialPrelude(args[0]) match {
+    | Some((x, y)) -> (x, y, 1)
+    | None() -> (0.5, 0.5, 0)
+    };
+    if (args.size() - startIdx < 2) return None();
+    stops = mutable Vector<GradientStop>[];
+    for (i in Range(startIdx, args.size())) {
+      parseGradientStop(args[i]) match {
+      | Some(st) -> stops.push(st)
+      | None() -> return None()
+      }
+    };
+    return Some(ValGradient(RadialGradient(cx, cy, stops.toArray())))
+  };
+  None()
+}
+
 fun parseSingleValue(raw: String): ?CssValue {
   s = raw.trim();
   if (s.isEmpty()) return None();
   lower = s.lowercase();
   if (lower == "inherit") return Some(ValInherit());
   if (lower == "initial") return Some(ValInitial());
+  if (lower == "currentcolor") return Some(ValCurrentColor());
   if (lower.startsWith("var(")) return parseVarExpr(s);
+  if (lower.startsWith("color-mix(")) return parseColorMixExpr(s);
+  if (
+    lower.startsWith("linear-gradient(") ||
+    lower.startsWith("radial-gradient(")
+  ) {
+    return parseGradientExpr(s)
+  };
   if (
     lower.startsWith("calc(") ||
     lower.startsWith("min(") ||
@@ -648,31 +1007,71 @@ fun parseSingleValue(raw: String): ?CssValue {
   Some(ValKeyword(lower))
 }
 
-private fun parseShadowValue(raw: String): ?CssValue {
-  s = raw.trim();
-  if (s.lowercase() == "none") return Some(ValKeyword("none"));
-  if (s.lowercase().startsWith("var(")) return parseVarExpr(s);
-  toks = splitCssTokens(s);
-  if (toks.size() < 3) return None();
+private fun parseSingleShadowItem(raw: String): ?ShadowExpr {
+  toks = splitCssTokens(raw.trim());
+  if (toks.size() < 2) return None();
   lengths = mutable Vector<Float>[];
-  optColor: ?RgbaColor = None();
+  optColor: ?CssValue = None();
+  inset = false;
   for (t in toks) {
-    parseRgbaColor(t) match {
-    | Some(c) -> !optColor = Some(c)
-    | None() ->
-      parseLengthValue(t) match {
-      | Some(ValLength(v, _)) -> lengths.push(v)
-      | _ -> return None()
+    if (t.lowercase() == "inset") {
+      if (inset) return None();
+      !inset = true
+    } else {
+      parseColorExprValue(t) match {
+      | Some(cv) ->
+        if (optColor.isSome()) return None();
+        !optColor = Some(cv)
+      | None() ->
+        parseLengthValue(t) match {
+        | Some(ValLength(v, _)) -> lengths.push(v)
+        | _ -> return None()
+        }
       }
     }
   };
-  if (lengths.size() < 2) return None();
+  if (lengths.size() < 2 || lengths.size() > 4) return None();
   ox = lengths[0];
   oy = lengths[1];
   blur = if (lengths.size() >= 3) lengths[2] else 0.0;
   spread = if (lengths.size() >= 4) lengths[3] else 0.0;
-  col = optColor.default(RgbaColor(0, 0, 0, 64));
-  Some(ValShadow(ShadowSpec(ox, oy, blur, spread, col)))
+  col = optColor.default(ValColor(RgbaColor(0, 0, 0, 64)));
+  Some(ShadowExpr(ox, oy, blur, spread, col, inset))
+}
+
+private fun parseShadowValue(raw: String): ?CssValue {
+  s = raw.trim();
+  if (s.lowercase() == "none") return Some(ValKeyword("none"));
+  if (s.lowercase().startsWith("var(")) return parseVarExpr(s);
+  entries = splitTopLevelCommas(s);
+  if (entries.isEmpty()) return None();
+  exprs = mutable Vector<ShadowExpr>[];
+  allConcrete = true;
+  for (entry in entries) {
+    parseSingleShadowItem(entry) match {
+    | Some(se) ->
+      if (!(se.color is ValColor _)) !allConcrete = false;
+      exprs.push(se)
+    | None() -> return None()
+    }
+  };
+  if (allConcrete) {
+    specs = exprs.toArray().map(e ->
+      ShadowSpec(
+        e.offsetX,
+        e.offsetY,
+        e.blur,
+        e.spread,
+        (e.color as ValColor _).color,
+        e.inset,
+      )
+    );
+    if (specs.size() == 1) Some(ValShadow(specs[0])) else {
+      Some(ValShadows(specs))
+    }
+  } else {
+    Some(ValShadowExprs(exprs.toArray()))
+  }
 }
 
 // Expands 1..4 CSS box values into (top, right, bottom, left).
@@ -851,13 +1250,14 @@ private fun desugarDeclaration(
       parseLengthValue(t) match {
       | Some(lv) -> !optW = Some(lv)
       | None() ->
-        parseVarExpr(t) match {
-        | Some(vv) -> if (optC.isNone()) !optC = Some(vv) else !optW = Some(vv)
-        | None() ->
-          parseRgbaColor(t) match {
-          | Some(cv) -> !optC = Some(ValColor(cv))
-          | None() -> void
+        parseColorExprValue(t) match {
+        | Some(cv) ->
+          if (cv is ValVar _ && optC.isSome() && optW.isNone()) {
+            !optW = Some(cv)
+          } else {
+            !optC = Some(cv)
           }
+        | None() -> void
         }
       }
     };
@@ -886,6 +1286,13 @@ private fun desugarDeclaration(
       )
     };
     return out.toArray()
+  };
+
+  if (lowerName == "background") {
+    parseGradientExpr(trimmedVal) match {
+    | Some(gv) -> return Array[CssDecl(PropBackgroundImage(), gv, loc)]
+    | None() -> void
+    }
   };
 
   CssProperty::parseAtomic(name.trim()) match {

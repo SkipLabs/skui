@@ -807,4 +807,169 @@ fun mathFunctionsEmRemResolutionAndTransitions(): void {
   T.expectEq(midLen, RCss.px(25.0))
 }
 
+@test
+fun modernColorsColorMixCurrentColorGradientsAndMultiShadows(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "rcss-phase1");
+  eng.setRootToken(ctx, "--accent", RCss.rgba(37, 99, 235, 255));
+
+  css = `
+    @layer theme {
+      .root { color: hsl(120, 100%, 25%); }
+    }
+    @layer component {
+      .badge {
+        background-color: color-mix(in srgb, var(--accent) 20%, transparent);
+        border: 1px solid currentColor;
+        box-shadow: 0 2px 4px color-mix(in srgb, var(--accent) 50%, black),
+                    inset 0 1px 0 rgba(255 255 255 / 50%);
+      }
+      .grad-lin {
+        background: linear-gradient(to right, var(--accent), hsl(240deg 100% 50% / 100%), oklch(0.7 0.15 150));
+      }
+      .grad-rad {
+        background-image: radial-gradient(circle at 25% 75%, currentColor 0%, transparent 100%);
+      }
+      .mix-oklab {
+        color: color-mix(in oklab, #ffffff 50%, #000000);
+      }
+    }
+  `;
+  diags = eng.addStyleSheet(ctx, css, "sheet-p1");
+  T.expectTrue(
+    diags.isEmpty(),
+    `Phase 1 CSS should parse cleanly: ${diags
+      .map(d -> d.toString())
+      .join("; ")}`,
+  );
+
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "root", tag => "div", classes => Array["root"]},
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "badge",
+      tag => "div",
+      classes => Array["badge"],
+      parentId => Some("root"),
+    },
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "gl",
+      tag => "div",
+      classes => Array["grad-lin"],
+      parentId => Some("root"),
+    },
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "gr",
+      tag => "div",
+      classes => Array["grad-rad"],
+      parentId => Some("root"),
+    },
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "ok", tag => "div", classes => Array["mix-oklab"]},
+  );
+  ctx.update();
+
+  // 1. HSL(120, 100%, 25%) -> exact green rgb(0, 128, 0).
+  rootP = eng.unsafePaintStyle(ctx, "root");
+  T.expectEq(rootP.get(RCss.PropColor()), Some(RCss.rgba(0, 128, 0, 255)));
+
+  // 2. color-mix(in srgb, #2563eb 20%, transparent) -> premultiplied alpha preserves exact RGB with a=51!
+  badgeP = eng.unsafePaintStyle(ctx, "badge");
+  T.expectEq(
+    badgeP.get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(37, 99, 235, 51)),
+  );
+  // 3. `border: 1px solid currentColor` inherits `color` from parent `.root`!
+  T.expectEq(
+    badgeP.get(RCss.PropBorderTopColor()),
+    Some(RCss.rgba(0, 128, 0, 255)),
+  );
+  // 4. Multi-shadow with `color-mix(var(--accent))` + `inset` + modern `rgba(255 255 255 / 50%)`.
+  badgeP.get(RCss.PropBoxShadow()) match {
+  | Some(RCss.ValShadows(items)) ->
+    T.expectEq(items.size(), 2);
+    T.expectEq(items[0].inset, false);
+    T.expectEq(items[0].offsetY, 2.0);
+    T.expectEq(items[0].blur, 4.0);
+    // 50% (37,99,235) + 50% (0,0,0) = (19, 50, 118, 255)
+    T.expectEq(items[0].color, RCss.RgbaColor(19, 50, 118, 255));
+    T.expectEq(items[1].inset, true);
+    T.expectEq(items[1].color, RCss.RgbaColor(255, 255, 255, 128))
+  | other -> invariant_violation(`Expected ValShadows(2), got ${other}`)
+  };
+
+  // 5. Linear gradient: `to right` = 90deg, 3 stops evenly distributed (0.0, 0.5, 1.0),
+  //    resolving `var(--accent)`, `hsl(...)`, and `oklch(...)` into concrete `ValColor`s.
+  glP = eng.unsafePaintStyle(ctx, "gl");
+  glP.get(RCss.PropBackgroundImage()) match {
+  | Some(RCss.ValGradient(RCss.LinearGradient(deg, stops))) ->
+    T.expectEq(deg, 90.0);
+    T.expectEq(stops.size(), 3);
+    T.expectEq(stops[0].color, RCss.rgba(37, 99, 235, 255));
+    T.expectEq(stops[0].position, Some(0.0));
+    T.expectEq(stops[1].color, RCss.rgba(0, 0, 255, 255));
+    T.expectEq(stops[1].position, Some(0.5));
+    T.expectEq(stops[2].position, Some(1.0));
+    stops[2].color match {
+    | RCss.ValColor(c) ->
+      // oklch(0.7 0.15 150) is a saturated medium-light green (g > r && g > b).
+      T.expectTrue(
+        c.g > c.r && c.g > c.b,
+        `oklch hue 150 should be greenish: ${c}`,
+      )
+    | other ->
+      invariant_violation(`Expected ValColor for oklch stop, got ${other}`)
+    }
+  | other -> invariant_violation(`Expected LinearGradient, got ${other}`)
+  };
+
+  // 6. Radial gradient resolving `currentColor` from inherited `.root` color!
+  grP = eng.unsafePaintStyle(ctx, "gr");
+  grP.get(RCss.PropBackgroundImage()) match {
+  | Some(RCss.ValGradient(RCss.RadialGradient(cx, cy, stops))) ->
+    T.expectEq(cx, 0.25);
+    T.expectEq(cy, 0.75);
+    T.expectEq(stops.size(), 2);
+    T.expectEq(stops[0].color, RCss.rgba(0, 128, 0, 255));
+    T.expectEq(stops[1].color, RCss.rgba(0, 0, 0, 0))
+  | other -> invariant_violation(`Expected RadialGradient, got ${other}`)
+  };
+
+  // 7. OKLab 50% white + black produces perceptual mid-gray (~100, not sRGB 128).
+  okP = eng.unsafePaintStyle(ctx, "ok");
+  okP.get(RCss.PropColor()) match {
+  | Some(RCss.ValColor(c)) ->
+    T.expectTrue(
+      c.r >= 95 && c.r <= 105 && c.r == c.g && c.g == c.b,
+      `oklab 50% gray should be perceptually ~99-100, got ${c}`,
+    )
+  | other ->
+    invariant_violation(`Expected ValColor for oklab mix, got ${other}`)
+  };
+
+  // 8. Updating `--accent` incrementally updates `color-mix()`, gradient stop 0, and shadow 0!
+  eng.setRootToken(ctx, "--accent", RCss.rgba(200, 100, 50, 255));
+  ctx.update();
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "badge").get(RCss.PropBackgroundColor()),
+    Some(RCss.rgba(200, 100, 50, 51)),
+  );
+  eng.unsafePaintStyle(ctx, "gl").get(RCss.PropBackgroundImage()) match {
+  | Some(RCss.ValGradient(RCss.LinearGradient(_, stops))) ->
+    T.expectEq(stops[0].color, RCss.rgba(200, 100, 50, 255))
+  | other -> invariant_violation(`Expected updated gradient, got ${other}`)
+  }
+}
+
 module end;

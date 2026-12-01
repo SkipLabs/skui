@@ -224,6 +224,7 @@ base class CssProperty uses Hashable, Orderable, Show {
   // ---- Paint Plane (pure visual appearance; zero relayout) ----
   | PropColor()
   | PropBackgroundColor()
+  | PropBackgroundImage()
   | PropBorderTopColor()
   | PropBorderRightColor()
   | PropBorderBottomColor()
@@ -257,6 +258,7 @@ base class CssProperty uses Hashable, Orderable, Show {
       LayoutPlane()
     | PropColor()
     | PropBackgroundColor()
+    | PropBackgroundImage()
     | PropBorderTopColor()
     | PropBorderRightColor()
     | PropBorderBottomColor()
@@ -339,6 +341,7 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropTextAlign() -> "text-align"
   | PropColor() -> "color"
   | PropBackgroundColor() -> "background-color"
+  | PropBackgroundImage() -> "background-image"
   | PropBorderTopColor() -> "border-top-color"
   | PropBorderRightColor() -> "border-right-color"
   | PropBorderBottomColor() -> "border-bottom-color"
@@ -395,6 +398,7 @@ base class CssProperty uses Hashable, Orderable, Show {
     | "text-align" -> Some(PropTextAlign())
     | "color" -> Some(PropColor())
     | "background-color" | "background" -> Some(PropBackgroundColor())
+    | "background-image" -> Some(PropBackgroundImage())
     | "border-top-color" -> Some(PropBorderTopColor())
     | "border-right-color" -> Some(PropBorderRightColor())
     | "border-bottom-color" -> Some(PropBorderBottomColor())
@@ -417,6 +421,51 @@ base class CssProperty uses Hashable, Orderable, Show {
 // Typed CSS Values (RGBA color, length units, keywords, shadows, `var(--*)`)
 // ============================================================================
 
+private fun clampUnit(v: Float): Float {
+  if (v < 0.0) 0.0 else if (v > 1.0) 1.0 else v
+}
+
+private fun unitToByte(v: Float): Int {
+  b = Math.round(clampUnit(v) * 255.0).toInt();
+  if (b < 0) 0 else if (b > 255) 255 else b
+}
+
+private fun srgbToLinear(c: Float): Float {
+  if (c <= 0.04045) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+private fun linearToSrgb(c: Float): Float {
+  if (c <= 0.0) {
+    0.0
+  } else if (c <= 0.0031308) {
+    12.92 * c
+  } else {
+    1.055 * Math.pow(c, 1.0 / 2.4) - 0.055
+  }
+}
+
+private fun cbrtFloat(x: Float): Float {
+  if (x >= 0.0) Math.pow(x, 1.0 / 3.0) else -Math.pow(-x, 1.0 / 3.0)
+}
+
+base class ColorSpace uses Hashable, Orderable, Show {
+  children =
+  | SrgbSpace()
+  | OklabSpace()
+
+  fun toString(): String
+  | SrgbSpace() -> "srgb"
+  | OklabSpace() -> "oklab"
+
+  static fun parse(raw: String): ?ColorSpace {
+    raw.trim().lowercase() match {
+    | "srgb" -> Some(SrgbSpace())
+    | "oklab" | "oklch" -> Some(OklabSpace())
+    | _ -> None()
+    }
+  }
+}
+
 value class RgbaColor(
   r: Int,
   g: Int,
@@ -425,6 +474,145 @@ value class RgbaColor(
 ) uses Hashable, Orderable, Show {
   fun toString(): String {
     `rgba(${this.r}, ${this.g}, ${this.b}, ${this.a})`
+  }
+
+  static fun fromHsl(
+    hDeg: Float,
+    sPct: Float,
+    lPct: Float,
+    alpha: Float = 1.0,
+  ): RgbaColor {
+    h = hDeg - Math.floor(hDeg / 360.0) * 360.0;
+    s = clampUnit(sPct / 100.0);
+    l = clampUnit(lPct / 100.0);
+    c = (1.0 - Math.abs(2.0 * l - 1.0)) * s;
+    hp = h / 60.0;
+    hpMod2 = hp - Math.floor(hp / 2.0) * 2.0;
+    x = c * (1.0 - Math.abs(hpMod2 - 1.0));
+    (r1, g1, b1) = if (hp < 1.0) {
+      (c, x, 0.0)
+    } else if (hp < 2.0) {
+      (x, c, 0.0)
+    } else if (hp < 3.0) {
+      (0.0, c, x)
+    } else if (hp < 4.0) {
+      (0.0, x, c)
+    } else if (hp < 5.0) {
+      (x, 0.0, c)
+    } else {
+      (c, 0.0, x)
+    };
+    m = l - c * 0.5;
+    RgbaColor(
+      unitToByte(r1 + m),
+      unitToByte(g1 + m),
+      unitToByte(b1 + m),
+      unitToByte(alpha),
+    )
+  }
+
+  static fun fromOklab(
+    l: Float,
+    a: Float,
+    b: Float,
+    alpha: Float = 1.0,
+  ): RgbaColor {
+    l_ = l + 0.3963377774 * a + 0.2158037573 * b;
+    m_ = l - 0.1055613458 * a - 0.0638541728 * b;
+    s_ = l - 0.0894841775 * a - 1.2914855480 * b;
+    lc = l_ * l_ * l_;
+    mc = m_ * m_ * m_;
+    sc = s_ * s_ * s_;
+    lr = 4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc;
+    lg = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc;
+    lb = -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc;
+    RgbaColor(
+      unitToByte(linearToSrgb(lr)),
+      unitToByte(linearToSrgb(lg)),
+      unitToByte(linearToSrgb(lb)),
+      unitToByte(alpha),
+    )
+  }
+
+  static fun fromOklch(
+    l: Float,
+    c: Float,
+    hDeg: Float,
+    alpha: Float = 1.0,
+  ): RgbaColor {
+    rad = hDeg * 3.141592653589793 / 180.0;
+    a = c * Math.cos(rad);
+    b = c * Math.sin(rad);
+    static::fromOklab(l, a, b, alpha)
+  }
+
+  fun toOklab(): (Float, Float, Float) {
+    lr = srgbToLinear(this.r.toFloat() / 255.0);
+    lg = srgbToLinear(this.g.toFloat() / 255.0);
+    lb = srgbToLinear(this.b.toFloat() / 255.0);
+    l_ = cbrtFloat(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+    m_ = cbrtFloat(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+    s_ = cbrtFloat(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+    (
+      0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+      1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+      0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    )
+  }
+
+  // CSS Color 5 `color-mix(in <space>, c1 p1%, c2 p2%)` with premultiplied alpha.
+  static fun mix(
+    space: ColorSpace,
+    c1: RgbaColor,
+    optP1: ?Float,
+    c2: RgbaColor,
+    optP2: ?Float,
+  ): RgbaColor {
+    (p1, p2) = (optP1, optP2) match {
+    | (None(), None()) -> (0.5, 0.5)
+    | (Some(a), None()) ->
+      cl = clampUnit(a / 100.0);
+      (cl, 1.0 - cl)
+    | (None(), Some(b)) ->
+      cl = clampUnit(b / 100.0);
+      (1.0 - cl, cl)
+    | (Some(a), Some(b)) -> (max(0.0, a / 100.0), max(0.0, b / 100.0))
+    };
+    sum = p1 + p2;
+    if (sum <= 0.0) return RgbaColor(0, 0, 0, 0);
+    alphaMult = if (sum < 1.0) sum else 1.0;
+    w1 = p1 / sum;
+    w2 = p2 / sum;
+    a1 = c1.a.toFloat() / 255.0;
+    a2 = c2.a.toFloat() / 255.0;
+    aOut = a1 * w1 + a2 * w2;
+    if (aOut <= 0.000001) return RgbaColor(0, 0, 0, 0);
+    finalAlpha = clampUnit(aOut * alphaMult);
+    space match {
+    | SrgbSpace() ->
+      r =
+        ((c1.r.toFloat() / 255.0) * a1 * w1 +
+          (c2.r.toFloat() / 255.0) * a2 * w2) / aOut;
+      g =
+        ((c1.g.toFloat() / 255.0) * a1 * w1 +
+          (c2.g.toFloat() / 255.0) * a2 * w2) / aOut;
+      b =
+        ((c1.b.toFloat() / 255.0) * a1 * w1 +
+          (c2.b.toFloat() / 255.0) * a2 * w2) / aOut;
+      RgbaColor(
+        unitToByte(r),
+        unitToByte(g),
+        unitToByte(b),
+        unitToByte(finalAlpha),
+      )
+    | OklabSpace() ->
+      (l1, oa1, ob1) = c1.toOklab();
+      (l2, oa2, ob2) = c2.toOklab();
+      l = (l1 * a1 * w1 + l2 * a2 * w2) / aOut;
+      oa = (oa1 * a1 * w1 + oa2 * a2 * w2) / aOut;
+      ob = (ob1 * a1 * w1 + ob2 * a2 * w2) / aOut;
+      static::fromOklab(l, oa, ob, finalAlpha)
+    }
   }
 }
 
@@ -452,12 +640,58 @@ class ShadowSpec(
   blur: Float,
   spread: Float,
   color: RgbaColor,
+  inset: Bool = false,
 ) uses Hashable, Orderable, Show {
   fun toString(): String {
-    `${this.offsetX}px ${this.offsetY}px ${this.blur}px ${this.spread}px ${
-      this.color
-    }`
+    prefix = if (this.inset) "inset " else "";
+    `${prefix}${this.offsetX}px ${this.offsetY}px ${this.blur}px ${
+      this.spread
+    }px ${this.color}`
   }
+}
+
+// Unresolved shadow entry (when its color references `var()`, `color-mix()`,
+// or `currentColor`); folds to `ShadowSpec` during style resolution.
+class ShadowExpr(
+  offsetX: Float,
+  offsetY: Float,
+  blur: Float,
+  spread: Float,
+  color: CssValue,
+  inset: Bool = false,
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    prefix = if (this.inset) "inset " else "";
+    `${prefix}${this.offsetX}px ${this.offsetY}px ${this.blur}px ${
+      this.spread
+    }px ${this.color}`
+  }
+}
+
+class GradientStop(
+  color: CssValue,
+  position: ?Float = None(),
+) uses Hashable, Orderable, Show {
+  fun toString(): String {
+    this.position match {
+    | Some(p) -> `${this.color} ${p * 100.0}%`
+    | None() -> this.color.toString()
+    }
+  }
+}
+
+base class GradientSpec uses Hashable, Orderable, Show {
+  children =
+  | LinearGradient(angleDeg: Float, stops: Array<GradientStop>)
+  | RadialGradient(centerX: Float, centerY: Float, stops: Array<GradientStop>)
+
+  fun toString(): String
+  | LinearGradient(deg, stops) ->
+    `linear-gradient(${deg}deg, ${stops.map(s -> s.toString()).join(", ")})`
+  | RadialGradient(cx, cy, stops) ->
+    `radial-gradient(circle at ${cx * 100.0}% ${cy * 100.0}%, ${stops
+      .map(s -> s.toString())
+      .join(", ")})`
 }
 
 // Declarative easing curves & transition specs (`transition: background-color 200ms ease-out`).
@@ -639,8 +873,19 @@ base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   | ValLength(value: Float, unit: LengthUnit = UnitPx())
   | ValCalc(expr: CalcExpr)
   | ValColor(color: RgbaColor)
+  | ValCurrentColor()
+  | ValColorMix(
+    space: ColorSpace,
+    left: CssValue,
+    leftPct: ?Float,
+    right: CssValue,
+    rightPct: ?Float,
+  )
+  | ValGradient(gradient: GradientSpec)
   | ValString(value: String)
   | ValShadow(shadow: ShadowSpec)
+  | ValShadows(shadows: Array<ShadowSpec>)
+  | ValShadowExprs(shadows: Array<ShadowExpr>)
   | ValTransitions(items: Array<TransitionSpec>)
   | ValVar(token: String, fallback: ?CssValue = None())
   | ValInherit()
@@ -659,8 +904,16 @@ base class CssValue extends SKStore.File uses Hashable, Orderable, Show {
   | ValLength(v, u) -> `${v}${u}`
   | ValCalc(e) -> `calc(${e})`
   | ValColor(c) -> c.toString()
+  | ValCurrentColor() -> "currentColor"
+  | ValColorMix(sp, l, lp, r, rp) ->
+    ls = lp.map(p -> ` ${p}%`).default("");
+    rs = rp.map(p -> ` ${p}%`).default("");
+    `color-mix(in ${sp}, ${l}${ls}, ${r}${rs})`
+  | ValGradient(g) -> g.toString()
   | ValString(s) -> `"${s}"`
   | ValShadow(sh) -> sh.toString()
+  | ValShadows(shs) -> shs.map(s -> s.toString()).join(", ")
+  | ValShadowExprs(shs) -> shs.map(s -> s.toString()).join(", ")
   | ValTransitions(items) -> items.map(t -> t.toString()).join(", ")
   | ValVar(t, optFb) ->
     optFb match {
