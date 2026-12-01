@@ -1039,6 +1039,111 @@ private fun parseSingleShadowItem(raw: String): ?ShadowExpr {
   Some(ShadowExpr(ox, oy, blur, spread, col, inset))
 }
 
+private fun parseTransformOp(tok: String): ?TransformOp {
+  s = tok.trim();
+  openIdx = s.chars().collect(Array).indexOf('(');
+  if (!s.endsWith(")")) return None();
+  openIdx match {
+  | None() -> None()
+  | Some(idx) ->
+    chars = s.chars().collect(Array);
+    fnName = String::fromChars(chars.slice(0, idx)).trim().lowercase();
+    inner = String::fromChars(chars.slice(idx + 1, chars.size() - 1)).trim();
+    args = splitTopLevelCommas(inner);
+    if (args.isEmpty()) return None();
+    parseLenOrVar = (a: String) -> {
+      al = a.trim().lowercase();
+      if (al.startsWith("var(")) {
+        parseVarExpr(a)
+      } else if (
+        al.startsWith("calc(") ||
+        al.startsWith("min(") ||
+        al.startsWith("max(") ||
+        al.startsWith("clamp(")
+      ) {
+        parseMathFnExpr(a)
+      } else {
+        parseLengthValue(a)
+      }
+    };
+    fnName match {
+    | "translate" ->
+      if (args.size() == 1) {
+        parseLenOrVar(args[0]).map(dx ->
+          TransTranslate(dx, ValLength(0.0, UnitPx()))
+        )
+      } else if (args.size() == 2) {
+        (parseLenOrVar(args[0]), parseLenOrVar(args[1])) match {
+        | (Some(dx), Some(dy)) -> Some(TransTranslate(dx, dy))
+        | _ -> None()
+        }
+      } else {
+        None()
+      }
+    | "translatex" if (args.size() == 1) ->
+      parseLenOrVar(args[0]).map(dx ->
+        TransTranslate(dx, ValLength(0.0, UnitPx()))
+      )
+    | "translatey" if (args.size() == 1) ->
+      parseLenOrVar(args[0]).map(dy ->
+        TransTranslate(ValLength(0.0, UnitPx()), dy)
+      )
+    | "scale" ->
+      if (args.size() == 1) {
+        parsePctOrUnit(args[0], 1.0).map(sc -> TransScale(sc, sc))
+      } else if (args.size() == 2) {
+        (parsePctOrUnit(args[0], 1.0), parsePctOrUnit(args[1], 1.0)) match {
+        | (Some(sx), Some(sy)) -> Some(TransScale(sx, sy))
+        | _ -> None()
+        }
+      } else {
+        None()
+      }
+    | "scalex" if (args.size() == 1) ->
+      parsePctOrUnit(args[0], 1.0).map(sx -> TransScale(sx, 1.0))
+    | "scaley" if (args.size() == 1) ->
+      parsePctOrUnit(args[0], 1.0).map(sy -> TransScale(1.0, sy))
+    | "rotate" if (args.size() == 1) ->
+      parseAngleDeg(args[0]).map(deg -> TransRotate(deg))
+    | "skew" ->
+      if (args.size() == 1) {
+        parseAngleDeg(args[0]).map(ax -> TransSkew(ax, 0.0))
+      } else if (args.size() == 2) {
+        (parseAngleDeg(args[0]), parseAngleDeg(args[1])) match {
+        | (Some(ax), Some(ay)) -> Some(TransSkew(ax, ay))
+        | _ -> None()
+        }
+      } else {
+        None()
+      }
+    | "skewx" if (args.size() == 1) ->
+      parseAngleDeg(args[0]).map(ax -> TransSkew(ax, 0.0))
+    | "skewy" if (args.size() == 1) ->
+      parseAngleDeg(args[0]).map(ay -> TransSkew(0.0, ay))
+    | _ -> None()
+    }
+  }
+}
+
+private fun parseTransformValue(raw: String): ?CssValue {
+  s = raw.trim();
+  lower = s.lowercase();
+  if (lower == "none") return Some(ValTransform(Array[]));
+  if (lower == "inherit") return Some(ValInherit());
+  if (lower == "initial") return Some(ValInitial());
+  if (lower.startsWith("var(")) return parseVarExpr(s);
+  toks = splitCssTokens(s);
+  if (toks.isEmpty()) return None();
+  ops = mutable Vector<TransformOp>[];
+  for (t in toks) {
+    parseTransformOp(t) match {
+    | Some(op) -> ops.push(op)
+    | None() -> return None()
+    }
+  };
+  Some(ValTransform(ops.toArray()))
+}
+
 private fun parseShadowValue(raw: String): ?CssValue {
   s = raw.trim();
   if (s.lowercase() == "none") return Some(ValKeyword("none"));
@@ -1237,13 +1342,37 @@ private fun desugarDeclaration(
       Array[]
     }
   };
+  if (lowerName == "border-style") {
+    return expandBoxValues(trimmedVal) match {
+    | Some((t, r, b, l)) ->
+      Array[
+        CssDecl(PropBorderTopStyle(), t, loc),
+        CssDecl(PropBorderRightStyle(), r, loc),
+        CssDecl(PropBorderBottomStyle(), b, loc),
+        CssDecl(PropBorderLeftStyle(), l, loc),
+      ]
+    | None() ->
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid border-style '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("border-style"),
+        ),
+      );
+      Array[]
+    }
+  };
   if (lowerName == "border") {
     toks = splitCssTokens(trimmedVal);
     optW: ?CssValue = None();
+    optS: ?CssValue = None();
     optC: ?CssValue = None();
     for (t in toks) {
       tl = t.lowercase();
       if (tl == "solid" || tl == "dashed" || tl == "dotted" || tl == "none") {
+        !optS = Some(ValKeyword(tl));
         if (tl == "none") !optW = Some(ValLength(0.0, UnitPx()));
         continue
       };
@@ -1268,6 +1397,12 @@ private fun desugarDeclaration(
       out.push(CssDecl(PropBorderBottomWidth(), w, loc));
       out.push(CssDecl(PropBorderLeftWidth(), w, loc))
     });
+    optS.each(st -> {
+      out.push(CssDecl(PropBorderTopStyle(), st, loc));
+      out.push(CssDecl(PropBorderRightStyle(), st, loc));
+      out.push(CssDecl(PropBorderBottomStyle(), st, loc));
+      out.push(CssDecl(PropBorderLeftStyle(), st, loc))
+    });
     optC.each(c -> {
       out.push(CssDecl(PropBorderTopColor(), c, loc));
       out.push(CssDecl(PropBorderRightColor(), c, loc));
@@ -1282,6 +1417,49 @@ private fun desugarDeclaration(
           loc,
           None(),
           Some("border"),
+        ),
+      )
+    };
+    return out.toArray()
+  };
+  if (lowerName == "outline") {
+    toks = splitCssTokens(trimmedVal);
+    optW: ?CssValue = None();
+    optS: ?CssValue = None();
+    optC: ?CssValue = None();
+    for (t in toks) {
+      tl = t.lowercase();
+      if (tl == "solid" || tl == "dashed" || tl == "dotted" || tl == "none") {
+        !optS = Some(ValKeyword(tl));
+        if (tl == "none") !optW = Some(ValLength(0.0, UnitPx()));
+        continue
+      };
+      parseLengthValue(t) match {
+      | Some(lv) -> !optW = Some(lv)
+      | None() ->
+        parseColorExprValue(t) match {
+        | Some(cv) ->
+          if (cv is ValVar _ && optC.isSome() && optW.isNone()) {
+            !optW = Some(cv)
+          } else {
+            !optC = Some(cv)
+          }
+        | None() -> void
+        }
+      }
+    };
+    out = mutable Vector<CssDecl>[];
+    optW.each(w -> out.push(CssDecl(PropOutlineWidth(), w, loc)));
+    optS.each(st -> out.push(CssDecl(PropOutlineStyle(), st, loc)));
+    optC.each(c -> out.push(CssDecl(PropOutlineColor(), c, loc)));
+    if (out.isEmpty()) {
+      diags.push(
+        CssDiagnostic(
+          InvalidValue(),
+          `Invalid outline shorthand '${trimmedVal}'`,
+          loc,
+          None(),
+          Some("outline"),
         ),
       )
     };
@@ -1310,6 +1488,7 @@ private fun desugarDeclaration(
   | Some(prop) ->
     parsed = prop match {
     | PropBoxShadow() -> parseShadowValue(trimmedVal)
+    | PropTransform() -> parseTransformValue(trimmedVal)
     | PropTransition() -> parseTransitionValue(trimmedVal)
     | _ -> parseSingleValue(trimmedVal)
     };

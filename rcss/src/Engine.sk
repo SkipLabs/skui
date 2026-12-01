@@ -505,6 +505,14 @@ private fun hasFontRelativeUnit(val: CssValue): Bool {
   | ValLength(_, UnitRem()) ->
     true
   | ValCalc(e) -> calcHasFontRelativeUnit(e)
+  | ValTransform(ops) ->
+    ops.any(op ->
+      op match {
+      | TransTranslate(dx, dy) ->
+        hasFontRelativeUnit(dx) || hasFontRelativeUnit(dy)
+      | _ -> false
+      }
+    )
   | _ -> false
   }
 }
@@ -534,6 +542,19 @@ private fun resolveFontRelativeValue(
     | CalcNumber(n) -> ValNumber(n)
     | other -> ValCalc(other)
     }
+  | ValTransform(ops) ->
+    ValTransform(
+      ops.map(op ->
+        op match {
+        | TransTranslate(dx, dy) ->
+          TransTranslate(
+            resolveFontRelativeValue(dx, emPx, remPx),
+            resolveFontRelativeValue(dy, emPx, remPx),
+          )
+        | other -> other
+        }
+      ),
+    )
   | other -> other
   }
 }
@@ -563,6 +584,43 @@ private fun lerpShadow(s1: ShadowSpec, s2: ShadowSpec, t: Float): ShadowSpec {
   )
 }
 
+private fun identityTransformOp(op: TransformOp): TransformOp {
+  op match {
+  | TransTranslate(dx, dy) ->
+    zeroLike = (v: CssValue) ->
+      v match {
+      | ValLength(_, u) -> ValLength(0.0, u)
+      | _ -> ValLength(0.0, UnitPx())
+      };
+    TransTranslate(zeroLike(dx), zeroLike(dy))
+  | TransScale _ -> TransScale(1.0, 1.0)
+  | TransRotate _ -> TransRotate(0.0)
+  | TransSkew _ -> TransSkew(0.0, 0.0)
+  }
+}
+
+private fun lerpTransformOp(
+  a: TransformOp,
+  b: TransformOp,
+  t: Float,
+): ?TransformOp {
+  (a, b) match {
+  | (TransTranslate(dx1, dy1), TransTranslate(dx2, dy2)) ->
+    Some(
+      TransTranslate(
+        interpolateCssValue(dx1, dx2, t, EaseLinear()),
+        interpolateCssValue(dy1, dy2, t, EaseLinear()),
+      ),
+    )
+  | (TransScale(sx1, sy1), TransScale(sx2, sy2)) ->
+    Some(TransScale(sx1 + (sx2 - sx1) * t, sy1 + (sy2 - sy1) * t))
+  | (TransRotate(d1), TransRotate(d2)) -> Some(TransRotate(d1 + (d2 - d1) * t))
+  | (TransSkew(ax1, ay1), TransSkew(ax2, ay2)) ->
+    Some(TransSkew(ax1 + (ax2 - ax1) * t, ay1 + (ay2 - ay1) * t))
+  | _ -> None()
+  }
+}
+
 // Pure interpolation helper for animating between two resolved `CssValue`s
 // at raw progress `t in [0.0, 1.0]` using `easing`.
 fun interpolateCssValue(
@@ -590,6 +648,26 @@ fun interpolateCssValue(
       if (t < 0.5) from else to
     } else {
       ValShadows(Array::fillBy(a1.size(), i -> lerpShadow(a1[i], a2[i], t)))
+    }
+  | (ValTransform(o1), ValTransform(o2)) ->
+    (aOps, bOps) = if (o1.isEmpty() && !o2.isEmpty()) {
+      (o2.map(identityTransformOp), o2)
+    } else if (!o1.isEmpty() && o2.isEmpty()) {
+      (o1, o1.map(identityTransformOp))
+    } else {
+      (o1, o2)
+    };
+    if (aOps.size() != bOps.size()) {
+      if (t < 0.5) from else to
+    } else {
+      out = mutable Vector<TransformOp>[];
+      for (i in Range(0, aOps.size())) {
+        lerpTransformOp(aOps[i], bOps[i], t) match {
+        | Some(op) -> out.push(op)
+        | None() -> return if (t < 0.5) from else to
+        }
+      };
+      ValTransform(out.toArray())
     }
   | _ -> if (t < 0.5) from else to
   }
@@ -758,6 +836,19 @@ private fun resolveCssValue(
       )
     );
     foldShadowExprs(rExprs)
+  | ValTransform(ops) ->
+    ValTransform(
+      ops.map(op ->
+        op match {
+        | TransTranslate(dx, dy) ->
+          TransTranslate(
+            resolveCssValue(dx, prop, loc, resolveToken, visited, diags),
+            resolveCssValue(dy, prop, loc, resolveToken, visited, diags),
+          )
+        | other -> other
+        }
+      ),
+    )
   | ValVar(tok, optFallback) ->
     if (visited.contains(tok)) {
       diags.push(
