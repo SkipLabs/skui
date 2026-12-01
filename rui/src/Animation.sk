@@ -577,6 +577,7 @@ class AnimationStore private (
   private prefix: String,
   private entriesHdl: SKStore.EHandle<SKStore.SID, AnimationEntry>,
   private activeIdsHdl: SKStore.EHandle<SKStore.UnitID, AnimIdListFile>,
+  private suspendedIdsHdl: SKStore.EHandle<SKStore.UnitID, AnimIdListFile>,
   private watchersHdl: SKStore.EHandle<SKStore.UnitID, WatcherListFile>,
   private reducedMotionHdl: SKStore.EHandle<SKStore.UnitID, BoolFile>,
 ) {
@@ -597,6 +598,13 @@ class AnimationStore private (
       stageDir(prefix, "anim-active"),
       Array[(SKStore.UnitID::singleton, AnimIdListFile(Array[]))],
     );
+    suspendedIdsHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      AnimIdListFile::type,
+      context,
+      stageDir(prefix, "anim-suspended"),
+      Array[(SKStore.UnitID::singleton, AnimIdListFile(Array[]))],
+    );
     watchersHdl = makeInputDir(
       SKStore.UnitID::keyType,
       WatcherListFile::type,
@@ -615,6 +623,7 @@ class AnimationStore private (
       prefix,
       entriesHdl,
       activeIdsHdl,
+      suspendedIdsHdl,
       watchersHdl,
       reducedMotionHdl,
     )
@@ -625,12 +634,105 @@ class AnimationStore private (
   }
 
   fun setReducedMotion(context: mutable SKStore.Context, enabled: Bool): void {
+    assertOutsideComputation(context);
+    prev = this.unsafeIsReducedMotion(context);
     writeValue(
       context,
       this.reducedMotionHdl,
       SKStore.UnitID::singleton,
       BoolFile(enabled),
-    )
+    );
+    if (prev == enabled) return void;
+    if (enabled) {
+      // Suspend infinite running animations at their resting pose (0 ticks
+      // while reduced motion is on) and let finite animations snap/complete.
+      curActive = this.activeIdsHdl.unsafeGet(
+        context,
+        SKStore.UnitID::singleton,
+      ).ids;
+      curSusp = this.suspendedIdsHdl.unsafeGet(
+        context,
+        SKStore.UnitID::singleton,
+      ).ids;
+      nextActive = mutable Vector<String>[];
+      nextSusp = mutable Vector<String>[];
+      for (sid in curSusp) nextSusp.push(sid);
+      for (id in curActive) {
+        this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id)) match {
+        | Some(
+          entry,
+        ) if (entry.status == AnimRunning() && entry.spec.isInfinite()) ->
+          entry.applySample(context, 0.0, true);
+          writeValue(
+            context,
+            this.entriesHdl,
+            SKStore.SID(id),
+            entry with {
+              status => AnimPaused(),
+              startTimeMs => -1.0,
+              pausedElapsedMs => 0.0,
+            },
+          );
+          if (!nextSusp.contains(id)) nextSusp.push(id)
+        | _ -> nextActive.push(id)
+        }
+      };
+      writeValue(
+        context,
+        this.activeIdsHdl,
+        SKStore.UnitID::singleton,
+        AnimIdListFile(nextActive.toArray()),
+      );
+      writeValue(
+        context,
+        this.suspendedIdsHdl,
+        SKStore.UnitID::singleton,
+        AnimIdListFile(nextSusp.toArray()),
+      )
+    } else {
+      // Resume any infinite animations suspended by reduced motion.
+      curSusp = this.suspendedIdsHdl.unsafeGet(
+        context,
+        SKStore.UnitID::singleton,
+      ).ids;
+      if (!curSusp.isEmpty()) {
+        curActive = this.activeIdsHdl.unsafeGet(
+          context,
+          SKStore.UnitID::singleton,
+        ).ids;
+        nextActive = mutable Vector<String>[];
+        for (aid in curActive) nextActive.push(aid);
+        for (id in curSusp) {
+          this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id)) match {
+          | Some(entry) if (entry.status == AnimPaused()) ->
+            writeValue(
+              context,
+              this.entriesHdl,
+              SKStore.SID(id),
+              entry with {
+                status => AnimRunning(),
+                startTimeMs => -1.0,
+                pausedElapsedMs => 0.0,
+              },
+            );
+            if (!nextActive.contains(id)) nextActive.push(id)
+          | _ -> void
+          }
+        };
+        writeValue(
+          context,
+          this.activeIdsHdl,
+          SKStore.UnitID::singleton,
+          AnimIdListFile(nextActive.toArray()),
+        );
+        writeValue(
+          context,
+          this.suspendedIdsHdl,
+          SKStore.UnitID::singleton,
+          AnimIdListFile(Array[]),
+        )
+      }
+    }
   }
 
   fun isReducedMotion(context: mutable SKStore.Context): Bool {
@@ -829,6 +931,7 @@ class AnimationStore private (
 
   fun stop(context: mutable SKStore.Context, id: String): void {
     assertOutsideComputation(context);
+    this.unsuspendId(context, id);
     this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id)).each(entry -> {
       this.putEntry(
         context,
@@ -841,27 +944,68 @@ class AnimationStore private (
     })
   }
 
+  private fun unsuspendId(context: mutable SKStore.Context, id: String): void {
+    curSusp = this.suspendedIdsHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).ids;
+    if (curSusp.contains(id)) {
+      writeValue(
+        context,
+        this.suspendedIdsHdl,
+        SKStore.UnitID::singleton,
+        AnimIdListFile(curSusp.filter(x -> x != id)),
+      )
+    }
+  }
+
   fun restart(
     context: mutable SKStore.Context,
     id: String,
     optNowMs: ?Float = None(),
   ): void {
     assertOutsideComputation(context);
+    this.unsuspendId(context, id);
     this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id)).each(entry -> {
-      startMs = optNowMs.default(-1.0);
-      this.putEntry(
-        context,
-        entry with {
-          status => AnimRunning(),
-          startTimeMs => startMs,
-          pausedElapsedMs => 0.0,
-        },
-      )
+      if (entry.spec.isInfinite() && this.unsafeIsReducedMotion(context)) {
+        entry.applySample(context, 0.0, true);
+        this.putEntry(
+          context,
+          entry with {
+            status => AnimPaused(),
+            startTimeMs => -1.0,
+            pausedElapsedMs => 0.0,
+          },
+        );
+        curSusp = this.suspendedIdsHdl.unsafeGet(
+          context,
+          SKStore.UnitID::singleton,
+        ).ids;
+        if (!curSusp.contains(id)) {
+          writeValue(
+            context,
+            this.suspendedIdsHdl,
+            SKStore.UnitID::singleton,
+            AnimIdListFile(curSusp.concat(Array[id])),
+          )
+        }
+      } else {
+        startMs = optNowMs.default(-1.0);
+        this.putEntry(
+          context,
+          entry with {
+            status => AnimRunning(),
+            startTimeMs => startMs,
+            pausedElapsedMs => 0.0,
+          },
+        )
+      }
     })
   }
 
   fun remove(context: mutable SKStore.Context, id: String): void {
     assertOutsideComputation(context);
+    this.unsuspendId(context, id);
     removeValue(context, this.entriesHdl, SKStore.SID(id));
     curIds = this.activeIdsHdl.unsafeGet(
       context,
@@ -951,10 +1095,39 @@ class AnimationStore private (
     optOnComplete: ?(mutable SKStore.Context ~> void) = None(),
   ): void {
     assertOutsideComputation(context);
+    this.unsuspendId(context, id);
     sampler = (ctx: mutable SKStore.Context, elapsed: Float, red: Bool) ~> {
       spec.sampleRawProgress(elapsed, red).each(rawP -> {
         targetProp.set(ctx, track.sample(rawP, spec.easing))
       })
+    };
+    if (autoPlay && spec.isInfinite() && this.unsafeIsReducedMotion(context)) {
+      sampler(context, 0.0, true);
+      this.putEntry(
+        context,
+        AnimationEntry(
+          id,
+          spec,
+          AnimPaused(),
+          -1.0,
+          0.0,
+          sampler,
+          optOnComplete,
+        ),
+      );
+      curSusp = this.suspendedIdsHdl.unsafeGet(
+        context,
+        SKStore.UnitID::singleton,
+      ).ids;
+      if (!curSusp.contains(id)) {
+        writeValue(
+          context,
+          this.suspendedIdsHdl,
+          SKStore.UnitID::singleton,
+          AnimIdListFile(curSusp.concat(Array[id])),
+        )
+      };
+      return void
     };
     status: AnimationStatus = if (autoPlay) AnimRunning() else AnimIdle();
     this.putEntry(

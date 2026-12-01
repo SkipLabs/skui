@@ -297,6 +297,23 @@ fun keyframePropAndImplicitTransitionProp(): void {
   _ = store.tick(context, 250.0);
   assertNear(kf.unsafeValue(context), 50.0);
 
+  // Reduced motion suspends infinite animations at rest (0 ticks), then
+  // resumes them cleanly when reduced motion is toggled back off!
+  store.setReducedMotion(context, true);
+  context.update();
+  T.expectFalse(store.hasActiveAnimations(context));
+  T.expectEq(kf.status(context), RUi.AnimPaused());
+  assertNear(kf.unsafeValue(context), 20.0);
+
+  store.setReducedMotion(context, false);
+  context.update();
+  T.expectTrue(store.hasActiveAnimations(context));
+  T.expectEq(kf.status(context), RUi.AnimRunning());
+  // Re-anchors cleanly on next tick (t=300ms -> 0ms elapsed; t=350ms -> 50ms => 50.0).
+  _ = store.tick(context, 300.0);
+  _ = store.tick(context, 350.0);
+  assertNear(kf.unsafeValue(context), 50.0);
+
   // Stop infinite keyframe so we can test idle/active strictly for transitionProp.
   kf.stop(context);
   context.update();
