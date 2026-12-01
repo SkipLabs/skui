@@ -1,0 +1,1193 @@
+module RUi;
+
+// ============================================================================
+// Pure Deterministic Animation Engine & Reactive AnimationStore (DESIGN.md)
+//
+// Strictly honors RUi's reactive contract:
+// - Zero wall-clock reads inside SKStore maps (explicit `nowMs` from host/events).
+// - Zero `pre/` directories.
+// - Zero global clock dependency: only actively running animations write to
+//   their individual `Prop<T>` keys on a tick (O(1) SKStore invalidation).
+// - Smooth mid-flight retargeting, spring physics, CSS cubic-bezier curves,
+//   keyframes, implicit transitions, and `prefers-reduced-motion`.
+// ============================================================================
+
+// Evaluates a cubic Bézier curve P0=(0,0), P1=(x1,y1), P2=(x2,y2), P3=(1,1)
+// at input time `x in [0, 1]` using Newton-Raphson with bisection fallback.
+private fun evalCubicBezier(
+  x1: Float,
+  y1: Float,
+  x2: Float,
+  y2: Float,
+  x: Float,
+): Float {
+  if (x <= 0.0) return 0.0;
+  if (x >= 1.0) return 1.0;
+  cx = 3.0 * x1;
+  bx = 3.0 * (x2 - x1) - cx;
+  ax = 1.0 - cx - bx;
+  cy = 3.0 * y1;
+  by = 3.0 * (y2 - y1) - cy;
+  ay = 1.0 - cy - by;
+
+  sampleX = (u: Float) -> ((ax * u + bx) * u + cx) * u;
+  sampleDX = (u: Float) -> (3.0 * ax * u + 2.0 * bx) * u + cx;
+  sampleY = (u: Float) -> ((ay * u + by) * u + cy) * u;
+
+  u = x;
+  for (_ in Range(0, 8)) {
+    err = sampleX(u) - x;
+    if (Math.abs(err) < 1e-6) return sampleY(u);
+    d = sampleDX(u);
+    if (Math.abs(d) < 1e-6) break void;
+    !u = u - err / d
+  };
+  lo = 0.0;
+  hi = 1.0;
+  !u = Math.clamp(x, 0.0, 1.0);
+  for (_ in Range(0, 16)) {
+    v = sampleX(u);
+    if (Math.abs(v - x) < 1e-6) break void;
+    if (v < x) !lo = u else !hi = u;
+    !u = 0.5 * (lo + hi)
+  };
+  sampleY(u)
+}
+
+// Evaluates a closed-form damped harmonic oscillator moving from 0 -> 1 over
+// normalized time `t in [0, 1]` (returns exact 0 at t<=0 and exact 1 at t>=1;
+// may naturally overshoot above 1.0 when underdamped).
+private fun evalSpring(
+  stiffness: Float,
+  damping: Float,
+  mass: Float,
+  t: Float,
+): Float {
+  if (t <= 0.0) return 0.0;
+  if (t >= 1.0) return 1.0;
+  k = Math.max(1.0, stiffness);
+  c = Math.max(0.1, damping);
+  m = Math.max(0.01, mass);
+  w0 = Math.sqrt(k / m);
+  zeta = c / (2.0 * Math.sqrt(k * m));
+  // Effective settling horizon so `t = 1` lands close to rest.
+  decayRate = Math.max(0.35, zeta * w0);
+  horizon = Math.clamp(4.6 / decayRate, 0.35, 3.0);
+  s = t * horizon;
+  disp = if (zeta < 0.9999) {
+    wd = w0 * Math.sqrt(1.0 - zeta * zeta);
+    env = Math.exp(-zeta * w0 * s);
+    -env * (Math.cos(wd * s) + (zeta * w0 / wd) * Math.sin(wd * s))
+  } else if (zeta <= 1.0001) {
+    -Math.exp(-w0 * s) * (1.0 + w0 * s)
+  } else {
+    r = w0 * Math.sqrt(zeta * zeta - 1.0);
+    r1 = -zeta * w0 + r;
+    r2 = -zeta * w0 - r;
+    c1 = -r2 / (r1 - r2);
+    c2 = r1 / (r1 - r2);
+    -(c1 * Math.exp(r1 * s) + c2 * Math.exp(r2 * s))
+  };
+  1.0 + disp
+}
+
+// Easing curve mapping normalized time `t in [0, 1]` to animation progress.
+base class Easing uses Hashable, Equality, Show {
+  children =
+  | LinearEasing()
+  | EaseIn()
+  | EaseOut()
+  | EaseInOut()
+  | CubicBezier(x1: Float, y1: Float, x2: Float, y2: Float)
+  | StepsEasing(count: Int, jumpStart: Bool = false)
+  | SpringEasing(
+    stiffness: Float = 180.0,
+    damping: Float = 18.0,
+    mass: Float = 1.0,
+  )
+
+  fun sample(rawT: Float): Float {
+    t = Math.clamp(rawT, 0.0, 1.0);
+    this match {
+    | LinearEasing() -> t
+    | EaseIn() -> evalCubicBezier(0.42, 0.0, 1.0, 1.0, t)
+    | EaseOut() -> evalCubicBezier(0.0, 0.0, 0.58, 1.0, t)
+    | EaseInOut() -> evalCubicBezier(0.42, 0.0, 0.58, 1.0, t)
+    | CubicBezier(x1, y1, x2, y2) -> evalCubicBezier(x1, y1, x2, y2, t)
+    | StepsEasing(count, jumpStart) ->
+      n = Math.max(1, count).toFloat();
+      if (t >= 1.0) {
+        1.0
+      } else if (jumpStart) {
+        Math.min(1.0, (Math.floor(t * n) + 1.0) / n)
+      } else {
+        Math.floor(t * n) / n
+      }
+    | SpringEasing(k, c, m) -> evalSpring(k, c, m, t)
+    }
+  }
+
+  fun toString(): String
+  | LinearEasing() -> "linear"
+  | EaseIn() -> "ease-in"
+  | EaseOut() -> "ease-out"
+  | EaseInOut() -> "ease-in-out"
+  | CubicBezier(x1, y1, x2, y2) -> `cubic-bezier(${x1}, ${y1}, ${x2}, ${y2})`
+  | StepsEasing(c, js) -> `steps(${c}, ${if (js) "start" else "end"})`
+  | SpringEasing(k, c, m) -> `spring(${k}, ${c}, ${m})`
+}
+
+// Playback direction across iterations (aligned with CSS / RCss).
+base class AnimationDirection uses Hashable, Equality, Show {
+  children =
+  | AnimNormal()
+  | AnimReverse()
+  | AnimAlternate()
+  | AnimAlternateReverse()
+
+  fun toString(): String
+  | AnimNormal() -> "normal"
+  | AnimReverse() -> "reverse"
+  | AnimAlternate() -> "alternate"
+  | AnimAlternateReverse() -> "alternate-reverse"
+}
+
+// Fill behavior before `delayMs` and after final iteration (aligned with CSS / RCss).
+base class AnimationFillMode uses Hashable, Equality, Show {
+  children =
+  | FillNone()
+  | FillForwards()
+  | FillBackwards()
+  | FillBoth()
+
+  fun toString(): String
+  | FillNone() -> "none"
+  | FillForwards() -> "forwards"
+  | FillBackwards() -> "backwards"
+  | FillBoth() -> "both"
+}
+
+// Runtime lifecycle state of an animation entry.
+base class AnimationStatus uses Hashable, Equality, Show {
+  children =
+  | AnimIdle()
+  | AnimRunning()
+  | AnimPaused()
+  | AnimCompleted()
+
+  fun toString(): String
+  | AnimIdle() -> "idle"
+  | AnimRunning() -> "running"
+  | AnimPaused() -> "paused"
+  | AnimCompleted() -> "completed"
+}
+
+// Immutable timing specification for a transition or keyframe animation.
+// `iterations < 0.0` denotes an infinite looping animation.
+class AnimationSpec{
+  durationMs: Float = 250.0,
+  delayMs: Float = 0.0,
+  easing: Easing = EaseOut(),
+  iterations: Float = 1.0,
+  direction: AnimationDirection = AnimNormal(),
+  fillMode: AnimationFillMode = FillForwards(),
+} uses Hashable, Equality {
+  fun isInfinite(): Bool {
+    this.iterations < 0.0
+  }
+
+  // Total active span in milliseconds (including `delayMs`), or -1.0 when infinite.
+  fun totalDurationMs(): Float {
+    if (this.isInfinite()) {
+      -1.0
+    } else {
+      Math.max(0.0, this.delayMs) +
+        Math.max(0.0, this.durationMs) * Math.max(0.0, this.iterations)
+    }
+  }
+
+  // Whether a finite animation has reached its end at `elapsedMs`.
+  fun isCompleted(elapsedMs: Float, reducedMotion: Bool = false): Bool {
+    if (reducedMotion) return true;
+    if (this.iterations == 0.0) return true;
+    if (this.isInfinite()) return false;
+    t = elapsedMs - this.delayMs;
+    if (t < 0.0) return false;
+    if (this.durationMs <= 0.0) return true;
+    t >= this.durationMs * this.iterations
+  }
+
+  // Raw (uneased) normalized progress in [0.0, 1.0] at `elapsedMs`, or None()
+  // when outside the active interval with no fill.
+  fun sampleRawProgress(elapsedMs: Float, reducedMotion: Bool = false): ?Float {
+    if (this.iterations == 0.0) return None();
+
+    if (reducedMotion) {
+      return this.fillMode match {
+      | FillForwards()
+      | FillBoth() ->
+        Some(
+          this.direction match {
+          | AnimReverse() -> 0.0
+          | _ -> 1.0
+          },
+        )
+      | _ -> None()
+      }
+    };
+
+    t = elapsedMs - this.delayMs;
+    if (t < 0.0) {
+      return this.fillMode match {
+      | FillBackwards()
+      | FillBoth() ->
+        Some(
+          this.direction match {
+          | AnimReverse()
+          | AnimAlternateReverse() ->
+            1.0
+          | _ -> 0.0
+          },
+        )
+      | _ -> None()
+      }
+    };
+
+    if (this.durationMs <= 0.0) {
+      return this.fillMode match {
+      | FillForwards()
+      | FillBoth() ->
+        Some(
+          this.direction match {
+          | AnimReverse() -> 0.0
+          | _ -> 1.0
+          },
+        )
+      | _ -> None()
+      }
+    };
+
+    totalIter = t / this.durationMs;
+    if (!this.isInfinite() && totalIter >= this.iterations) {
+      return this.fillMode match {
+      | FillForwards()
+      | FillBoth() ->
+        lastIter = Math.floor(this.iterations).toInt();
+        frac = this.iterations - Math.floor(this.iterations);
+        rawEnd = if (frac > 0.0001) frac else 1.0;
+        iterIdx = if (frac > 0.0001) lastIter else Math.max(0, lastIter - 1);
+        dirP = this.direction match {
+        | AnimNormal() -> rawEnd
+        | AnimReverse() -> 1.0 - rawEnd
+        | AnimAlternate() -> if (iterIdx % 2 == 1) 1.0 - rawEnd else rawEnd
+        | AnimAlternateReverse() ->
+          if (iterIdx % 2 == 0) 1.0 - rawEnd else rawEnd
+        };
+        Some(dirP)
+      | _ -> None()
+      }
+    };
+
+    iterIdx = Math.floor(totalIter).toInt();
+    localP = totalIter - Math.floor(totalIter);
+    dirP = this.direction match {
+    | AnimNormal() -> localP
+    | AnimReverse() -> 1.0 - localP
+    | AnimAlternate() -> if (iterIdx % 2 == 1) 1.0 - localP else localP
+    | AnimAlternateReverse() -> if (iterIdx % 2 == 0) 1.0 - localP else localP
+    };
+    Some(dirP)
+  }
+
+  // Eased progress at `elapsedMs` (may overshoot [0, 1] for Spring/CubicBezier).
+  fun sampleProgress(elapsedMs: Float, reducedMotion: Bool = false): ?Float {
+    this.sampleRawProgress(elapsedMs, reducedMotion).map(raw ->
+      this.easing.sample(raw)
+    )
+  }
+}
+
+// ============================================================================
+// Typed Interpolators (`lerp*`)
+// ============================================================================
+
+fun lerpFloat(a: Float, b: Float, t: Float): Float {
+  a + (b - a) * t
+}
+
+fun lerpColor(a: .Color, b: .Color, t: Float): .Color {
+  .Color::new(
+    Math.clamp(a.red + (b.red - a.red) * t, 0.0, 1.0),
+    Math.clamp(a.green + (b.green - a.green) * t, 0.0, 1.0),
+    Math.clamp(a.blue + (b.blue - a.blue) * t, 0.0, 1.0),
+    Math.clamp(a.alpha + (b.alpha - a.alpha) * t, 0.0, 1.0),
+  )
+}
+
+private fun srgbToLinear(c: Float): Float {
+  if (c <= 0.04045) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+private fun linearToSrgb(c: Float): Float {
+  v = Math.clamp(c, 0.0, 1.0);
+  if (v <= 0.0031308) {
+    12.92 * v
+  } else {
+    1.055 * Math.pow(v, 1.0 / 2.4) - 0.055
+  }
+}
+
+private fun srgbToOklab(c: .Color): (Float, Float, Float) {
+  r = srgbToLinear(c.red);
+  g = srgbToLinear(c.green);
+  b = srgbToLinear(c.blue);
+  l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  labL = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+  labA = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+  labB = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+  (labL, labA, labB)
+}
+
+private fun oklabToSrgb(
+  labL: Float,
+  labA: Float,
+  labB: Float,
+  alpha: Float,
+): .Color {
+  l_ = labL + 0.3963377774 * labA + 0.2158037573 * labB;
+  m_ = labL - 0.1055613458 * labA - 0.0638541728 * labB;
+  s_ = labL - 0.0894841775 * labA - 1.2914855480 * labB;
+  l = l_ * l_ * l_;
+  m = m_ * m_ * m_;
+  s = s_ * s_ * s_;
+  r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+  g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+  b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+  .Color::new(
+    linearToSrgb(r),
+    linearToSrgb(g),
+    linearToSrgb(b),
+    Math.clamp(alpha, 0.0, 1.0),
+  )
+}
+
+// Perceptually uniform OKLab color interpolation with premultiplied alpha.
+fun lerpColorOklab(a: .Color, b: .Color, t: Float): .Color {
+  u = Math.clamp(t, 0.0, 1.0);
+  if (u <= 0.0) return a;
+  if (u >= 1.0) return b;
+  (l1, a1, b1) = srgbToOklab(a);
+  (l2, a2, b2) = srgbToOklab(b);
+  alpha = a.alpha + (b.alpha - a.alpha) * u;
+  if (alpha <= 1e-6) return .Color::new(0.0, 0.0, 0.0, 0.0);
+  w1 = a.alpha * (1.0 - u);
+  w2 = b.alpha * u;
+  invA = 1.0 / (w1 + w2);
+  oklabToSrgb(
+    (l1 * w1 + l2 * w2) * invA,
+    (a1 * w1 + a2 * w2) * invA,
+    (b1 * w1 + b2 * w2) * invA,
+    alpha,
+  )
+}
+
+fun lerpOffset(
+  a: Geometry.Offset,
+  b: Geometry.Offset,
+  t: Float,
+): Geometry.Offset {
+  Geometry.Offset(lerpFloat(a.dx, b.dx, t), lerpFloat(a.dy, b.dy, t))
+}
+
+fun lerpSize(a: Geometry.Size, b: Geometry.Size, t: Float): Geometry.Size {
+  Geometry.Size(
+    Math.max(0.0, lerpFloat(a.width, b.width, t)),
+    Math.max(0.0, lerpFloat(a.height, b.height, t)),
+  )
+}
+
+fun lerpInsets(
+  a: Geometry.Insets,
+  b: Geometry.Insets,
+  t: Float,
+): Geometry.Insets {
+  Geometry.Insets::fromLTRB(
+    Math.max(0.0, lerpFloat(a.left, b.left, t)),
+    Math.max(0.0, lerpFloat(a.top, b.top, t)),
+    Math.max(0.0, lerpFloat(a.right, b.right, t)),
+    Math.max(0.0, lerpFloat(a.bottom, b.bottom, t)),
+  )
+}
+
+fun lerpRect(a: Geometry.Rect, b: Geometry.Rect, t: Float): Geometry.Rect {
+  Geometry.Rect(
+    lerpFloat(a.left, b.left, t),
+    lerpFloat(a.top, b.top, t),
+    lerpFloat(a.right, b.right, t),
+    lerpFloat(a.bottom, b.bottom, t),
+  )
+}
+
+fun lerpAlignment(a: Alignment, b: Alignment, t: Float): Alignment {
+  Alignment(lerpFloat(a.x, b.x, t), lerpFloat(a.y, b.y, t))
+}
+
+// Decomposes a 2D affine Transform2D into (tx, ty, sx, sy, angleRad, shear).
+private fun decomposeTransform2D(
+  m: Transform2D,
+): (Float, Float, Float, Float, Float, Float) {
+  a = m.scaleX;
+  b = m.skewY;
+  c = m.skewX;
+  d = m.scaleY;
+  tx = m.translateX;
+  ty = m.translateY;
+  det = a * d - b * c;
+  sx = Math.sqrt(a * a + b * b);
+  if (sx < 1e-6) {
+    return (tx, ty, 0.0, Math.sqrt(c * c + d * d), 0.0, 0.0)
+  };
+  r00 = a / sx;
+  r10 = b / sx;
+  shear = r00 * c + r10 * d;
+  c1x = c - r00 * shear;
+  c1y = d - r10 * shear;
+  sy = Math.sqrt(c1x * c1x + c1y * c1y);
+  if (sy > 1e-6) {
+    !shear = shear / sy
+  } else {
+    !shear = 0.0
+  };
+  if (det < 0.0) {
+    !sx = -sx;
+    !r00 = -r00;
+    !r10 = -r10;
+    !shear = -shear
+  };
+  angle = Math.atan2(r10, r00);
+  (tx, ty, sx, sy, angle, shear)
+}
+
+// Smoothly interpolates two 2D affine transforms via QR decomposition
+// (translate, scale, shortest-arc rotation, shear).
+fun lerpTransform2D(a: Transform2D, b: Transform2D, t: Float): Transform2D {
+  if (a == b) return a;
+  (tx0, ty0, sx0, sy0, ang0, sh0) = decomposeTransform2D(a);
+  (tx1, ty1, sx1, sy1, ang1, sh1) = decomposeTransform2D(b);
+  // Shortest-arc angle interpolation.
+  dAng = ang1 - ang0;
+  if (dAng > Math.PI) !dAng = dAng - 2.0 * Math.PI;
+  if (dAng < -Math.PI) !dAng = dAng + 2.0 * Math.PI;
+  tx = lerpFloat(tx0, tx1, t);
+  ty = lerpFloat(ty0, ty1, t);
+  sx = lerpFloat(sx0, sx1, t);
+  sy = lerpFloat(sy0, sy1, t);
+  ang = ang0 + dAng * t;
+  sh = lerpFloat(sh0, sh1, t);
+  cosA = Math.cos(ang);
+  sinA = Math.sin(ang);
+  // Recompose: Translate(tx, ty) * Rotate(ang) * ShearX(sh) * Scale(sx, sy).
+  m00 = cosA * sx;
+  m10 = sinA * sx;
+  m01 = (cosA * sh - sinA) * sy;
+  m11 = (sinA * sh + cosA) * sy;
+  Transform2D::fromRow(m00, m10, m01, m11, tx, ty)
+}
+
+// ============================================================================
+// Multi-stop Keyframe Track
+// ============================================================================
+
+class KeyframeStop<+T: frozen>(
+  offset: Float,
+  value: T,
+  optEasing: ?Easing = None(),
+)
+
+class KeyframeTrack<T: frozen>(
+  stops: Array<KeyframeStop<T>>,
+  lerp: (T, T, Float) ~> T,
+) {
+  // Samples the track at normalized progress `p` (typically in [0, 1]).
+  // Stops are expected in ascending `offset` order.
+  fun sample(rawP: Float, defaultEasing: Easing = LinearEasing()): T {
+    n = this.stops.size();
+    invariant(n > 0, "RUi.KeyframeTrack: must contain at least one stop");
+    if (n == 1 || rawP <= this.stops[0].offset) {
+      return this.stops[0].value
+    };
+    if (rawP >= this.stops[n - 1].offset) {
+      return this.stops[n - 1].value
+    };
+    for (i in Range(0, n - 1)) {
+      s0 = this.stops[i];
+      s1 = this.stops[i + 1];
+      if (rawP >= s0.offset && rawP <= s1.offset) {
+        span = s1.offset - s0.offset;
+        localT = if (span <= 0.0) 1.0 else (rawP - s0.offset) / span;
+        segEasing = s0.optEasing.default(defaultEasing);
+        return this.lerp(s0.value, s1.value, segEasing.sample(localT))
+      }
+    };
+    this.stops[n - 1].value
+  }
+}
+
+// ============================================================================
+// Reactive AnimationStore (SKStore-Backed, Zero Global Clock Dependency)
+// ============================================================================
+
+private class BoolFile(value: Bool) extends SKStore.File uses Equality
+
+private class AnimIdListFile(
+  ids: Array<String>,
+) extends SKStore.File uses Equality
+
+// One registered animation in `AnimationStore`.
+// `startTimeMs < 0.0` means "anchor at the next `tick(nowMs)`" so callbacks
+// without a clock parameter (e.g. `Button.onPress`) can trigger animations cleanly.
+private class AnimationEntry(
+  id: String,
+  spec: AnimationSpec,
+  status: AnimationStatus,
+  startTimeMs: Float,
+  pausedElapsedMs: Float,
+  applySample: (mutable SKStore.Context, Float, Bool) ~> void,
+  optOnComplete: ?(mutable SKStore.Context ~> void) = None(),
+) extends SKStore.File
+
+// Watcher driving an implicit `transitionProp` whenever a source `ReadProp<T>`
+// changes value. Evaluated outside the reactive graph on commit / tick.
+private class TransitionWatcher(
+  id: String,
+  hasChanged: readonly SKStore.Context ~> Bool,
+  sync: (mutable SKStore.Context, ?Float) ~> Bool,
+)
+
+private class WatcherListFile(
+  watchers: Array<TransitionWatcher>,
+) extends SKStore.File
+
+// Owns all active and registered animations for a Pipeline (or standalone).
+// All state lives in SKStore input directories so `context.clone()` / snapshots
+// stay deterministic and pure.
+class AnimationStore private (
+  private prefix: String,
+  private entriesHdl: SKStore.EHandle<SKStore.SID, AnimationEntry>,
+  private activeIdsHdl: SKStore.EHandle<SKStore.UnitID, AnimIdListFile>,
+  private watchersHdl: SKStore.EHandle<SKStore.UnitID, WatcherListFile>,
+  private reducedMotionHdl: SKStore.EHandle<SKStore.UnitID, BoolFile>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String = "main",
+  ): AnimationStore {
+    entriesHdl = makeInputDir(
+      SKStore.SID::keyType,
+      AnimationEntry::type,
+      context,
+      stageDir(prefix, "anim-entries"),
+    );
+    activeIdsHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      AnimIdListFile::type,
+      context,
+      stageDir(prefix, "anim-active"),
+      Array[(SKStore.UnitID::singleton, AnimIdListFile(Array[]))],
+    );
+    watchersHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      WatcherListFile::type,
+      context,
+      stageDir(prefix, "anim-watchers"),
+      Array[(SKStore.UnitID::singleton, WatcherListFile(Array[]))],
+    );
+    reducedMotionHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      BoolFile::type,
+      context,
+      stageDir(prefix, "anim-reduced-motion"),
+      Array[(SKStore.UnitID::singleton, BoolFile(false))],
+    );
+    AnimationStore(
+      prefix,
+      entriesHdl,
+      activeIdsHdl,
+      watchersHdl,
+      reducedMotionHdl,
+    )
+  }
+
+  fun dirPrefix(): String {
+    this.prefix
+  }
+
+  fun setReducedMotion(context: mutable SKStore.Context, enabled: Bool): void {
+    writeValue(
+      context,
+      this.reducedMotionHdl,
+      SKStore.UnitID::singleton,
+      BoolFile(enabled),
+    )
+  }
+
+  fun isReducedMotion(context: mutable SKStore.Context): Bool {
+    this.reducedMotionHdl.get(context, SKStore.UnitID::singleton).value
+  }
+
+  fun unsafeIsReducedMotion(context: readonly SKStore.Context): Bool {
+    this.reducedMotionHdl.unsafeGet(context, SKStore.UnitID::singleton).value
+  }
+
+  // O(1) check whether any animation is currently running (or a watched
+  // implicit transition has a pending target change).
+  fun hasActiveAnimations(context: readonly SKStore.Context): Bool {
+    ids = this.activeIdsHdl.unsafeGet(context, SKStore.UnitID::singleton).ids;
+    if (!ids.isEmpty()) return true;
+    watchers = this.watchersHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).watchers;
+    for (w in watchers) {
+      if (w.hasChanged(context)) return true
+    };
+    false
+  }
+
+  fun activeCount(context: readonly SKStore.Context): Int {
+    this.activeIdsHdl.unsafeGet(context, SKStore.UnitID::singleton).ids.size()
+  }
+
+  fun status(context: readonly SKStore.Context, id: String): AnimationStatus {
+    this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id))
+      .map(e -> e.status)
+      .default(AnimIdle())
+  }
+
+  // Internal helper: installs/updates an entry and keeps `activeIdsHdl` in sync.
+  private fun putEntry(
+    context: mutable SKStore.Context,
+    entry: AnimationEntry,
+  ): void {
+    writeValue(context, this.entriesHdl, SKStore.SID(entry.id), entry);
+    curIds = this.activeIdsHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).ids;
+    present = curIds.contains(entry.id);
+    shouldRun = entry.status == AnimRunning();
+    if (shouldRun && !present) {
+      writeValue(
+        context,
+        this.activeIdsHdl,
+        SKStore.UnitID::singleton,
+        AnimIdListFile(curIds.concat(Array[entry.id])),
+      )
+    } else if (!shouldRun && present) {
+      writeValue(
+        context,
+        this.activeIdsHdl,
+        SKStore.UnitID::singleton,
+        AnimIdListFile(curIds.filter(x -> x != entry.id)),
+      )
+    }
+  }
+
+  // Checks all registered implicit transition watchers and starts/retargets
+  // transitions for any source prop whose value changed since last sync.
+  fun syncWatchers(
+    context: mutable SKStore.Context,
+    optNowMs: ?Float = None(),
+  ): Bool {
+    assertOutsideComputation(context);
+    watchers = this.watchersHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).watchers;
+    anyStarted = false;
+    for (w in watchers) {
+      if (w.sync(context, optNowMs)) {
+        !anyStarted = true
+      }
+    };
+    anyStarted
+  }
+
+  // Advances all running animations to `nowMs` outside the reactive graph.
+  // Writes ONLY the target `Prop<T>`s of active animations (does not call
+  // `context.update()`). Returns `(anyChanged, postCommitCallbacks)`.
+  fun advance(
+    context: mutable SKStore.Context,
+    nowMs: Float,
+  ): (Bool, Array<mutable SKStore.Context ~> void>) {
+    assertOutsideComputation(context);
+    synced = this.syncWatchers(context, Some(nowMs));
+    ids = this.activeIdsHdl.unsafeGet(context, SKStore.UnitID::singleton).ids;
+    if (ids.isEmpty()) {
+      return (synced, Array[])
+    };
+    reduced = this.unsafeIsReducedMotion(context);
+    remaining = mutable Vector<String>[];
+    completedCallbacks = mutable Vector<mutable SKStore.Context ~> void>[];
+    anyChanged = synced;
+
+    for (id in ids) {
+      this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id)) match {
+      | None() -> void
+      | Some(entry) ->
+        if (entry.status != AnimRunning()) continue;
+        startMs = if (entry.startTimeMs < 0.0) {
+          nowMs - entry.pausedElapsedMs
+        } else {
+          entry.startTimeMs
+        };
+        elapsed = Math.max(0.0, nowMs - startMs);
+        entry.applySample(context, elapsed, reduced);
+        !anyChanged = true;
+        if (entry.spec.isCompleted(elapsed, reduced)) {
+          doneEntry = entry with {
+            status => AnimCompleted(),
+            startTimeMs => startMs,
+            pausedElapsedMs => elapsed,
+          };
+          writeValue(context, this.entriesHdl, SKStore.SID(id), doneEntry);
+          entry.optOnComplete.each(cb -> completedCallbacks.push(cb))
+        } else {
+          if (entry.startTimeMs < 0.0) {
+            anchored = entry with {startTimeMs => startMs};
+            writeValue(context, this.entriesHdl, SKStore.SID(id), anchored)
+          };
+          remaining.push(id)
+        }
+      }
+    };
+
+    nextIds = remaining.toArray();
+    if (nextIds != ids) {
+      writeValue(
+        context,
+        this.activeIdsHdl,
+        SKStore.UnitID::singleton,
+        AnimIdListFile(nextIds),
+      )
+    };
+    (anyChanged, completedCallbacks.toArray())
+  }
+
+  // Convenience method: advances animations at `nowMs`, commits in a single
+  // `context.update()` if anything changed, and fires post-commit `onComplete`
+  // callbacks.
+  fun tick(context: mutable SKStore.Context, nowMs: Float): Bool {
+    (changed, callbacks) = this.advance(context, nowMs);
+    if (changed) {
+      context.update()
+    };
+    for (cb in callbacks) {
+      cb(context)
+    };
+    changed
+  }
+
+  fun pause(context: mutable SKStore.Context, id: String, nowMs: Float): void {
+    assertOutsideComputation(context);
+    this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id)).each(entry -> {
+      if (entry.status == AnimRunning()) {
+        elapsed = if (entry.startTimeMs < 0.0) {
+          entry.pausedElapsedMs
+        } else {
+          Math.max(0.0, nowMs - entry.startTimeMs)
+        };
+        this.putEntry(
+          context,
+          entry with {status => AnimPaused(), pausedElapsedMs => elapsed},
+        )
+      }
+    })
+  }
+
+  fun resume(
+    context: mutable SKStore.Context,
+    id: String,
+    optNowMs: ?Float = None(),
+  ): void {
+    assertOutsideComputation(context);
+    this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id)).each(entry -> {
+      if (entry.status == AnimPaused()) {
+        startMs = optNowMs match {
+        | Some(t) -> t - entry.pausedElapsedMs
+        | None() -> -1.0
+        };
+        this.putEntry(
+          context,
+          entry with {status => AnimRunning(), startTimeMs => startMs},
+        )
+      }
+    })
+  }
+
+  fun stop(context: mutable SKStore.Context, id: String): void {
+    assertOutsideComputation(context);
+    this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id)).each(entry -> {
+      this.putEntry(
+        context,
+        entry with {
+          status => AnimIdle(),
+          startTimeMs => -1.0,
+          pausedElapsedMs => 0.0,
+        },
+      )
+    })
+  }
+
+  fun restart(
+    context: mutable SKStore.Context,
+    id: String,
+    optNowMs: ?Float = None(),
+  ): void {
+    assertOutsideComputation(context);
+    this.entriesHdl.unsafeMaybeGet(context, SKStore.SID(id)).each(entry -> {
+      startMs = optNowMs.default(-1.0);
+      this.putEntry(
+        context,
+        entry with {
+          status => AnimRunning(),
+          startTimeMs => startMs,
+          pausedElapsedMs => 0.0,
+        },
+      )
+    })
+  }
+
+  fun remove(context: mutable SKStore.Context, id: String): void {
+    assertOutsideComputation(context);
+    removeValue(context, this.entriesHdl, SKStore.SID(id));
+    curIds = this.activeIdsHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).ids;
+    if (curIds.contains(id)) {
+      writeValue(
+        context,
+        this.activeIdsHdl,
+        SKStore.UnitID::singleton,
+        AnimIdListFile(curIds.filter(x -> x != id)),
+      )
+    };
+    curWatchers = this.watchersHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).watchers;
+    if (curWatchers.any(w -> w.id == id)) {
+      writeValue(
+        context,
+        this.watchersHdl,
+        SKStore.UnitID::singleton,
+        WatcherListFile(curWatchers.filter(w -> w.id != id)),
+      )
+    }
+  }
+
+  // Registers a generic tween animation entry writing to `targetProp`.
+  fun registerTween<T: frozen>(
+    context: mutable SKStore.Context,
+    id: String,
+    targetProp: Prop<T>,
+    from: T,
+    to: T,
+    lerp: (T, T, Float) ~> T,
+    spec: AnimationSpec,
+    optStartMs: ?Float = None(),
+    optOnComplete: ?(mutable SKStore.Context ~> void) = None(),
+  ): void {
+    assertOutsideComputation(context);
+    reduced = this.unsafeIsReducedMotion(context);
+    if (reduced || (spec.durationMs <= 0.0 && spec.delayMs <= 0.0)) {
+      targetProp.set(context, to);
+      this.putEntry(
+        context,
+        AnimationEntry(
+          id,
+          spec,
+          AnimCompleted(),
+          optStartMs.default(0.0),
+          spec.durationMs,
+          (ctx, _elapsed, _red) ~> targetProp.set(ctx, to),
+          None(),
+        ),
+      );
+      optOnComplete.each(cb -> cb(context));
+      return void
+    };
+    sampler = (ctx: mutable SKStore.Context, elapsed: Float, red: Bool) ~> {
+      spec.sampleProgress(elapsed, red).each(p -> {
+        targetProp.set(ctx, lerp(from, to, p))
+      })
+    };
+    this.putEntry(
+      context,
+      AnimationEntry(
+        id,
+        spec,
+        AnimRunning(),
+        optStartMs.default(-1.0),
+        0.0,
+        sampler,
+        optOnComplete,
+      ),
+    )
+  }
+
+  // Registers a multi-stop `KeyframeTrack<T>` animation writing to `targetProp`.
+  fun registerKeyframes<T: frozen>(
+    context: mutable SKStore.Context,
+    id: String,
+    targetProp: Prop<T>,
+    track: KeyframeTrack<T>,
+    spec: AnimationSpec,
+    autoPlay: Bool = true,
+    optStartMs: ?Float = None(),
+    optOnComplete: ?(mutable SKStore.Context ~> void) = None(),
+  ): void {
+    assertOutsideComputation(context);
+    sampler = (ctx: mutable SKStore.Context, elapsed: Float, red: Bool) ~> {
+      spec.sampleRawProgress(elapsed, red).each(rawP -> {
+        targetProp.set(ctx, track.sample(rawP, spec.easing))
+      })
+    };
+    status: AnimationStatus = if (autoPlay) AnimRunning() else AnimIdle();
+    this.putEntry(
+      context,
+      AnimationEntry(
+        id,
+        spec,
+        status,
+        optStartMs.default(-1.0),
+        0.0,
+        sampler,
+        optOnComplete,
+      ),
+    )
+  }
+
+  // Creates an implicit transition `Prop<T>` that automatically animates
+  // whenever `source` changes value (with smooth mid-flight retargeting and
+  // `prefers-reduced-motion` support).
+  fun transitionProp<T: frozen & Equality>(
+    context: mutable SKStore.Context,
+    id: String,
+    source: ReadProp<T>,
+    lerp: (T, T, Float) ~> T,
+    spec: AnimationSpec = AnimationSpec{},
+  ): Prop<T> {
+    assertOutsideComputation(context);
+    initial = source.unsafeGet(context);
+    outProp = Prop::create(context, `${this.prefix}-tr-${id}`, initial);
+    lastTargetProp = Prop::create(
+      context,
+      `${this.prefix}-tr-tgt-${id}`,
+      initial,
+    );
+    store = this;
+    watcher = TransitionWatcher(
+      id,
+      ctx ~> {
+        source.unsafeMaybeGet(ctx) match {
+        | Some(cur) -> cur != lastTargetProp.unsafeGet(ctx)
+        | None() -> false
+        }
+      },
+      (ctx, optNowMs) ~> {
+        source.unsafeMaybeGet(ctx) match {
+        | Some(nextTarget) ->
+          prevTarget = lastTargetProp.unsafeGet(ctx);
+          if (nextTarget != prevTarget) {
+            lastTargetProp.set(ctx, nextTarget);
+            curDisplayed = outProp.unsafeGet(ctx);
+            store.registerTween(
+              ctx,
+              id,
+              outProp,
+              curDisplayed,
+              nextTarget,
+              lerp,
+              spec,
+              optNowMs,
+            );
+            true
+          } else {
+            false
+          }
+        | None() -> false
+        }
+      },
+    );
+    curWatchers = this.watchersHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).watchers;
+    filtered = curWatchers.filter(w -> w.id != id);
+    writeValue(
+      context,
+      this.watchersHdl,
+      SKStore.UnitID::singleton,
+      WatcherListFile(filtered.concat(Array[watcher])),
+    );
+    outProp
+  }
+}
+
+// ============================================================================
+// Ergonomic High-Level Drivers: `AnimatedProp<T>` & `KeyframeProp<T>`
+// ============================================================================
+
+// Imperative/reactive animatable property with smooth mid-flight retargeting.
+// Call `anim.prop()` to obtain a standard `RUi.Prop<T>` usable in any `Bound(...)`
+// field on any `RUi.Node`.
+class AnimatedProp<T: frozen> private (
+  id: String,
+  store: AnimationStore,
+  private valueProp: Prop<T>,
+  private lerp: (T, T, Float) ~> T,
+  private defaultSpec: AnimationSpec,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    store: AnimationStore,
+    id: String,
+    initial: T,
+    lerp: (T, T, Float) ~> T,
+    spec: AnimationSpec = AnimationSpec{},
+  ): AnimatedProp<T> {
+    valueProp = Prop::create(
+      context,
+      `${store.dirPrefix()}-anim-${id}`,
+      initial,
+    );
+    AnimatedProp(id, store, valueProp, lerp, spec)
+  }
+
+  fun prop(): Prop<T> {
+    this.valueProp
+  }
+
+  fun unsafeValue(context: readonly SKStore.Context): T {
+    this.valueProp.unsafeGet(context)
+  }
+
+  // Smoothly animates from the currently displayed value to `target`.
+  // Interrupting an in-flight animation retargets cleanly without jumps.
+  fun animateTo(
+    context: mutable SKStore.Context,
+    target: T,
+    optSpec: ?AnimationSpec = None(),
+    optNowMs: ?Float = None(),
+    optOnComplete: ?(mutable SKStore.Context ~> void) = None(),
+  ): void {
+    from = this.valueProp.unsafeGet(context);
+    this.store.registerTween(
+      context,
+      this.id,
+      this.valueProp,
+      from,
+      target,
+      this.lerp,
+      optSpec.default(this.defaultSpec),
+      optNowMs,
+      optOnComplete,
+    )
+  }
+
+  // Stops any active animation and sets the property immediately to `value`.
+  fun snapTo(context: mutable SKStore.Context, value: T): void {
+    this.store.stop(context, this.id);
+    this.valueProp.set(context, value)
+  }
+
+  fun pause(context: mutable SKStore.Context, nowMs: Float): void {
+    this.store.pause(context, this.id, nowMs)
+  }
+
+  fun resume(
+    context: mutable SKStore.Context,
+    optNowMs: ?Float = None(),
+  ): void {
+    this.store.resume(context, this.id, optNowMs)
+  }
+
+  fun stop(context: mutable SKStore.Context): void {
+    this.store.stop(context, this.id)
+  }
+
+  fun status(context: readonly SKStore.Context): AnimationStatus {
+    this.store.status(context, this.id)
+  }
+}
+
+// Declarative multi-stop keyframe animation driver exposing a standard `Prop<T>`.
+class KeyframeProp<T: frozen> private (
+  id: String,
+  store: AnimationStore,
+  private valueProp: Prop<T>,
+  private track: KeyframeTrack<T>,
+  private spec: AnimationSpec,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    store: AnimationStore,
+    id: String,
+    track: KeyframeTrack<T>,
+    spec: AnimationSpec = AnimationSpec{},
+    autoPlay: Bool = true,
+    optStartMs: ?Float = None(),
+    optOnComplete: ?(mutable SKStore.Context ~> void) = None(),
+  ): KeyframeProp<T> {
+    initial = track.sample(0.0, spec.easing);
+    valueProp = Prop::create(context, `${store.dirPrefix()}-kf-${id}`, initial);
+    store.registerKeyframes(
+      context,
+      id,
+      valueProp,
+      track,
+      spec,
+      autoPlay,
+      optStartMs,
+      optOnComplete,
+    );
+    KeyframeProp(id, store, valueProp, track, spec)
+  }
+
+  fun prop(): Prop<T> {
+    this.valueProp
+  }
+
+  fun unsafeValue(context: readonly SKStore.Context): T {
+    this.valueProp.unsafeGet(context)
+  }
+
+  fun play(context: mutable SKStore.Context, optNowMs: ?Float = None()): void {
+    this.store.restart(context, this.id, optNowMs)
+  }
+
+  fun pause(context: mutable SKStore.Context, nowMs: Float): void {
+    this.store.pause(context, this.id, nowMs)
+  }
+
+  fun resume(
+    context: mutable SKStore.Context,
+    optNowMs: ?Float = None(),
+  ): void {
+    this.store.resume(context, this.id, optNowMs)
+  }
+
+  fun stop(context: mutable SKStore.Context): void {
+    this.store.stop(context, this.id)
+  }
+
+  fun status(context: readonly SKStore.Context): AnimationStatus {
+    this.store.status(context, this.id)
+  }
+}
+
+module end;

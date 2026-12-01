@@ -4,32 +4,53 @@ module RUi;
 class WindowSizeFile(size: Geometry.Size) extends SKStore.File
 
 // Geometry of an element in window coordinates, together with its resolved
-// clip (intersection of ancestor Clip/Scroll bounds, None when unclipped) and
-// optional scroll content size.
+// clip (intersection of ancestor Clip/Scroll bounds, None when unclipped),
+// optional scroll content size, accumulated compositor opacity, and accumulated
+// 2D affine transform.
 class ElementGeometry(
   id: ElementId,
   offset: Geometry.Offset,
   size: Geometry.Size,
   optClip: ?ClipShape = None(),
   optContentSize: ?Geometry.Size = None(),
+  opacity: Float = 1.0,
+  transform: Transform2D = Transform2D::identity,
 ) extends SKStore.File {
   fun rect(): Geometry.Rect {
     Geometry.Rect::fromOffsetSize(this.offset, this.size)
   }
 
-  // Whether `point` is both inside this element's rect and inside its active
-  // clip shape (exact rounded-corner test).
+  // Axis-aligned bounding box in window coordinates after applying `transform`.
+  fun visualBounds(): Geometry.Rect {
+    this.transform.mapRectBounds(this.rect())
+  }
+
+  // Whether `point` (in window coordinates) is inside this element's active
+  // clip shape and (inverse-transformed) layout rect.
   fun hitsPoint(point: Geometry.Offset): Bool {
-    if (!this.rect().contains(point)) return false;
-    this.optClip match {
+    inClip = this.optClip match {
     | Some(clip) -> clip.contains(point)
     | None() -> true
+    };
+    if (!inClip) return false;
+    if (this.transform.isIdentity()) {
+      this.rect().contains(point)
+    } else {
+      this.transform.tryInvert() match {
+      | Some(inv) -> this.rect().contains(inv.mapPoint(point))
+      | None() -> false
+      }
     }
   }
 
-  // Whether this element is at least partly visible inside its active clip.
+  // Whether this element is at least partly visible inside its active clip
+  // with non-zero opacity.
   fun isVisible(): Bool {
-    r = this.rect();
+    if (this.opacity <= 0.0001) return false;
+    if (!this.transform.isIdentity() && !this.transform.isInvertible()) {
+      return false
+    };
+    r = this.visualBounds();
     if (r.isEmpty()) return false;
     this.optClip match {
     | Some(clip) -> clip.overlaps(r)
@@ -54,6 +75,8 @@ class ChildGeomInput(
   optVisible: ?VisibleWindow,
   absOffset: Geometry.Offset,
   optClip: ?ClipShape,
+  opacity: Float = 1.0,
+  transform: Transform2D = Transform2D::identity,
 ) uses Hashable, Equality
 
 // Marker file for per-element hover/focus sparse directories (at most 1 key
@@ -85,16 +108,20 @@ class DrawEntry(
   depth: ElementDepth,
   drawable: Ui.Drawable,
   optClip: ?ClipShape = None(),
+  opacity: Float = 1.0,
+  transform: Transform2D = Transform2D::identity,
 )
 
 // Visible element slot sorted by depth order (for incremental renderers such
 // as GLRender.ReactiveRenderer that cache local-coordinate GPU handles per
-// ElementId and apply offset, clip, and z at draw time).
+// ElementId and apply offset, clip, z, opacity, and 2D transform at draw time).
 class VisibleSlot(
   id: ElementId,
   offset: Geometry.Offset,
   depth: ElementDepth,
   optClip: ?ClipShape = None(),
+  opacity: Float = 1.0,
+  transform: Transform2D = Transform2D::identity,
 )
 
 // Helper for depth sorting: collects (layer, preOrder, id) entries.
@@ -219,12 +246,35 @@ fun buildSubtreeGeometryDir(
             LayoutKey(id, inp.constraints, inp.optVisible),
           );
           ownRect = Geometry.Rect::fromOffsetSize(inp.absOffset, res.size);
+          ownOpacity = element.node match {
+          | Opacity{opacity => opVal} ->
+            Math.clamp(inp.opacity * opVal.get(context), 0.0, 1.0)
+          | _ -> inp.opacity
+          };
+          ownTransform = element.node match {
+          | Transform{transform => xfVal, origin => origVal} ->
+            localXf = xfVal.get(context);
+            if (localXf.isIdentity()) {
+              inp.transform
+            } else {
+              orig = origVal.get(context);
+              px = inp.absOffset.dx + (orig.x + 1.0) * 0.5 * res.size.width;
+              py = inp.absOffset.dy + (orig.y + 1.0) * 0.5 * res.size.height;
+              pivotXf = Transform2D::fromTranslate(px, py)
+                .concat(localXf)
+                .concat(Transform2D::fromTranslate(-px, -py));
+              inp.transform.concat(pivotXf)
+            }
+          | _ -> inp.transform
+          };
           geom = ElementGeometry(
             id,
             inp.absOffset,
             res.size,
             inp.optClip,
             res.optContentSize,
+            ownOpacity,
+            ownTransform,
           );
           intersectClip = (radius: Float) -> {
             ownClip = ClipShape(ownRect, radius);
@@ -271,6 +321,8 @@ fun buildSubtreeGeometryDir(
                 placement.optVisible,
                 inp.absOffset + placement.offset + childTranslate,
                 childClip,
+                ownOpacity,
+                ownTransform,
               ),
             )
           };
@@ -638,6 +690,7 @@ class Pipeline private (
   statesHdl: SKStore.EHandle<ElementId, ElementState>,
   fonts: FontStore,
   locale: LocaleStore,
+  animations: AnimationStore,
   elementsHdl: SKStore.EHandle<ElementId, Element>,
   elementThemesHdl: SKStore.LHandle<ElementId, Theme>,
   stylesHdl: SKStore.EHandle<ElementId, ResolvedStyle>,
@@ -659,6 +712,7 @@ class Pipeline private (
     optTheme: ?Theme = None(),
     optFonts: ?FontStore = None(),
     optLocale: ?LocaleStore = None(),
+    optAnimations: ?AnimationStore = None(),
   ): Pipeline {
     baseDir = moduleDir(prefix);
     rootNodeHdl = makeInputDir(
@@ -723,6 +777,10 @@ class Pipeline private (
     locale = optLocale match {
     | Some(ls) -> ls
     | None() -> LocaleStore::create(context, prefix)
+    };
+    animations = optAnimations match {
+    | Some(anim) -> anim
+    | None() -> AnimationStore::create(context, prefix)
     };
     elementsHdl = buildElementTree(
       context,
@@ -916,6 +974,7 @@ class Pipeline private (
       statesHdl,
       fonts,
       locale,
+      animations,
       elementsHdl,
       elementThemesHdl,
       stylesHdl,
@@ -1021,6 +1080,29 @@ class Pipeline private (
 
   fun hovered(context: readonly SKStore.Context): ?ElementId {
     this.hoveredHdl.unsafeGet(context, SKStore.UnitID::singleton).value
+  }
+
+  // ---- Animations ----
+
+  // O(1) check whether any animation is currently running or a watched
+  // implicit transition has a pending target change.
+  fun hasActiveAnimations(context: readonly SKStore.Context): Bool {
+    this.animations.hasActiveAnimations(context)
+  }
+
+  // Advances all running animations to `nowMs`, commits in a single
+  // `context.update()`, and runs post-commit `onComplete` callbacks.
+  // Returns true if any animated value or state changed.
+  fun tickAnimations(context: mutable SKStore.Context, nowMs: Float): Bool {
+    this.animations.tick(context, nowMs)
+  }
+
+  fun setReducedMotion(context: mutable SKStore.Context, enabled: Bool): void {
+    this.animations.setReducedMotion(context, enabled)
+  }
+
+  fun isReducedMotion(context: readonly SKStore.Context): Bool {
+    this.animations.unsafeIsReducedMotion(context)
   }
 
   // Hit tests the committed geometry (including active rounded clips) and
@@ -1307,6 +1389,30 @@ class Pipeline private (
       }
     };
 
+    mapEventToLocal = (optGeom: ?ElementGeometry, ev: Event) -> {
+      optGeom match {
+      | Some(g) if (!g.transform.isIdentity()) ->
+        g.transform.tryInvert() match {
+        | Some(inv) ->
+          ev match {
+          | e @ PointerMove _ -> e with {position => inv.mapPoint(e.position)}
+          | e @ PointerDown _ -> e with {position => inv.mapPoint(e.position)}
+          | e @ PointerUp _ -> e with {position => inv.mapPoint(e.position)}
+          | e @ PointerWheel _ -> e with {position => inv.mapPoint(e.position)}
+          | e @ ContextMenuEvent _ ->
+            e with {position => inv.mapPoint(e.position)}
+          | e @ DragStartEvent _ ->
+            e with {position => inv.mapPoint(e.position)}
+          | e @ DragOverEvent _ -> e with {position => inv.mapPoint(e.position)}
+          | e @ DropEvent _ -> e with {position => inv.mapPoint(e.position)}
+          | _ -> ev
+          }
+        | None() -> ev
+        }
+      | _ -> ev
+      }
+    };
+
     runRoute = (route: Array<ElementId>, ev: Event) -> {
       for (tid in route) {
         this.elementsHdl.unsafeMaybeGet(context, tid) match {
@@ -1326,7 +1432,8 @@ class Pipeline private (
             }
           };
           st = readState(tid, el.node);
-          red = reduceElement(context, el, rect, optContentSize, st, ev);
+          localEv = mapEventToLocal(optGeom, ev);
+          red = reduceElement(context, el, rect, optContentSize, st, localEv);
           if (red.state != st) {
             pendingStates.set(tid, red.state)
           };
@@ -1631,6 +1738,10 @@ class Pipeline private (
         | None() -> Array[]
         }
       | SemanticsEvent{target} -> Array[target]
+      | FrameTick{timeMs} ->
+        (_, animCbs) = this.animations.advance(context, timeMs.toFloat());
+        for (cb in animCbs) postNotify.push(cb);
+        continue
       | TimerEvent _ ->
         curFocus match {
         | Some(fid) -> Array[fid]
@@ -1679,6 +1790,11 @@ class Pipeline private (
     for (fn in postNotify) {
       fn(context)
     };
+    // Sync implicit transition watchers so prop changes committed by events
+    // or Notify callbacks start/retarget animations immediately.
+    if (this.animations.syncWatchers(context)) {
+      context.update()
+    };
     hostEffects.toArray()
   }
 
@@ -1693,7 +1809,16 @@ class Pipeline private (
       depth = pair.i1;
       this.geometryHdl.unsafeMaybeGet(context, depth.id).each(g -> {
         if (g.isVisible()) {
-          result.push(VisibleSlot(depth.id, g.offset, depth, g.optClip))
+          result.push(
+            VisibleSlot(
+              depth.id,
+              g.offset,
+              depth,
+              g.optClip,
+              g.opacity,
+              g.transform,
+            ),
+          )
         }
       })
     };
@@ -1724,6 +1849,8 @@ class Pipeline private (
               depth,
               d.translate(g.offset),
               g.optClip,
+              g.opacity,
+              g.transform,
             ),
           )
         }

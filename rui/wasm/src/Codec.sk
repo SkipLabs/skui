@@ -248,6 +248,28 @@ fun decodeFontSpec(v: JSON.Value): ?RUi.FontSpec {
   }
 }
 
+fun decodeAlignment(v: JSON.Value): RUi.Alignment {
+  v match {
+  | JSON.String(s) ->
+    s match {
+    | "top-left" | "topLeft" -> RUi.Alignment::topLeft
+    | "top-center" | "topCenter" -> RUi.Alignment::topCenter
+    | "top-right" | "topRight" -> RUi.Alignment::topRight
+    | "center-left" | "centerLeft" -> RUi.Alignment::centerLeft
+    | "center-right" | "centerRight" -> RUi.Alignment::centerRight
+    | "bottom-left" | "bottomLeft" -> RUi.Alignment::bottomLeft
+    | "bottom-center" | "bottomCenter" -> RUi.Alignment::bottomCenter
+    | "bottom-right" | "bottomRight" -> RUi.Alignment::bottomRight
+    | _ -> RUi.Alignment::center
+    }
+  | o @ JSON.Object _ ->
+    x = objGet(o, "x").map(a -> jsonAsFloat(a, 0.0)).default(0.0);
+    y = objGet(o, "y").map(a -> jsonAsFloat(a, 0.0)).default(0.0);
+    RUi.Alignment(x, y)
+  | _ -> RUi.Alignment::center
+  }
+}
+
 fun decodeMainAlign(v: JSON.Value): RUi.MainAxisAlignment {
   v match {
   | JSON.String("end")
@@ -1202,6 +1224,84 @@ fun decodeNode(
           dctx,
           objGet(fields, "child"),
           `${scopeHint}/clip`,
+        ),
+      }
+
+    | "opacity" ->
+      RUi.Opacity{
+        key,
+        parentData,
+        opacity => decodeValue(dctx, objGet(fields, "opacity"), 1.0, x ~>
+          jsonAsFloat(x, 1.0)
+        ),
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/op`,
+        ),
+      }
+
+    | "transform" ->
+      decodeXf = (v: JSON.Value) ~> {
+        v match {
+        | xobj @ JSON.Object _ ->
+          tx = objGet(xobj, "translateX")
+            .map(x -> jsonAsFloat(x, 0.0))
+            .default(0.0);
+          ty = objGet(xobj, "translateY")
+            .map(x -> jsonAsFloat(x, 0.0))
+            .default(0.0);
+          uniScale = objGet(xobj, "scale").map(x -> jsonAsFloat(x, 1.0));
+          sx = objGet(xobj, "scaleX")
+            .map(x -> jsonAsFloat(x, 1.0))
+            .default(uniScale.default(1.0));
+          sy = objGet(xobj, "scaleY")
+            .map(x -> jsonAsFloat(x, 1.0))
+            .default(uniScale.default(1.0));
+          rotRad = objGet(xobj, "rotateRad")
+            .map(x -> jsonAsFloat(x, 0.0))
+            .default(
+              objGet(xobj, "rotateDeg")
+                .map(x -> Math.toRad(jsonAsFloat(x, 0.0)))
+                .default(0.0),
+            );
+          kx = objGet(xobj, "skewX").map(x -> jsonAsFloat(x, 0.0)).default(0.0);
+          ky = objGet(xobj, "skewY").map(x -> jsonAsFloat(x, 0.0)).default(0.0);
+          xf = RUi.Transform2D::fromTranslate(tx, ty);
+          if (rotRad != 0.0) {
+            !xf = xf.concat(RUi.Transform2D::fromRotation(rotRad))
+          };
+          if (kx != 0.0 || ky != 0.0) {
+            !xf = xf.concat(RUi.Transform2D::fromSkew(kx, ky))
+          };
+          if (sx != 1.0 || sy != 1.0) {
+            !xf = xf.concat(
+              RUi.Transform2D::fromRow(sx, 0.0, 0.0, sy, 0.0, 0.0),
+            )
+          };
+          xf
+        | _ -> RUi.Transform2D::identity
+        }
+      };
+      RUi.Transform{
+        key,
+        parentData,
+        transform => decodeValue(
+          dctx,
+          objGet(fields, "transform"),
+          RUi.Transform2D::identity,
+          decodeXf,
+        ),
+        origin => decodeValue(
+          dctx,
+          objGet(fields, "origin"),
+          RUi.Alignment::center,
+          decodeAlignment,
+        ),
+        child => decodeChildNode(
+          dctx,
+          objGet(fields, "child"),
+          `${scopeHint}/xf`,
         ),
       }
 

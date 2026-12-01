@@ -38,15 +38,31 @@ fun demoSlots(
 }
 
 fun refreshSlots(context: mutable SKStore.Context, state: DemoState): void {
-  slots = state.pipeline.visibleSlots(context).map(s ->
+  slots = state.pipeline.visibleSlots(context).map(s -> {
+    optXf = if (s.transform.isIdentity()) {
+      None()
+    } else {
+      Some(
+        GLRender.AffineTransform(
+          s.transform.scaleX,
+          s.transform.skewX,
+          s.transform.skewY,
+          s.transform.scaleY,
+          s.transform.translateX,
+          s.transform.translateY,
+        ),
+      )
+    };
     GLRender.RenderSlot(
       s.id,
       s.offset,
       s.depth.order,
       s.depth.z,
       s.optClip.map(c -> GLRender.Clip(c.rect, c.radius)),
+      s.opacity,
+      optXf,
     )
-  );
+  });
   context.setGlobal(demoSlotsGlobal, DemoSlots(slots))
 }
 
@@ -55,6 +71,7 @@ const demoList: Int = 1;
 const demoSurfaces: Int = 2;
 const demoControls: Int = 3;
 const demoEditor: Int = 4;
+const demoAnimations: Int = 5;
 
 fun main(): void {
   command = Cli.Command("ruidemo")
@@ -98,6 +115,11 @@ fun main(): void {
         "Live CodeEditor + MarkdownView split, tabs with discriminants, folding & annotations",
       ),
     )
+    .subcommand(
+      Cli.Command("animations").about(
+        "Spring/Bezier/Steps easings, Keyframes, OKLab transitions, GPU Opacity & Transform",
+      ),
+    )
     .help();
   args = command.parseArgs();
   w = args.getInt("width");
@@ -108,10 +130,12 @@ fun main(): void {
   | Some("surfaces") -> run(demoSurfaces, w, h, "RUi — Lit Surfaces")
   | Some("controls") -> run(demoControls, w, h, "RUi — Controls")
   | Some("editor") -> run(demoEditor, w, h, "RUi — CodeEditor & Markdown")
+  | Some("animations") -> run(demoAnimations, w, h, "RUi — Animations")
   | _ -> print_string(Cli.usage(args.cmd, true))
   }
 }
 
+@may_alloc
 @cpp_extern("SKIP_RUiDemo_run")
 @may_alloc
 native fun run(demoId: Int, width: Int, height: Int, title: String): void;
@@ -1507,6 +1531,375 @@ fun buildEditorDemo(
   )
 }
 
+fun buildAnimationsDemo(
+  context: mutable SKStore.Context,
+  width: Int,
+  height: Int,
+): RUi.Pipeline {
+  anims = RUi.AnimationStore::create(context, "animdemo");
+  toggled = RUi.Prop::create(context, "animdemo-toggled", false);
+  reduced = RUi.Prop::create(context, "animdemo-reduced", false);
+  clicks = RUi.Prop::create(context, "animdemo-clicks", 0);
+  statusProp = clicks.map(context, "animdemo-status", n ~>
+    `Animated button clicked ${n} time(s) — hit-testing follows GPU Transform2D!`
+  );
+
+  // 1. Mid-flight retargetable Spring Transform + EaseInOut Opacity.
+  springXf = RUi.AnimatedProp::create(
+    context,
+    anims,
+    "spring-card",
+    RUi.Transform2D::identity,
+    RUi.lerpTransform2D,
+    RUi.AnimationSpec{
+      durationMs => 650.0,
+      easing => RUi.SpringEasing(200.0, 12.0, 1.0),
+    },
+  );
+  fadeOp = RUi.AnimatedProp::create(
+    context,
+    anims,
+    "fade-card",
+    1.0,
+    RUi.lerpFloat,
+    RUi.AnimationSpec{durationMs => 400.0, easing => RUi.EaseInOut()},
+  );
+
+  // 2. Implicit OKLab color transition watching a source Prop.
+  accentTarget = RUi.Prop::create(
+    context,
+    "animdemo-color-target",
+    .Color::rgbaInt(37, 99, 235),
+  );
+  smoothAccent = anims.transitionProp(
+    context,
+    "oklab-accent",
+    accentTarget,
+    RUi.lerpColorOklab,
+    RUi.AnimationSpec{durationMs => 500.0, easing => RUi.EaseInOut()},
+  );
+
+  // 3. Infinite looping Keyframe animations (breathing pulse & smooth rotation).
+  pulseKf = RUi.KeyframeProp::create(
+    context,
+    anims,
+    "pulse-op",
+    RUi.KeyframeTrack(
+      Array[
+        RUi.KeyframeStop(0.0, 0.35),
+        RUi.KeyframeStop(0.5, 1.0),
+        RUi.KeyframeStop(1.0, 0.35),
+      ],
+      RUi.lerpFloat,
+    ),
+    RUi.AnimationSpec{
+      durationMs => 1600.0,
+      easing => RUi.EaseInOut(),
+      iterations => -1.0,
+    },
+  );
+  spinKf = RUi.KeyframeProp::create(
+    context,
+    anims,
+    "spin-xf",
+    RUi.KeyframeTrack(
+      Array[
+        RUi.KeyframeStop(0.0, RUi.Transform2D::fromRotation(0.0)),
+        RUi.KeyframeStop(0.25, RUi.Transform2D::fromRotation(Math.PI * 0.5)),
+        RUi.KeyframeStop(0.5, RUi.Transform2D::fromRotation(Math.PI)),
+        RUi.KeyframeStop(0.75, RUi.Transform2D::fromRotation(Math.PI * 1.5)),
+        RUi.KeyframeStop(1.0, RUi.Transform2D::fromRotation(Math.PI * 2.0)),
+      ],
+      RUi.lerpTransform2D,
+    ),
+    RUi.AnimationSpec{
+      durationMs => 3000.0,
+      easing => RUi.LinearEasing(),
+      iterations => -1.0,
+    },
+  );
+
+  root = RUi.Stack{
+    key => Some("ad-root"),
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Shape{
+            key => Some("ad-bg"),
+            color => RUi.Const(.Color::rgbaInt(241, 245, 249)),
+          },
+          RUi.Padding{
+            key => Some("ad-pad"),
+            insets => RUi.Const(Geometry.Insets::all(24.0)),
+            child => RUi.Const(
+              RUi.Flex{
+                key => Some("ad-col"),
+                direction => RUi.Const(Ui.VerticalAxis()),
+                crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+                gap => RUi.Const(20.0),
+                items => RUi.Const(
+                  RUi.NodeList::fromArray(
+                    Array[
+                      RUi.Text{
+                        key => Some("ad-title"),
+                        text => RUi.Const(
+                          "RUi GPU Compositor & Animation Engine",
+                        ),
+                        font => RUi.Const(
+                          Some(
+                            RUi.FontSpec{
+                              family => "bold",
+                              size => 20.0,
+                              msdfSize => 32.0,
+                            },
+                          ),
+                        ),
+                      },
+                      RUi.Flex{
+                        key => Some("ad-controls"),
+                        direction => RUi.Const(Ui.HorizontalAxis()),
+                        crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+                        gap => RUi.Const(14.0),
+                        items => RUi.Const(
+                          RUi.NodeList::fromArray(
+                            Array[
+                              RUi.Button{
+                                key => Some("ad-trigger"),
+                                text => RUi.Const("Animate Spring & OKLab"),
+                                kind => RUi.Const(RUi.PrimaryButton()),
+                                mode => RUi.Const(RUi.RaisedButtonMode()),
+                                onPress => Some(ctx ~> {
+                                  next = !toggled.unsafeGet(ctx);
+                                  toggled.set(ctx, next);
+                                  targetXf = if (next) {
+                                    RUi.Transform2D::fromTranslate(220.0, 24.0)
+                                      .concat(
+                                        RUi.Transform2D::fromRotation(
+                                          Math.toRad(8.0),
+                                        ),
+                                      )
+                                      .scale(1.12, 1.12)
+                                  } else {
+                                    RUi.Transform2D::identity
+                                  };
+                                  springXf.animateTo(ctx, targetXf);
+                                  fadeOp.animateTo(
+                                    ctx,
+                                    if (next) 0.55 else 1.0,
+                                  );
+                                  accentTarget.set(
+                                    ctx,
+                                    if (next) {
+                                      .Color::rgbaInt(236, 72, 153)
+                                    } else {
+                                      .Color::rgbaInt(37, 99, 235)
+                                    },
+                                  );
+                                  ctx.update()
+                                }),
+                              },
+                              RUi.Toggle{
+                                key => Some("ad-reduced"),
+                                label => RUi.Const("Reduced Motion"),
+                                kind => RUi.Const(RUi.SwitchToggle()),
+                                checked => RUi.Bound(reduced),
+                                checkedProp => Some(reduced),
+                                onChange => Some((ctx, v) ~> {
+                                  anims.setReducedMotion(ctx, v);
+                                  ctx.update()
+                                }),
+                              },
+                            ],
+                          ),
+                        ),
+                      },
+                      RUi.Text{
+                        key => Some("ad-status"),
+                        text => RUi.Bound(statusProp),
+                      },
+                      RUi.Flex{
+                        key => Some("ad-stage"),
+                        direction => RUi.Const(Ui.HorizontalAxis()),
+                        crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+                        gap => RUi.Const(36.0),
+                        items => RUi.Const(
+                          RUi.NodeList::fromArray(
+                            Array[
+                              RUi.Opacity{
+                                key => Some("ad-op-card"),
+                                opacity => RUi.Bound(fadeOp.prop()),
+                                child => RUi.Const(
+                                  RUi.Transform{
+                                    key => Some("ad-xf-card"),
+                                    transform => RUi.Bound(springXf.prop()),
+                                    origin => RUi.Const(RUi.Alignment::center),
+                                    child => RUi.Const(
+                                      RUi.Decorated{
+                                        key => Some("ad-card-dec"),
+                                        decoration => RUi.Bound(
+                                          smoothAccent.map(
+                                            context,
+                                            "ad-card-dec-map",
+                                            col ~>
+                                              (RUi.NestedDec(
+                                                Array[
+                                                  RUi.ShadowDec{
+                                                    color => .Color::rgbaInt(
+                                                      15,
+                                                      23,
+                                                      42,
+                                                      60,
+                                                    ),
+                                                    offset => Geometry.Offset(
+                                                      0.0,
+                                                      8.0,
+                                                    ),
+                                                    blurRadius => 12.0,
+                                                    optCornerRadius => Some(
+                                                      RUi.Px(12.0),
+                                                    ),
+                                                  },
+                                                  RUi.BackgroundDec{
+                                                    color => col,
+                                                    optRadius => Some(
+                                                      RUi.Px(12.0),
+                                                    ),
+                                                  },
+                                                  RUi.PaddingDec(
+                                                    Geometry.Insets::all(18.0),
+                                                  ),
+                                                ],
+                                              ) : RUi.Decoration)
+                                            ,
+                                          ),
+                                        ),
+                                        child => RUi.Const(
+                                          RUi.Flex{
+                                            key => Some("ad-card-inner"),
+                                            direction => RUi.Const(
+                                              Ui.VerticalAxis(),
+                                            ),
+                                            crossAxisAlignment => RUi.Const(
+                                              RUi.CrossCenter(),
+                                            ),
+                                            gap => RUi.Const(10.0),
+                                            items => RUi.Const(
+                                              RUi.NodeList::fromArray(
+                                                Array[
+                                                  RUi.Text{
+                                                    key => Some("ad-card-lbl"),
+                                                    text => RUi.Const(
+                                                      "Spring + OKLab Card",
+                                                    ),
+                                                    color => RUi.Const(
+                                                      Some(Colors.white()),
+                                                    ),
+                                                  },
+                                                  RUi.Button{
+                                                    key => Some("ad-card-btn"),
+                                                    text => RUi.Const(
+                                                      "Click Me!",
+                                                    ),
+                                                    onPress => Some(ctx ~> {
+                                                      clicks.set(
+                                                        ctx,
+                                                        clicks.unsafeGet(ctx) +
+                                                          1,
+                                                      );
+                                                      ctx.update()
+                                                    }),
+                                                  },
+                                                ],
+                                              ),
+                                            ),
+                                          },
+                                        ),
+                                      },
+                                    ),
+                                  },
+                                ),
+                              },
+                              RUi.Opacity{
+                                key => Some("ad-pulse"),
+                                opacity => RUi.Bound(pulseKf.prop()),
+                                child => RUi.Const(
+                                  RUi.Transform{
+                                    key => Some("ad-spin"),
+                                    transform => RUi.Bound(spinKf.prop()),
+                                    origin => RUi.Const(RUi.Alignment::center),
+                                    child => RUi.Const(
+                                      RUi.Constrained{
+                                        key => Some("ad-badge-box"),
+                                        constraints => RUi.Const(
+                                          RUi.BoxConstraints::tight(64.0, 64.0),
+                                        ),
+                                        child => RUi.Const(
+                                          RUi.Decorated{
+                                            key => Some("ad-badge-dec"),
+                                            decoration => RUi.Const(
+                                              RUi.BackgroundDec{
+                                                color => .Color::rgbaInt(
+                                                  16,
+                                                  185,
+                                                  129,
+                                                ),
+                                                optRadius => Some(RUi.Px(14.0)),
+                                              },
+                                            ),
+                                            child => RUi.Const(
+                                              RUi.Align{
+                                                key => Some("ad-badge-al"),
+                                                alignment => RUi.Const(
+                                                  RUi.Alignment::center,
+                                                ),
+                                                child => RUi.Const(
+                                                  RUi.Text{
+                                                    key => Some("ad-badge-txt"),
+                                                    text => RUi.Const("KF"),
+                                                    color => RUi.Const(
+                                                      Some(Colors.white()),
+                                                    ),
+                                                  },
+                                                ),
+                                              },
+                                            ),
+                                          },
+                                        ),
+                                      },
+                                    ),
+                                  },
+                                ),
+                              },
+                            ],
+                          ),
+                        ),
+                      },
+                    ],
+                  ),
+                ),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+
+  fonts = makeFonts(context, "animdemo");
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+    makeSupport(),
+    "animdemo",
+    Some(lightTheme()),
+    Some(fonts),
+    None(),
+    Some(anims),
+  )
+}
+
 // The host creates and destroys the obstack around each of these calls.
 @cpp_export("SKIP_RUiDemo_init")
 fun initApp(demoId: Int, width: Int, height: Int): void {
@@ -1520,6 +1913,8 @@ fun initApp(demoId: Int, width: Int, height: Int): void {
       buildControlsDemo(context, width, height)
     } else if (demoId == demoEditor) {
       buildEditorDemo(context, width, height)
+    } else if (demoId == demoAnimations) {
+      buildAnimationsDemo(context, width, height)
     } else {
       buildShowcase(context, width, height)
     };
@@ -1544,6 +1939,7 @@ fun renderFrame(
   height: Int,
   ratio: UInt32,
   frames: UInt32,
+  nowMs: Float,
 ): void {
   fRatio = ratio.toFloat() / 100.0;
   ctx = GL.Ctx(cid);
@@ -1557,6 +1953,18 @@ fun renderFrame(
     SKStore.Context::withoutGc(context ~> {
       _ = demoState(context).renderer.ensureContext(context, ctx);
       context.update()
+    });
+    !current = SKStore.gUnsafeContextsGet()
+  };
+
+  // Advance active animations cleanly outside the reactive graph (0 work when idle).
+  if (demoState(current.main).pipeline.hasActiveAnimations(current.main)) {
+    SKStore.gUnsafeFree(current);
+    SKStore.Context::withoutGc(context ~> {
+      st = demoState(context);
+      if (st.pipeline.tickAnimations(context, nowMs)) {
+        refreshSlots(context, st)
+      }
     });
     !current = SKStore.gUnsafeContextsGet()
   };

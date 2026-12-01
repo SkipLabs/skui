@@ -42,6 +42,10 @@ struct State {
   GLfloat clipRect[4];
   GLfloat clipRadius;
   GLfloat depth;
+  GLfloat opacity = 1.0f;
+  bool xformEnabled = false;
+  GLfloat xform0[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+  GLfloat xform1[2] = {0.0f, 0.0f};
 };
 
 const GLchar *uniforms[] = {
@@ -571,6 +575,52 @@ void SKIP_GL_applyDrawState(uint32_t clipRectLoc, uint32_t clipRadiusLoc,
   loc = (GLint)depthLoc;
   if (loc >= 0) {
     glUniform1f(loc, gState.depth);
+  }
+}
+
+void SKIP_GL_setOpacity(double opacity, uint32_t) {
+  gState.opacity = (GLfloat)opacity;
+}
+
+void SKIP_GL_setTransform(double scaleX, double skewX, double skewY,
+                          double scaleY, double translateX, double translateY,
+                          bool enabled, uint32_t) {
+  gState.xformEnabled = enabled;
+  gState.xform0[0] = (GLfloat)scaleX;
+  gState.xform0[1] = (GLfloat)skewX;
+  gState.xform0[2] = (GLfloat)skewY;
+  gState.xform0[3] = (GLfloat)scaleY;
+  gState.xform1[0] = (GLfloat)translateX;
+  gState.xform1[1] = (GLfloat)translateY;
+}
+
+void SKIP_GL_applyEffectState(uint32_t opacityLoc, uint32_t xformEnabledLoc,
+                              uint32_t xform0Loc, uint32_t xform1Loc,
+                              uint32_t viewportLoc, uint32_t) {
+  GLint loc;
+  loc = (GLint)opacityLoc;
+  if (loc >= 0) {
+    glUniform1f(loc, gState.opacity);
+  }
+  loc = (GLint)xformEnabledLoc;
+  if (loc >= 0) {
+    glUniform1f(loc, gState.xformEnabled ? 1.0f : 0.0f);
+  }
+  if (gState.xformEnabled) {
+    loc = (GLint)xform0Loc;
+    if (loc >= 0) {
+      glUniform4f(loc, gState.xform0[0], gState.xform0[1], gState.xform0[2],
+                  gState.xform0[3]);
+    }
+    loc = (GLint)xform1Loc;
+    if (loc >= 0) {
+      glUniform2f(loc, gState.xform1[0], gState.xform1[1]);
+    }
+    loc = (GLint)viewportLoc;
+    if (loc >= 0) {
+      glUniform2f(loc, (GLfloat)gState.viewport.width,
+                  (GLfloat)gState.viewport.height);
+    }
   }
 }
 

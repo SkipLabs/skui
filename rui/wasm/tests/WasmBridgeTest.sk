@@ -373,4 +373,53 @@ fun codecCompositeWidgetsTabsDropdownTreeTableEditorAndMarkdown(): void {
   T.expectTrue(hasSemanticsLabel(sem3, "Maintainer"))
 }
 
+@test
+fun wasmOpacityTransformAndAnimations(): void {
+  rootJson = JSON.decode(
+    `{
+      "type": "opacity",
+      "fields": {
+        "key": "op",
+        "opacity": 0.5,
+        "child": {
+          "type": "transform",
+          "fields": {
+            "key": "xf",
+            "transform": {"translateX": 40, "translateY": 20, "scale": 1.2},
+            "child": {
+              "type": "constrained",
+              "fields": {
+                "key": "box",
+                "width": 100,
+                "height": 40,
+                "child": {
+                  "type": "shape",
+                  "fields": {"key": "sh", "color": "#2563eb"}
+                }
+              }
+            }
+          }
+        }
+      }
+    }`,
+  );
+  app = RUiWasm.WasmApp::create(
+    rootJson,
+    400,
+    300,
+    (_ctx, _fonts) ~> void,
+    makeTestSupport(),
+    "anim-wasm-test",
+  );
+  T.expectFalse(app.hasActiveAnimations());
+  slots = app.pipeline.visibleSlots(app.context);
+  T.expectTrue(!slots.isEmpty());
+  // Check propagated opacity & non-identity transform on leaf slot.
+  leafSlots = slots.filter(s -> s.opacity < 0.6 && !s.transform.isIdentity());
+  T.expectTrue(!leafSlots.isEmpty());
+
+  !app = app.setReducedMotion(true);
+  T.expectTrue(app.pipeline.isReducedMotion(app.context))
+}
+
 module end;
