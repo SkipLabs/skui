@@ -20,6 +20,8 @@ value class SourceLoc(
 base class DiagnosticCode uses Hashable, Equality, Show {
   children =
   | ForbiddenImportant()
+  | ForbiddenZIndex()
+  | ForbiddenLayoutProperty()
   | UnsupportedSelector()
   | DuplicatePropertyInRule()
   | PropertyConflict()
@@ -31,6 +33,8 @@ base class DiagnosticCode uses Hashable, Equality, Show {
 
   fun toString(): String
   | ForbiddenImportant() -> "FORBIDDEN_IMPORTANT"
+  | ForbiddenZIndex() -> "FORBIDDEN_Z_INDEX"
+  | ForbiddenLayoutProperty() -> "FORBIDDEN_LAYOUT_PROPERTY"
   | UnsupportedSelector() -> "UNSUPPORTED_SELECTOR"
   | DuplicatePropertyInRule() -> "DUPLICATE_PROPERTY_IN_RULE"
   | PropertyConflict() -> "PROPERTY_CONFLICT"
@@ -192,35 +196,21 @@ base class CssPlane uses Hashable, Equality, Show {
   | PaintPlane() -> "paint"
 }
 
-// Strongly-typed atomic CSS properties (shorthands are desugared at parse time).
+// Strongly-typed atomic CSS style properties (shorthands desugared at parse
+// time). Structural layout (`display`, `flex-*`, `grid-*`, `width`/`height`,
+// `margin`, `gap`, `position`, `overflow`) and arbitrary `z-index` are
+// intentionally excluded: layout belongs to structural UI containers and
+// stacking belongs to explicit `Stack` / semantic `Layer`.
 base class CssProperty uses Hashable, Orderable, Show {
   children =
-  // Custom token `--foo`
+  // Custom token `--foo` (can also carry spacing/sizing tokens consumed by layout!)
   | CustomToken(name: String)
 
-  // ---- Layout Plane ----
-  | PropDisplay()
-  | PropDirection()
-  | PropMainAlign()
-  | PropCrossAlign()
-  | PropWrap()
-  | PropFlex()
-  | PropWidth()
-  | PropHeight()
-  | PropMinWidth()
-  | PropMaxWidth()
-  | PropMinHeight()
-  | PropMaxHeight()
+  // ---- Skin Metric Plane (internal content insets & typography metrics) ----
   | PropPaddingTop()
   | PropPaddingRight()
   | PropPaddingBottom()
   | PropPaddingLeft()
-  | PropMarginTop()
-  | PropMarginRight()
-  | PropMarginBottom()
-  | PropMarginLeft()
-  | PropRowGap()
-  | PropColumnGap()
   | PropBorderTopWidth()
   | PropBorderRightWidth()
   | PropBorderBottomWidth()
@@ -230,9 +220,8 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropFontWeight()
   | PropLineHeight()
   | PropTextAlign()
-  | PropOverflow()
 
-  // ---- Paint Plane ----
+  // ---- Paint Plane (pure visual appearance; zero relayout) ----
   | PropColor()
   | PropBackgroundColor()
   | PropBorderTopColor()
@@ -247,34 +236,15 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropBoxShadow()
   | PropCursor()
   | PropTextDecoration()
-  | PropZIndex()
   | PropTransition()
 
   fun plane(): CssPlane {
     this match {
     | CustomToken _ -> TokenPlane()
-    | PropDisplay()
-    | PropDirection()
-    | PropMainAlign()
-    | PropCrossAlign()
-    | PropWrap()
-    | PropFlex()
-    | PropWidth()
-    | PropHeight()
-    | PropMinWidth()
-    | PropMaxWidth()
-    | PropMinHeight()
-    | PropMaxHeight()
     | PropPaddingTop()
     | PropPaddingRight()
     | PropPaddingBottom()
     | PropPaddingLeft()
-    | PropMarginTop()
-    | PropMarginRight()
-    | PropMarginBottom()
-    | PropMarginLeft()
-    | PropRowGap()
-    | PropColumnGap()
     | PropBorderTopWidth()
     | PropBorderRightWidth()
     | PropBorderBottomWidth()
@@ -283,8 +253,7 @@ base class CssProperty uses Hashable, Orderable, Show {
     | PropFontSize()
     | PropFontWeight()
     | PropLineHeight()
-    | PropTextAlign()
-    | PropOverflow() ->
+    | PropTextAlign() ->
       LayoutPlane()
     | PropColor()
     | PropBackgroundColor()
@@ -300,7 +269,6 @@ base class CssProperty uses Hashable, Orderable, Show {
     | PropBoxShadow()
     | PropCursor()
     | PropTextDecoration()
-    | PropZIndex()
     | PropTransition() ->
       PaintPlane()
     }
@@ -356,28 +324,10 @@ base class CssProperty uses Hashable, Orderable, Show {
 
   fun cssName(): String
   | CustomToken(n) -> n
-  | PropDisplay() -> "display"
-  | PropDirection() -> "flex-direction"
-  | PropMainAlign() -> "justify-content"
-  | PropCrossAlign() -> "align-items"
-  | PropWrap() -> "flex-wrap"
-  | PropFlex() -> "flex-grow"
-  | PropWidth() -> "width"
-  | PropHeight() -> "height"
-  | PropMinWidth() -> "min-width"
-  | PropMaxWidth() -> "max-width"
-  | PropMinHeight() -> "min-height"
-  | PropMaxHeight() -> "max-height"
   | PropPaddingTop() -> "padding-top"
   | PropPaddingRight() -> "padding-right"
   | PropPaddingBottom() -> "padding-bottom"
   | PropPaddingLeft() -> "padding-left"
-  | PropMarginTop() -> "margin-top"
-  | PropMarginRight() -> "margin-right"
-  | PropMarginBottom() -> "margin-bottom"
-  | PropMarginLeft() -> "margin-left"
-  | PropRowGap() -> "row-gap"
-  | PropColumnGap() -> "column-gap"
   | PropBorderTopWidth() -> "border-top-width"
   | PropBorderRightWidth() -> "border-right-width"
   | PropBorderBottomWidth() -> "border-bottom-width"
@@ -387,7 +337,6 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropFontWeight() -> "font-weight"
   | PropLineHeight() -> "line-height"
   | PropTextAlign() -> "text-align"
-  | PropOverflow() -> "overflow"
   | PropColor() -> "color"
   | PropBackgroundColor() -> "background-color"
   | PropBorderTopColor() -> "border-top-color"
@@ -402,11 +351,28 @@ base class CssProperty uses Hashable, Orderable, Show {
   | PropBoxShadow() -> "box-shadow"
   | PropCursor() -> "cursor"
   | PropTextDecoration() -> "text-decoration"
-  | PropZIndex() -> "z-index"
   | PropTransition() -> "transition"
 
   fun toString(): String {
     this.cssName()
+  }
+
+  // Returns true for structural layout/placement CSS properties intentionally
+  // excluded from RCss (to enforce strict Style vs Layout separation).
+  static fun isForbiddenLayoutProperty(name: String): Bool {
+    n = name.trim().lowercase();
+    n match {
+    | "display" | "position" | "top" | "right" | "bottom" | "left" | "inset"
+    | "float" | "clear" | "margin" | "margin-top" | "margin-right"
+    | "margin-bottom" | "margin-left" | "width" | "height" | "min-width"
+    | "max-width" | "min-height" | "max-height" | "flex" | "flex-direction"
+    | "flex-wrap" | "flex-grow" | "flex-shrink" | "flex-basis"
+    | "justify-content" | "align-items" | "align-self" | "align-content" | "gap"
+    | "row-gap" | "column-gap" | "overflow" | "overflow-x" | "overflow-y"
+    | "box-sizing" | "order" ->
+      true
+    | _ -> n == "grid" || n.startsWith("grid-")
+    }
   }
 
   static fun parseAtomic(name: String): ?CssProperty {
@@ -414,28 +380,10 @@ base class CssProperty uses Hashable, Orderable, Show {
       return Some(CustomToken(name))
     };
     name.lowercase() match {
-    | "display" -> Some(PropDisplay())
-    | "flex-direction" -> Some(PropDirection())
-    | "justify-content" -> Some(PropMainAlign())
-    | "align-items" -> Some(PropCrossAlign())
-    | "flex-wrap" -> Some(PropWrap())
-    | "flex-grow" | "flex" -> Some(PropFlex())
-    | "width" -> Some(PropWidth())
-    | "height" -> Some(PropHeight())
-    | "min-width" -> Some(PropMinWidth())
-    | "max-width" -> Some(PropMaxWidth())
-    | "min-height" -> Some(PropMinHeight())
-    | "max-height" -> Some(PropMaxHeight())
     | "padding-top" -> Some(PropPaddingTop())
     | "padding-right" -> Some(PropPaddingRight())
     | "padding-bottom" -> Some(PropPaddingBottom())
     | "padding-left" -> Some(PropPaddingLeft())
-    | "margin-top" -> Some(PropMarginTop())
-    | "margin-right" -> Some(PropMarginRight())
-    | "margin-bottom" -> Some(PropMarginBottom())
-    | "margin-left" -> Some(PropMarginLeft())
-    | "row-gap" -> Some(PropRowGap())
-    | "column-gap" -> Some(PropColumnGap())
     | "border-top-width" -> Some(PropBorderTopWidth())
     | "border-right-width" -> Some(PropBorderRightWidth())
     | "border-bottom-width" -> Some(PropBorderBottomWidth())
@@ -445,7 +393,6 @@ base class CssProperty uses Hashable, Orderable, Show {
     | "font-weight" -> Some(PropFontWeight())
     | "line-height" -> Some(PropLineHeight())
     | "text-align" -> Some(PropTextAlign())
-    | "overflow" -> Some(PropOverflow())
     | "color" -> Some(PropColor())
     | "background-color" | "background" -> Some(PropBackgroundColor())
     | "border-top-color" -> Some(PropBorderTopColor())
@@ -460,7 +407,6 @@ base class CssProperty uses Hashable, Orderable, Show {
     | "box-shadow" -> Some(PropBoxShadow())
     | "cursor" -> Some(PropCursor())
     | "text-decoration" -> Some(PropTextDecoration())
-    | "z-index" -> Some(PropZIndex())
     | "transition" -> Some(PropTransition())
     | _ -> None()
     }

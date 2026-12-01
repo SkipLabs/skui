@@ -31,7 +31,26 @@ fun parserRejectsImportantCombinatorsIdsAndDuplicates(): void {
   r6 = RCss.parseStyleSheet(".box { padding: 8px 16px; padding-left: 24px; }");
   T.expectTrue(!r6.isOk());
   T.expectEq(r6.diagnostics[0].code, RCss.DuplicatePropertyInRule());
-  T.expectEq(r6.diagnostics[0].optProperty, Some("padding-left"))
+  T.expectEq(r6.diagnostics[0].optProperty, Some("padding-left"));
+
+  // 4. `z-index` is forbidden (use explicit `Stack` / semantic `Layer`).
+  r7 = RCss.parseStyleSheet(".modal { z-index: 9999; }");
+  T.expectTrue(!r7.isOk());
+  T.expectEq(r7.diagnostics[0].code, RCss.ForbiddenZIndex());
+
+  // 5. Structural layout/placement properties are forbidden in RCss stylesheets.
+  for (bad in Array[
+    ".a { display: flex; }",
+    ".a { width: 200px; }",
+    ".a { margin: 8px; }",
+    ".a { position: absolute; }",
+    ".a { gap: 12px; }",
+    ".a { grid-template-columns: 1fr 1fr; }",
+  ]) {
+    res = RCss.parseStyleSheet(bad);
+    T.expectTrue(!res.isOk());
+    T.expectEq(res.diagnostics[0].code, RCss.ForbiddenLayoutProperty())
+  }
 }
 
 @test
@@ -46,7 +65,6 @@ fun parserDesugarsShorthandsLayersQueriesAndTypedBuilder(): void {
     @layer component {
       button.primary[size="lg"] {
         padding: 8px 16px;
-        gap: 6px;
         border: 1px solid var(--accent);
         border-radius: 6px;
         background-color: var(--accent);
@@ -590,20 +608,21 @@ fun calcConstantFoldingVariablesMixedUnitsAndDiagnostics(): void {
     ctx,
     `
       .folded {
-        padding: calc(var(--unit) * 2 + 4px) calc((var(--unit) + 2px) * var(--cols));
-        width: calc(100% - var(--unit) * 4);
+        padding-top: calc(var(--unit) * 2 + 4px);
+        padding-left: calc((var(--unit) + 2px) * var(--cols));
+        padding-right: calc(100% - var(--unit) * 4);
       }
       .div-zero {
-        width: calc(100px / 0);
+        padding-top: calc(100px / 0);
       }
       .bad-mul {
-        width: calc(10px * 20px);
+        padding-top: calc(10px * 20px);
       }
       .bad-add {
-        width: calc(10px + 5);
+        padding-top: calc(10px + 5);
       }
       .bad-var {
-        width: calc(var(--bad-tok) + 4px);
+        padding-top: calc(var(--bad-tok) + 4px);
       }
     `,
     "calc.rcss",
@@ -627,7 +646,7 @@ fun calcConstantFoldingVariablesMixedUnitsAndDiagnostics(): void {
   // 2. Mixed-unit `calc(100% - var(--unit) * 4)` partially folds right operand
   //    to `32px`, leaving `ValCalc(100% - 32px)` which evaluates to `768px` at
   //    800px basis!
-  fL.get(RCss.PropWidth()) match {
+  fL.get(RCss.PropPaddingRight()) match {
   | Some(RCss.ValCalc(expr)) ->
     T.expectEq(expr.evaluatePx(800.0), Some(768.0));
     T.expectEq(expr.evaluatePx(400.0), Some(368.0))
@@ -646,7 +665,7 @@ fun calcConstantFoldingVariablesMixedUnitsAndDiagnostics(): void {
   fL2 = eng.unsafeLayoutStyle(ctx, "f");
   T.expectEq(fL2.get(RCss.PropPaddingTop()), Some(RCss.px(24.0)));
   T.expectEq(fL2.get(RCss.PropPaddingLeft()), Some(RCss.px(36.0)));
-  fL2.get(RCss.PropWidth()) match {
+  fL2.get(RCss.PropPaddingRight()) match {
   | Some(RCss.ValCalc(expr)) -> T.expectEq(expr.evaluatePx(800.0), Some(760.0))
   | other -> invariant_violation(`Expected ValCalc, got ${other}`)
   };
@@ -690,10 +709,11 @@ fun mathFunctionsEmRemResolutionAndTransitions(): void {
       }
       .card {
         font-size: 1.5em;
-        padding: 1em 2rem;
-        width: clamp(200px, 50%, 600px);
-        min-width: min(120px, var(--gap) * 8);
-        max-width: max(300px, 20rem);
+        padding-top: 1em;
+        padding-left: 2rem;
+        padding-right: clamp(20px, 10%, 60px);
+        padding-bottom: min(120px, var(--gap) * 8);
+        border-top-width: max(2px, 0.25rem);
         transition: background-color 200ms ease-out, opacity 0.15s linear 50ms;
       }
     `,
@@ -719,22 +739,22 @@ fun mathFunctionsEmRemResolutionAndTransitions(): void {
   // 2. `card` font-size = 1.5em * 20px (parent) = 30px;
   //    padding-top = 1em * 30px (own font-size) = 30px;
   //    padding-left = 2rem * 16px (root font-size) = 32px;
-  //    min-width = min(120px, 96px) -> folded to 96px;
-  //    max-width = max(300px, 320px) -> folded to 320px!
+  //    padding-bottom = min(120px, 96px) -> folded to 96px;
+  //    border-top-width = max(2px, 4px) -> folded to 4px!
   cardL = eng.unsafeLayoutStyle(ctx, "card");
   T.expectTrue(cardL.isOk());
   T.expectEq(cardL.get(RCss.PropFontSize()), Some(RCss.px(30.0)));
   T.expectEq(cardL.get(RCss.PropPaddingTop()), Some(RCss.px(30.0)));
   T.expectEq(cardL.get(RCss.PropPaddingLeft()), Some(RCss.px(32.0)));
-  T.expectEq(cardL.get(RCss.PropMinWidth()), Some(RCss.px(96.0)));
-  T.expectEq(cardL.get(RCss.PropMaxWidth()), Some(RCss.px(320.0)));
+  T.expectEq(cardL.get(RCss.PropPaddingBottom()), Some(RCss.px(96.0)));
+  T.expectEq(cardL.get(RCss.PropBorderTopWidth()), Some(RCss.px(4.0)));
 
-  // 3. `clamp(200px, 50%, 600px)` stays symbolic and evaluates cleanly for any container width.
-  cardL.get(RCss.PropWidth()) match {
+  // 3. `clamp(20px, 10%, 60px)` stays symbolic and evaluates cleanly for any container width.
+  cardL.get(RCss.PropPaddingRight()) match {
   | Some(RCss.ValCalc(expr)) ->
-    T.expectEq(expr.evaluatePx(300.0), Some(200.0));
-    T.expectEq(expr.evaluatePx(800.0), Some(400.0));
-    T.expectEq(expr.evaluatePx(1600.0), Some(600.0))
+    T.expectEq(expr.evaluatePx(100.0), Some(20.0));
+    T.expectEq(expr.evaluatePx(400.0), Some(40.0));
+    T.expectEq(expr.evaluatePx(900.0), Some(60.0))
   | other -> invariant_violation(`Expected ValCalc for clamp(), got ${other}`)
   };
 

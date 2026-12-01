@@ -720,6 +720,36 @@ private fun desugarDeclaration(
     return Array[]
   };
   lowerName = name.trim().lowercase();
+  if (lowerName == "z-index") {
+    diags.push(
+      CssDiagnostic(
+        ForbiddenZIndex(),
+        "`z-index` is forbidden in RCss.",
+        loc,
+        None(),
+        Some("z-index"),
+        Some(
+          "Use an explicit `Stack` container or semantic `Layer` (Content/Overlay/Modal/Tooltip) instead of arbitrary `z-index` numbers.",
+        ),
+      ),
+    );
+    return Array[]
+  };
+  if (CssProperty::isForbiddenLayoutProperty(lowerName)) {
+    diags.push(
+      CssDiagnostic(
+        ForbiddenLayoutProperty(),
+        `Structural layout property '${lowerName}' is forbidden in RCss stylesheets.`,
+        loc,
+        None(),
+        Some(lowerName),
+        Some(
+          "Keep layout in structural UI containers (Flex, Wrap, Grid, Stack, Split, Scroll, Constrained) or pass spacing/sizing via `--tokens`.",
+        ),
+      ),
+    );
+    return Array[]
+  };
   if (lowerName == "padding") {
     return expandBoxValues(trimmedVal) match {
     | Some((t, r, b, l)) ->
@@ -741,74 +771,6 @@ private fun desugarDeclaration(
       );
       Array[]
     }
-  };
-  if (lowerName == "margin") {
-    return expandBoxValues(trimmedVal) match {
-    | Some((t, r, b, l)) ->
-      Array[
-        CssDecl(PropMarginTop(), t, loc),
-        CssDecl(PropMarginRight(), r, loc),
-        CssDecl(PropMarginBottom(), b, loc),
-        CssDecl(PropMarginLeft(), l, loc),
-      ]
-    | None() ->
-      diags.push(
-        CssDiagnostic(
-          InvalidValue(),
-          `Invalid margin shorthand '${trimmedVal}'`,
-          loc,
-          None(),
-          Some("margin"),
-        ),
-      );
-      Array[]
-    }
-  };
-  if (lowerName == "gap") {
-    toks = splitCssTokens(trimmedVal);
-    if (toks.size() == 1) {
-      return parseSingleValue(toks[0]) match {
-      | Some(v) ->
-        Array[CssDecl(PropRowGap(), v, loc), CssDecl(PropColumnGap(), v, loc)]
-      | None() ->
-        diags.push(
-          CssDiagnostic(
-            InvalidValue(),
-            `Invalid gap value '${trimmedVal}'`,
-            loc,
-            None(),
-            Some("gap"),
-          ),
-        );
-        Array[]
-      }
-    } else if (toks.size() == 2) {
-      return (parseSingleValue(toks[0]), parseSingleValue(toks[1])) match {
-      | (Some(rg), Some(cg)) ->
-        Array[CssDecl(PropRowGap(), rg, loc), CssDecl(PropColumnGap(), cg, loc)]
-      | _ ->
-        diags.push(
-          CssDiagnostic(
-            InvalidValue(),
-            `Invalid gap value '${trimmedVal}'`,
-            loc,
-            None(),
-            Some("gap"),
-          ),
-        );
-        Array[]
-      }
-    };
-    diags.push(
-      CssDiagnostic(
-        InvalidValue(),
-        `Invalid gap value '${trimmedVal}'`,
-        loc,
-        None(),
-        Some("gap"),
-      ),
-    );
-    return Array[]
   };
   if (lowerName == "border-radius") {
     return expandBoxValues(trimmedVal) match {
