@@ -33,9 +33,13 @@ Traditional CSS cascade semantics are fragile (import-order sensitivity, specifi
    - Allowed: universal `*`, element type/role (`button`, `input`), class (`.card`), attribute/variant (`[variant="primary"]`), pseudo-states (`:hover`, `:focus`, `:active`, `:disabled`, `:checked`, `:indeterminate`, `:invalid`), named sub-part (`::part(thumb)`), and `@container (min-width: ...)` / `@media (...)` queries.
    - Forbidden (parse error `UnsupportedSelector`): deep descendant combinators (`.a .b`), child/sibling combinators (`>`, `+`, `~`), ID selectors (`#id`), `:has()`, `:nth-child()`.
    - Component customization across boundaries happens strictly through **CSS custom properties (`--*` tokens)** or **explicit `::part(...)`**.
-6. **Atomic Desugaring at Parse Time:**
-   - Shorthands (`padding`, `margin`, `border`, `border-width`, `border-radius`, `inset`, `gap`) desugar immediately into typed atomic properties (`padding-top`, `padding-right`, `padding-bottom`, `padding-left`, etc.).
-   - Every property belongs to exactly one of 3 reactive planes: `TokenPlane`, `LayoutPlane`, or `PaintPlane`.
+6. **Strict Style vs. Layout Separation & No `z-index`:**
+   - **Forbidden (`ForbiddenLayoutProperty`)**: structural layout and external placement (`display`, `flex-*`, `grid-*`, `width`/`height`/`min-*`/`max-*`, `margin*`, `gap`, `position`, `top`/`right`/`bottom`/`left`/`inset`, `float`, `overflow`). Layout belongs to explicit UI containers (`Flex`, `Wrap`, `Grid`, `Stack`, `Split`, `Scroll`, `Constrained`); spacing/sizing scales can be shared via `--tokens`.
+   - **Forbidden (`ForbiddenZIndex`)**: arbitrary `z-index` integers and implicit stacking contexts. Stacking belongs to explicit `Stack` containers and finite semantic `Layer`s (`Content < Sticky < Overlay < Modal < Tooltip`).
+   - **Allowed Skin Metrics (`LayoutPlane`)**: only internal component box metrics (`padding-*`, `border-*-width`) and typography (`font-family`, `font-size`, `font-weight`, `line-height`, `text-align`), plus pure visual appearance (`PaintPlane`: `color`, `background-color`, `border-*-color`, `border-*-radius`, `opacity`, `box-shadow`, `cursor`, `text-decoration`, `transition`).
+7. **Atomic Desugaring at Parse Time:**
+   - Shorthands (`padding`, `border`, `border-width`, `border-color`, `border-radius`) desugar immediately into typed atomic properties (`padding-top`, `padding-right`, `padding-bottom`, `padding-left`, etc.).
+   - Every property belongs to exactly one of 3 reactive planes: `TokenPlane`, `LayoutPlane` (skin metrics), or `PaintPlane`.
 
 ---
 
