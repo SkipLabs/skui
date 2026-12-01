@@ -1,16 +1,37 @@
 module GLDrawable;
 
-class Bilinear(texture: GL.Ctx ~> ?GL.Texture) extends GLRectangleDrawable {
+// The texture shared under `textureId` when the renderer caches textures by
+// id, otherwise a texture created for this drawable.
+fun sharedTexture(
+  texture: GL.Ctx ~> ?GL.Texture,
+  textureId: ?String,
+  gl: GL.Ctx,
+  supplier: GLProgram.Supplier,
+): ?GL.Texture {
+  textureId.flatMap(supplier.texture) match {
+  | Some(shared) -> Some(shared)
+  | None() -> texture(gl)
+  }
+}
+
+// `textureId` identifies the image: drawables with the same id share one
+// texture when the renderer caches textures (see Initializer.textures).
+class Bilinear(
+  texture: GL.Ctx ~> ?GL.Texture,
+  textureId: ?String,
+) extends GLRectangleDrawable {
   //
   static fun create(
     texture: GL.Ctx ~> ?GL.Texture,
     offset: Geometry.Offset,
     size: Geometry.Size,
+    textureId: ?String = None(),
   ): this {
-    static(texture, Geometry.Rect::fromOffsetSize(offset, size))
+    static(texture, textureId, Geometry.Rect::fromOffsetSize(offset, size))
   }
 
   fun prepare(initializer: mutable GLProgram.Initializer): GLProgram.Used {
+    this.textureId.each(id -> initializer.textures.set(id, this.texture));
     initializer.billinear();
   }
 
@@ -21,7 +42,7 @@ class Bilinear(texture: GL.Ctx ~> ?GL.Texture) extends GLRectangleDrawable {
   ): ?Ui.Handle {
     array = data as GLProgram.ArrayInfo _;
     supplier.bilinearDrawer().flatMap(drawer -> {
-      this.texture(gl).map(texture -> {
+      sharedTexture(this.texture, this.textureId, gl, supplier).map(texture -> {
         Ui.LambdaHandle((shift, window, _height, ratio, _frame) ~> {
           array.init(0);
           bounds = this.bounds.shift(shift.toOffset()).scale(ratio);
@@ -43,6 +64,7 @@ class Msdf(
   color: .Color,
   thickness: Float,
   effects: Ui.TextEffects,
+  textureId: ?String,
 ) extends GLRectangleDrawable {
   //
   static fun create(
@@ -54,6 +76,7 @@ class Msdf(
     offset: Geometry.Offset,
     size: Geometry.Size,
     effects: Ui.TextEffects = Ui.TextEffects::none,
+    textureId: ?String = None(),
   ): this {
     static(
       texture,
@@ -62,11 +85,13 @@ class Msdf(
       color,
       thickness,
       effects,
+      textureId,
       Geometry.Rect::fromOffsetSize(offset, size),
     )
   }
 
   fun prepare(initializer: mutable GLProgram.Initializer): GLProgram.Used {
+    this.textureId.each(id -> initializer.textures.set(id, this.texture));
     initializer.msdf();
   }
 
@@ -77,7 +102,7 @@ class Msdf(
   ): ?Ui.Handle {
     array = data as GLProgram.ArrayInfo _;
     supplier.msdfDrawer().flatMap(drawer ->
-      this.texture(gl).map(texture ->
+      sharedTexture(this.texture, this.textureId, gl, supplier).map(texture ->
         Ui.LambdaHandle((shift, window, _height, ratio, _frame) ~> {
           array.init(0);
           // The rectangle of the MSDF image, in device pixels.

@@ -420,6 +420,7 @@ class DrawableSupport(
       ctx ~> this.conv(picture, true).map(t -> t.asTexture(ctx)),
       offset,
       size,
+      pictureTextureId(picture, true),
     )
   }
 
@@ -444,6 +445,7 @@ class DrawableSupport(
         offset,
         size,
         effects,
+        pictureTextureId(picture, true),
       )
     | _ -> invariant_violation("Not implemented; only Color Fill managed")
     }
@@ -516,6 +518,24 @@ class DrawableSupport(
 trait Key {
   macro fun toString(): String {
     `${this.webgl}:${this.name}`
+  }
+}
+
+// Identifies the texture of a picture by its content, so that drawables of
+// the same image (the same glyph, for instance) share one texture.
+fun pictureTextureId(picture: Ui.Picture, linear: Bool): ?String {
+  picture match {
+  | img @ Ui.Image _ ->
+    h = Hashable.combine(img.width, img.height);
+    for (p in img.data) {
+      !h = Hashable.combine(
+        h,
+        ((p.red.toInt() * 256 + p.green.toInt()) * 256 + p.blue.toInt()) * 256 +
+          p.alpha.toInt(),
+      )
+    };
+    Some(`image:${img.width}x${img.height}:${linear}:${h}`)
+  | _ -> None()
   }
 }
 
