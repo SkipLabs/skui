@@ -1,0 +1,959 @@
+module RCss;
+
+// ============================================================================
+// RCss — Incremental SKStore Layout Engine (`LayoutEngine.sk`)
+//
+// Mirror of `StyleEngine` strictly dedicated to structural layout rules:
+// - Runs standalone (`LayoutEngine::create`) OR attached to a `StyleEngine`
+//   (`LayoutEngine::attachTo`) sharing `nodesHdl`, `statesHdl`,
+//   `containersHdl`, and `rootTokensHdl`.
+// - Projects out transient states (`:hover`, `:focus`, `:focus-visible`,
+//   `:active`) via `EHandle.getArrayFilter` so pointer/focus transitions
+//   NEVER invalidate any layout key in SKStore!
+// - Full 6-layer precedence + strict order-independent `PropertyConflict`,
+//   lazy `vw`/`vh`/`em`/`rem` resolution, strict post-`var()` type validation
+//   (`TypeMismatch`), cross-sheet `padding-*` conflict detection, and
+//   `explain(ctx, nodeId, prop)` provenance inspection.
+// ============================================================================
+
+private class LayoutCandidate(
+  ruleId: String,
+  precedence: (Int, Int, Int, Int, Int, Int),
+  layer: CssLayer,
+  decl: LayoutDecl,
+)
+
+class MatchedLayoutRulesFile(
+  rules: Array<LayoutRule>,
+  hasStatefulRule: Bool,
+  hasStatefulTokenRule: Bool,
+) extends SKStore.File uses Equality
+
+private fun bucketForLayoutRule(rule: LayoutRule): SelectorBucket {
+  sc = scopeBucketName(rule.scope);
+  if (!rule.selector.classes.isEmpty()) {
+    BucketClass(sc, rule.selector.classes[0])
+  } else {
+    rule.selector.part match {
+    | Some(p) -> BucketPart(sc, p)
+    | None() ->
+      rule.selector.tag match {
+      | Some(t) -> BucketTag(sc, t)
+      | None() -> BucketUniversal(sc)
+      }
+    }
+  }
+}
+
+private fun trackHasViewportUnit(tr: TrackSize): Bool {
+  tr match {
+  | TrackLength(v) -> hasViewportRelativeUnit(v)
+  | TrackMinMax(lo, hi) -> trackHasViewportUnit(lo) || trackHasViewportUnit(hi)
+  | TrackRepeat(_, ts) -> ts.any(trackHasViewportUnit)
+  | _ -> false
+  }
+}
+
+private fun layoutValHasViewportUnit(lv: LayoutValue): Bool {
+  lv match {
+  | LValCss(v) -> hasViewportRelativeUnit(v)
+  | LValTracks(ts) -> ts.any(trackHasViewportUnit)
+  | _ -> false
+  }
+}
+
+private fun resolveViewportInTrack(
+  tr: TrackSize,
+  vwPx: Float,
+  vhPx: Float,
+): TrackSize {
+  tr match {
+  | TrackLength(v) -> TrackLength(resolveViewportRelativeValue(v, vwPx, vhPx))
+  | TrackMinMax(lo, hi) ->
+    TrackMinMax(
+      resolveViewportInTrack(lo, vwPx, vhPx),
+      resolveViewportInTrack(hi, vwPx, vhPx),
+    )
+  | TrackRepeat(cnt, ts) ->
+    TrackRepeat(cnt, ts.map(t -> resolveViewportInTrack(t, vwPx, vhPx)))
+  | other -> other
+  }
+}
+
+private fun resolveViewportInLayoutVal(
+  lv: LayoutValue,
+  vwPx: Float,
+  vhPx: Float,
+): LayoutValue {
+  lv match {
+  | LValCss(v) -> LValCss(resolveViewportRelativeValue(v, vwPx, vhPx))
+  | LValTracks(ts) ->
+    LValTracks(ts.map(t -> resolveViewportInTrack(t, vwPx, vhPx)))
+  | other -> other
+  }
+}
+
+private fun trackHasFontUnit(tr: TrackSize): Bool {
+  tr match {
+  | TrackLength(v) -> hasFontRelativeUnit(v)
+  | TrackMinMax(lo, hi) -> trackHasFontUnit(lo) || trackHasFontUnit(hi)
+  | TrackRepeat(_, ts) -> ts.any(trackHasFontUnit)
+  | _ -> false
+  }
+}
+
+private fun layoutValHasFontUnit(lv: LayoutValue): Bool {
+  lv match {
+  | LValCss(v) -> hasFontRelativeUnit(v)
+  | LValTracks(ts) -> ts.any(trackHasFontUnit)
+  | _ -> false
+  }
+}
+
+private fun resolveFontInTrack(
+  tr: TrackSize,
+  emPx: Float,
+  remPx: Float,
+): TrackSize {
+  tr match {
+  | TrackLength(v) -> TrackLength(resolveFontRelativeValue(v, emPx, remPx))
+  | TrackMinMax(lo, hi) ->
+    TrackMinMax(
+      resolveFontInTrack(lo, emPx, remPx),
+      resolveFontInTrack(hi, emPx, remPx),
+    )
+  | TrackRepeat(cnt, ts) ->
+    TrackRepeat(cnt, ts.map(t -> resolveFontInTrack(t, emPx, remPx)))
+  | other -> other
+  }
+}
+
+private fun resolveFontInLayoutVal(
+  lv: LayoutValue,
+  emPx: Float,
+  remPx: Float,
+): LayoutValue {
+  lv match {
+  | LValCss(v) -> LValCss(resolveFontRelativeValue(v, emPx, remPx))
+  | LValTracks(ts) ->
+    LValTracks(ts.map(t -> resolveFontInTrack(t, emPx, remPx)))
+  | other -> other
+  }
+}
+
+private fun resolveTrackVars(
+  tr: TrackSize,
+  prop: LayoutProperty,
+  loc: SourceLoc,
+  resolveToken: String -> ResolvedTokenFile,
+  diags: mutable Vector<CssDiagnostic>,
+): TrackSize {
+  tr match {
+  | TrackLength(v) ->
+    rv = resolveCssValue(
+      v,
+      CustomToken(prop.cssName()),
+      loc,
+      resolveToken,
+      SortedSet[],
+      diags,
+    );
+    if (!(rv is ValLength _ || rv is ValCalc _ || rv is ValInitial _)) {
+      diags.push(
+        CssDiagnostic(
+          TypeMismatch(),
+          `Grid track on '${prop}' expects a length, got '${rv}'`,
+          loc,
+          None(),
+          Some(prop.cssName()),
+          Some("Ensure --tokens used in grid tracks resolve to lengths."),
+        ),
+      )
+    };
+    TrackLength(rv)
+  | TrackMinMax(lo, hi) ->
+    TrackMinMax(
+      resolveTrackVars(lo, prop, loc, resolveToken, diags),
+      resolveTrackVars(hi, prop, loc, resolveToken, diags),
+    )
+  | TrackRepeat(cnt, ts) ->
+    TrackRepeat(
+      cnt,
+      ts.map(t -> resolveTrackVars(t, prop, loc, resolveToken, diags)),
+    )
+  | other -> other
+  }
+}
+
+private fun resolveLayoutValue(
+  raw: LayoutValue,
+  prop: LayoutProperty,
+  loc: SourceLoc,
+  resolveToken: String -> ResolvedTokenFile,
+  diags: mutable Vector<CssDiagnostic>,
+): LayoutValue {
+  raw match {
+  | LValCss(v) ->
+    rv = resolveCssValue(
+      v,
+      CustomToken(prop.cssName()),
+      loc,
+      resolveToken,
+      SortedSet[],
+      diags,
+    );
+    LValCss(rv)
+  | LValTracks(ts) ->
+    LValTracks(ts.map(t -> resolveTrackVars(t, prop, loc, resolveToken, diags)))
+  | other -> other
+  }
+}
+
+private fun resolveLayoutCandidates(
+  candidates: Array<LayoutCandidate>,
+  resolveToken: String -> ResolvedTokenFile,
+  expandVars: Bool = true,
+): ResolvedLayout {
+  winners = mutable Map<LayoutProperty, LayoutCandidate>[];
+  conflicts = mutable Map<LayoutProperty, (LayoutCandidate, LayoutCandidate)>[];
+
+  for (cand in candidates) {
+    prop = cand.decl.property;
+    winners.maybeGet(prop) match {
+    | None() -> winners.set(prop, cand)
+    | Some(prev) ->
+      cand.precedence.compare(prev.precedence) match {
+      | GT() ->
+        winners.set(prop, cand);
+        _ = conflicts.maybeRemove(prop)
+      | LT() -> void
+      | EQ() ->
+        pair = if (prev.ruleId <= cand.ruleId) (prev, cand) else (cand, prev);
+        conflicts.set(prop, pair)
+      }
+    }
+  };
+
+  diags = mutable Vector<CssDiagnostic>[];
+  conflictProps = conflicts.keys().collect(Array).sorted();
+  for (prop in conflictProps) {
+    (a, b) = conflicts[prop];
+    diags.push(
+      CssDiagnostic(
+        PropertyConflict(),
+        `Ambiguous layout conflict on '${prop}' between rules '${
+          a.ruleId
+        }' and '${b.ruleId}' at identical precedence (layer=${a.layer})`,
+        a.decl.loc,
+        Some(b.decl.loc),
+        Some(prop.cssName()),
+        Some(
+          "Move one layout rule to `@layer override`, extract a `--token`, or remove the duplicate conflicting class.",
+        ),
+      ),
+    )
+  };
+
+  resolved = mutable Map<LayoutProperty, LayoutValue>[];
+  winnerProps = winners.keys().collect(Array).sorted();
+  for (prop in winnerProps) {
+    if (conflicts.containsKey(prop)) continue;
+    w = winners[prop];
+    prevDiagCount = diags.size();
+    v = if (expandVars) {
+      resolveLayoutValue(w.decl.value, prop, w.decl.loc, resolveToken, diags)
+    } else {
+      w.decl.value
+    };
+    if (expandVars && !prop.acceptsResolvedValue(v)) {
+      if (diags.size() == prevDiagCount) {
+        diags.push(
+          CssDiagnostic(
+            TypeMismatch(),
+            `Layout property '${prop}' expects ${prop.expectedValueKind()}, got '${v}' (from '${
+              w.decl.value
+            }')`,
+            w.decl.loc,
+            None(),
+            Some(prop.cssName()),
+            Some(
+              `Provide a ${prop.expectedValueKind()} value or fix the referenced --token.`,
+            ),
+          ),
+        )
+      }
+    } else {
+      resolved.set(prop, v)
+    }
+  };
+
+  ResolvedLayout(resolved.chill(), diags.toArray())
+}
+
+class LayoutEngine private (
+  prefix: String,
+  rulesHdl: SKStore.EHandle<SKStore.SID, LayoutRule>,
+  nodesHdl: SKStore.EHandle<SKStore.SID, StyledNode>,
+  statesHdl: SKStore.EHandle<SKStore.SID, StateMaskFile>,
+  containersHdl: SKStore.EHandle<SKStore.SID, ContainerMetrics>,
+  rootTokensHdl: SKStore.EHandle<SKStore.SID, CssValue>,
+  ruleIndexHdl: SKStore.EHandle<SelectorBucket, RuleRefFile>,
+  matchedRulesHdl: SKStore.EHandle<SKStore.SID, MatchedLayoutRulesFile>,
+  resolvedTokensHdl: SKStore.LHandle<NodeTokenKey, ResolvedTokenFile>,
+  layoutHdl: SKStore.EHandle<SKStore.SID, ResolvedLayout>,
+) {
+  // Creates a standalone `LayoutEngine` with its own input directories.
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String = "rlayout",
+  ): LayoutEngine {
+    baseDir = SKStore.DirName::create(`/rcss/${prefix}/`);
+    nodesHdl = context.mkdir(
+      SKStore.SID::keyType,
+      StyledNode::type,
+      baseDir.sub("nodes"),
+      Array[],
+      true,
+    );
+    statesHdl = context.mkdir(
+      SKStore.SID::keyType,
+      StateMaskFile::type,
+      baseDir.sub("states"),
+      Array[],
+      true,
+    );
+    containersHdl = context.mkdir(
+      SKStore.SID::keyType,
+      ContainerMetrics::type,
+      baseDir.sub("containers"),
+      Array[(SKStore.SID("root"), ContainerMetrics{})],
+      true,
+    );
+    rootTokensHdl = context.mkdir(
+      SKStore.SID::keyType,
+      CssValue::baseType,
+      baseDir.sub("root-tokens"),
+      Array[],
+      true,
+    );
+    static::buildFromSharedInputs(
+      context,
+      prefix,
+      nodesHdl,
+      statesHdl,
+      containersHdl,
+      rootTokensHdl,
+      None(),
+    )
+  }
+
+  // Attaches a `LayoutEngine` directly to an existing `StyleEngine`, sharing
+  // `nodesHdl`, `statesHdl`, `containersHdl`, `rootTokensHdl`, and inherited
+  // `font-size` (for `em` resolution in layout rules!).
+  static fun attachTo(
+    context: mutable SKStore.Context,
+    styleEngine: StyleEngine,
+    prefix: String = "rlayout",
+  ): LayoutEngine {
+    static::buildFromSharedInputs(
+      context,
+      prefix,
+      styleEngine.nodesHdl,
+      styleEngine.statesHdl,
+      styleEngine.containersHdl,
+      styleEngine.rootTokensHdl,
+      Some(styleEngine),
+    )
+  }
+
+  private static fun buildFromSharedInputs(
+    context: mutable SKStore.Context,
+    prefix: String,
+    nodesHdl: SKStore.EHandle<SKStore.SID, StyledNode>,
+    statesHdl: SKStore.EHandle<SKStore.SID, StateMaskFile>,
+    containersHdl: SKStore.EHandle<SKStore.SID, ContainerMetrics>,
+    rootTokensHdl: SKStore.EHandle<SKStore.SID, CssValue>,
+    optStyleEngine: ?StyleEngine,
+  ): LayoutEngine {
+    baseDir = SKStore.DirName::create(`/rcss/${prefix}/`);
+
+    rulesHdl = context.mkdir(
+      SKStore.SID::keyType,
+      LayoutRule::type,
+      baseDir.sub("rules"),
+      Array[],
+      true,
+    );
+
+    // Stage 1: Index layout rules by their most selective local bucket.
+    ruleIndexHdl = rulesHdl.map(
+      SelectorBucket::baseKeyType,
+      RuleRefFile::type,
+      context,
+      baseDir.sub("rule-index"),
+      (_ctx, writer, key, values) ~> {
+        rule = values.first;
+        writer.set(bucketForLayoutRule(rule), RuleRefFile(key.value))
+      },
+    );
+
+    // Stage 2: Match layout rules per node against metadata + container metrics.
+    matchedRulesHdl = nodesHdl.map(
+      SKStore.SID::keyType,
+      MatchedLayoutRulesFile::type,
+      context,
+      baseDir.sub("matched-rules"),
+      (ctx, writer, key, values) ~> {
+        node = values.first;
+        buckets = bucketsForNode(node);
+        seenIds = mutable Set<String>[];
+        matched = mutable Vector<LayoutRule>[];
+        hasStateful = false;
+        hasStatefulTok = false;
+        optMetrics: ?ContainerMetrics = None();
+
+        for (b in buckets) {
+          for (rf in ruleIndexHdl.getArray(ctx, b)) {
+            if (seenIds.contains(rf.ruleId)) continue;
+            seenIds.add(rf.ruleId);
+            rulesHdl.maybeGet(ctx, SKStore.SID(rf.ruleId)).each(r -> {
+              if (r.scope.isSome() && r.scope != node.scope) return void;
+              if (!node.matchesSelectorBase(r.selector)) return void;
+              if (!r.query.isAlways()) {
+                metrics = optMetrics match {
+                | Some(m) -> m
+                | None() ->
+                  cid = node.containerId.default("root");
+                  m = containersHdl
+                    .maybeGet(ctx, SKStore.SID(cid))
+                    .default(ContainerMetrics{});
+                  !optMetrics = Some(m);
+                  m
+                };
+                if (!r.query.matches(metrics)) return void
+              };
+              if (!r.selector.states.isEmpty()) {
+                for (d in r.declarations) {
+                  if (d.property.isToken()) {
+                    !hasStatefulTok = true
+                  } else {
+                    !hasStateful = true
+                  }
+                }
+              };
+              matched.push(r)
+            })
+          }
+        };
+        writer.set(
+          key,
+          MatchedLayoutRulesFile(
+            matched.toArray(),
+            hasStateful,
+            hasStatefulTok,
+          ),
+        )
+      },
+    );
+
+    // Helper reading ONLY non-transient states (`stripTransient()`), via
+    // `getArrayFilter`, so hover/focus/active changes NEVER wake `LayoutEngine`!
+    readStableState = (ctx: mutable SKStore.Context, key: SKStore.SID) ~> {
+      projected = statesHdl.getArrayFilter(ctx, key, f ~>
+        StateMaskFile(f.mask.stripTransient())
+      );
+      projected.maybeFirst().map(f -> f.mask).default(StateMask::none)
+    };
+
+    // Stage 3: Lazy token inheritance (`--*`), checking layout-local tokens
+    // first, then attached `StyleEngine`'s resolved tokens (if any), then parent
+    // layout tokens, then `rootTokensHdl`.
+    resolvedTokensHdl = SKStore.LHandle::create(
+      NodeTokenKey::keyType,
+      ResolvedTokenFile::type,
+      context,
+      baseDir.sub("resolved-tokens"),
+      (ctx, self, key) ~> {
+        nKey = SKStore.SID(key.nodeId);
+        m = matchedRulesHdl
+          .maybeGet(ctx, nKey)
+          .default(MatchedLayoutRulesFile(Array[], false, false));
+        stateMask = if (m.hasStatefulTokenRule) {
+          readStableState(ctx, nKey)
+        } else {
+          StateMask::none
+        };
+        tokProp = LCustomToken(key.token);
+        cands = mutable Vector<LayoutCandidate>[];
+        for (r in m.rules) {
+          if (!stateMask.contains(r.selector.states)) continue;
+          for (d in r.declarations) {
+            if (d.property == tokProp) {
+              cands.push(
+                LayoutCandidate(r.id, r.precedence(), r.effectiveLayer(), d),
+              )
+            }
+          }
+        };
+        if (!cands.isEmpty()) {
+          res = resolveLayoutCandidates(
+            cands.toArray(),
+            _ -> ResolvedTokenFile(None()),
+            false,
+          );
+          optCss = res.get(tokProp).flatMap(lv ->
+            lv match {
+            | LValCss(cv) -> Some(cv)
+            | _ -> None()
+            }
+          );
+          return Array[ResolvedTokenFile(optCss, res.diagnostics)]
+        };
+        // Delegate to attached StyleEngine's token resolution if present.
+        optStyleEngine match {
+        | Some(se) -> return Array[se.resolveToken(ctx, key.nodeId, key.token)]
+        | None() -> void
+        };
+        // Standalone fallback: inherit from parent node, then `rootTokensHdl`.
+        optParent = nodesHdl.maybeGet(ctx, nKey).flatMap(n -> n.parentId);
+        optParent match {
+        | Some(pid) ->
+          Array[
+            self
+              .maybeGet(ctx, NodeTokenKey(pid, key.token))
+              .default(ResolvedTokenFile(None())),
+          ]
+        | None() ->
+          Array[
+            ResolvedTokenFile(
+              rootTokensHdl.maybeGet(ctx, SKStore.SID(key.token)),
+            ),
+          ]
+        }
+      },
+    );
+
+    // Stage 4: Resolved Layout per node (with lazy `vw`/`vh` & `em`/`rem`).
+    layoutHdl = nodesHdl.map(
+      SKStore.SID::keyType,
+      ResolvedLayout::type,
+      context,
+      baseDir.sub("resolved-layout"),
+      (ctx, writer, key, values) ~> {
+        node = values.first;
+        m = matchedRulesHdl
+          .maybeGet(ctx, key)
+          .default(MatchedLayoutRulesFile(Array[], false, false));
+        stateMask = if (m.hasStatefulRule) {
+          readStableState(ctx, key)
+        } else {
+          StateMask::none
+        };
+        cands = mutable Vector<LayoutCandidate>[];
+        for (r in m.rules) {
+          if (!stateMask.contains(r.selector.states)) continue;
+          for (d in r.declarations) {
+            if (!d.property.isToken()) {
+              cands.push(
+                LayoutCandidate(r.id, r.precedence(), r.effectiveLayer(), d),
+              )
+            }
+          }
+        };
+        rawResolved = resolveLayoutCandidates(cands.toArray(), tokName ->
+          resolvedTokensHdl
+            .maybeGet(ctx, NodeTokenKey(node.id, tokName))
+            .default(ResolvedTokenFile(None()))
+        );
+
+        // Lazy `vw`/`vh` resolution (only reads `containersHdl["root"]` if needed!).
+        needsVp = false;
+        for (_p => lv in rawResolved.values) {
+          if (layoutValHasViewportUnit(lv)) {
+            !needsVp = true;
+            break void
+          }
+        };
+        afterVp = if (needsVp) {
+          vp = containersHdl
+            .maybeGet(ctx, SKStore.SID("root"))
+            .default(ContainerMetrics{});
+          vm = mutable Map<LayoutProperty, LayoutValue>[];
+          for (p => lv in rawResolved.values) {
+            if (layoutValHasViewportUnit(lv)) {
+              vm.set(p, resolveViewportInLayoutVal(lv, vp.width, vp.height))
+            } else {
+              vm.set(p, lv)
+            }
+          };
+          vm.chill()
+        } else {
+          rawResolved.values
+        };
+
+        // Lazy `em`/`rem` resolution.
+        needsFont = false;
+        for (_p => lv in afterVp) {
+          if (layoutValHasFontUnit(lv)) {
+            !needsFont = true;
+            break void
+          }
+        };
+        finalVals = if (needsFont) {
+          remPx = rootTokensHdl
+            .maybeGet(ctx, SKStore.SID("--root-font-size"))
+            .flatMap(v ->
+              v match {
+              | ValLength(px, UnitPx()) -> Some(px)
+              | _ -> None()
+              }
+            )
+            .default(14.0);
+          emPx = optStyleEngine
+            .flatMap(se ->
+              se.inheritedPropHdl
+                .maybeGet(ctx, NodePropKey(node.id, PropFontSize()))
+                .flatMap(f -> f.optValue)
+                .flatMap(v ->
+                  v match {
+                  | ValLength(px, UnitPx()) -> Some(px)
+                  | _ -> None()
+                  }
+                )
+            )
+            .default(remPx);
+          fm = mutable Map<LayoutProperty, LayoutValue>[];
+          for (p => lv in afterVp) {
+            if (layoutValHasFontUnit(lv)) {
+              fm.set(p, resolveFontInLayoutVal(lv, emPx, remPx))
+            } else {
+              fm.set(p, lv)
+            }
+          };
+          fm.chill()
+        } else {
+          afterVp
+        };
+
+        writer.set(key, ResolvedLayout(finalVals, rawResolved.diagnostics))
+      },
+    );
+
+    LayoutEngine(
+      prefix,
+      rulesHdl,
+      nodesHdl,
+      statesHdl,
+      containersHdl,
+      rootTokensHdl,
+      ruleIndexHdl,
+      matchedRulesHdl,
+      resolvedTokensHdl,
+      layoutHdl,
+    )
+  }
+
+  // ---- Input mutations (outside reactive computations) ----
+
+  fun setRule(context: mutable SKStore.Context, rule: LayoutRule): void {
+    this.rulesHdl.writeArray(context, SKStore.SID(rule.id), Array[rule])
+  }
+
+  fun removeRule(context: mutable SKStore.Context, ruleId: String): void {
+    this.rulesHdl.writeArray(context, SKStore.SID(ruleId), Array[])
+  }
+
+  fun addLayoutSheet(
+    context: mutable SKStore.Context,
+    source: String,
+    sourceName: String = "layout.rlayout",
+    scope: ?String = None(),
+    defaultLayer: CssLayer = LayerComponent(),
+  ): Array<CssDiagnostic> {
+    res = parseLayoutSheet(source, sourceName, scope, defaultLayer);
+    for (r in res.rules) this.setRule(context, r);
+    res.diagnostics
+  }
+
+  fun setNode(context: mutable SKStore.Context, node: StyledNode): void {
+    this.nodesHdl.writeArray(context, SKStore.SID(node.id), Array[node])
+  }
+
+  fun removeNode(context: mutable SKStore.Context, nodeId: String): void {
+    this.nodesHdl.writeArray(context, SKStore.SID(nodeId), Array[])
+  }
+
+  fun setState(
+    context: mutable SKStore.Context,
+    nodeId: String,
+    mask: StateMask,
+  ): void {
+    this.statesHdl.writeArray(
+      context,
+      SKStore.SID(nodeId),
+      Array[StateMaskFile(mask)],
+    )
+  }
+
+  fun setContainer(
+    context: mutable SKStore.Context,
+    containerId: String,
+    metrics: ContainerMetrics,
+  ): void {
+    this.containersHdl.writeArray(
+      context,
+      SKStore.SID(containerId),
+      Array[metrics],
+    )
+  }
+
+  fun setRootToken(
+    context: mutable SKStore.Context,
+    tokenName: String,
+    value: CssValue,
+  ): void {
+    this.rootTokensHdl.writeArray(context, SKStore.SID(tokenName), Array[value])
+  }
+
+  // ---- Tracked & untracked reads ----
+
+  fun layout(context: mutable SKStore.Context, nodeId: String): ResolvedLayout {
+    this.layoutHdl.maybeGet(context, SKStore.SID(nodeId)).default(
+      ResolvedLayout::empty,
+    )
+  }
+
+  fun unsafeLayout(
+    context: readonly SKStore.Context,
+    nodeId: String,
+  ): ResolvedLayout {
+    this.layoutHdl.unsafeMaybeGet(context, SKStore.SID(nodeId)).default(
+      ResolvedLayout::empty,
+    )
+  }
+
+  fun unsafeDiagnostics(
+    context: readonly SKStore.Context,
+    nodeId: String,
+  ): Array<CssDiagnostic> {
+    this.unsafeLayout(context, nodeId).diagnostics
+  }
+
+  // Cross-sheet determinism guard (Rule 1-A): reports a `PropertyConflict` if
+  // `nodeId` defines the same `padding-{top,right,bottom,left}` in BOTH
+  // `StyleEngine` and `LayoutEngine`.
+  fun checkCrossSheetPadding(
+    context: readonly SKStore.Context,
+    styleEngine: StyleEngine,
+    nodeId: String,
+  ): Array<CssDiagnostic> {
+    lay = this.unsafeLayout(context, nodeId);
+    sty = styleEngine.unsafeLayoutStyle(context, nodeId);
+    out = mutable Vector<CssDiagnostic>[];
+    shared: Array<(LayoutProperty, CssProperty)> = Array[
+      (LPropPaddingTop(), PropPaddingTop()),
+      (LPropPaddingRight(), PropPaddingRight()),
+      (LPropPaddingBottom(), PropPaddingBottom()),
+      (LPropPaddingLeft(), PropPaddingLeft()),
+    ];
+    for (pair in shared) {
+      (lp, sp) = pair;
+      (lay.get(lp), sty.get(sp)) match {
+      | (Some(lv), Some(sv)) ->
+        out.push(
+          CssDiagnostic(
+            PropertyConflict(),
+            `Cross-sheet conflict on '${sp}' for node '${nodeId}': set in both LayoutSheet (${lv}) and StyleSheet (${sv})`,
+            SourceLoc(),
+            None(),
+            Some(sp.cssName()),
+            Some(
+              "Define container rhythm padding in LayoutSheet OR component skin padding in StyleSheet, not both on the same node.",
+            ),
+          ),
+        )
+      | _ -> void
+      }
+    };
+    out.toArray()
+  }
+
+  // Pure provenance inspector for layout properties (mirror of `StyleEngine.explain`).
+  fun explain(
+    context: mutable SKStore.Context,
+    nodeId: String,
+    prop: LayoutProperty,
+  ): LayoutExplanation {
+    lay = this.unsafeLayout(context, nodeId);
+    finalValue = prop match {
+    | LCustomToken(tokName) ->
+      this.resolvedTokensHdl.maybeGet(context, NodeTokenKey(nodeId, tokName))
+        .flatMap(f -> f.optValue)
+        .map(v -> LValCss(v))
+    | _ -> lay.get(prop)
+    };
+    propName = prop.cssName();
+    propDiags = lay.diagnostics.filter(d -> d.optProperty == Some(propName));
+
+    this.nodesHdl.unsafeMaybeGet(context, SKStore.SID(nodeId)) match {
+    | None() ->
+      LayoutExplanation(
+        nodeId,
+        prop,
+        None(),
+        "unset",
+        None(),
+        Array[],
+        Array[],
+        propDiags,
+      )
+    | Some(_) ->
+      m = this.matchedRulesHdl.unsafeMaybeGet(
+        context,
+        SKStore.SID(nodeId),
+      ).default(MatchedLayoutRulesFile(Array[], false, false));
+      stateMask = this.statesHdl.unsafeMaybeGet(context, SKStore.SID(nodeId))
+        .map(f -> f.mask.stripTransient())
+        .default(StateMask::none);
+
+      rawCands = mutable Vector<
+        (String, String, CssLayer, (Int, Int, Int, Int, Int, Int), LayoutDecl),
+      >[];
+      for (r in m.rules) {
+        if (!stateMask.contains(r.selector.states)) continue;
+        for (d in r.declarations) {
+          if (d.property == prop) {
+            rawCands.push(
+              (
+                r.id,
+                r.selector.toString(),
+                r.effectiveLayer(),
+                r.precedence(),
+                d,
+              ),
+            )
+          }
+        }
+      };
+      rawCands.sortBy(a ~>
+        (-a.i3.i0, -a.i3.i1, -a.i3.i2, -a.i3.i3, -a.i3.i4, -a.i3.i5, a.i0)
+      );
+      sorted = rawCands.toArray();
+
+      hasConflict = propDiags.any(d -> d.code is PropertyConflict _);
+      topPrec = if (sorted.isEmpty()) None() else Some(sorted[0].i3);
+
+      explained = mutable Vector<ExplainedLayoutCandidate>[];
+      optWinner: ?ExplainedLayoutCandidate = None();
+      for (i in Range(0, sorted.size())) {
+        (rid, selStr, layer, prec, d) = sorted[i];
+        status = if (hasConflict && topPrec == Some(prec)) {
+          "conflict"
+        } else if (i == 0 && !hasConflict) {
+          "winner"
+        } else {
+          "overridden"
+        };
+        ec = ExplainedLayoutCandidate(
+          rid,
+          selStr,
+          layer,
+          prec,
+          d.value,
+          d.loc,
+          status,
+        );
+        if (status == "winner") !optWinner = Some(ec);
+        explained.push(ec)
+      };
+
+      tokenChain = mutable Vector<(String, ?CssValue)>[];
+      seenToks = mutable Set<String>[];
+      collectCssTokens = (v: CssValue) -> {
+        stack = mutable Vector<CssValue>[v];
+        while (!stack.isEmpty()) {
+          cur = stack.pop();
+          cur match {
+          | ValVar(tok, optFb) ->
+            if (!seenToks.contains(tok)) {
+              seenToks.add(tok);
+              resolved = this.resolvedTokensHdl.maybeGet(
+                context,
+                NodeTokenKey(nodeId, tok),
+              ).flatMap(f -> f.optValue);
+              tokenChain.push((tok, resolved));
+              resolved.each(rv -> stack.push(rv))
+            };
+            optFb.each(fb -> stack.push(fb))
+          | ValCalc(e) ->
+            eStack = mutable Vector<CalcExpr>[e];
+            while (!eStack.isEmpty()) {
+              ec = eStack.pop();
+              ec match {
+              | CalcVar(tok, optFb) ->
+                if (!seenToks.contains(tok)) {
+                  seenToks.add(tok);
+                  resolved = this.resolvedTokensHdl.maybeGet(
+                    context,
+                    NodeTokenKey(nodeId, tok),
+                  ).flatMap(f -> f.optValue);
+                  tokenChain.push((tok, resolved));
+                  resolved.each(rv -> stack.push(rv))
+                };
+                optFb.each(fb -> stack.push(fb))
+              | CalcBin(_, l, r) ->
+                eStack.push(r);
+                eStack.push(l)
+              | CalcFn(_, args) -> for (a in args) eStack.push(a)
+              | _ -> void
+              }
+            }
+          | _ -> void
+          }
+        }
+      };
+      collectTrackTokens = (tr: TrackSize) -> {
+        tStack = mutable Vector<TrackSize>[tr];
+        while (!tStack.isEmpty()) {
+          cur = tStack.pop();
+          cur match {
+          | TrackLength(v) -> collectCssTokens(v)
+          | TrackMinMax(lo, hi) ->
+            tStack.push(hi);
+            tStack.push(lo)
+          | TrackRepeat(_, ts) -> for (t in ts) tStack.push(t)
+          | _ -> void
+          }
+        }
+      };
+      optWinner.each(w ->
+        w.rawValue match {
+        | LValCss(cv) -> collectCssTokens(cv)
+        | LValTracks(ts) -> for (t in ts) collectTrackTokens(t)
+        | _ -> void
+        }
+      );
+
+      source = if (hasConflict) {
+        "conflict"
+      } else if (optWinner.isSome()) {
+        "local"
+      } else {
+        "unset"
+      };
+
+      LayoutExplanation(
+        nodeId,
+        prop,
+        finalValue,
+        source,
+        optWinner,
+        explained.toArray(),
+        tokenChain.toArray(),
+        propDiags,
+      )
+    }
+  }
+}
+
+module end;
