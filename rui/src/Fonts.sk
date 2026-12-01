@@ -198,18 +198,22 @@ class FontStore private (
           .maybeGet(context, GlyphKey(refFaceKey, key.char))
           .flatMap(gf -> {
             glyph = gf.glyph;
-            toMsdf = path ->
-              MTSDF.toMSDF{
+            // The key identifies the glyph's MSDF: renderers share its
+            // texture by this id instead of hashing the pixels.
+            toMsdf = (path, id) -> {
+              (img, place) = MTSDF.toMSDF{
                 shape => MTSDF.Shape::fromPath(path.translate(glyph.topLeft())),
                 pxRange => key.pxRange,
                 trueDistance => true,
               };
-            layers = glyph.colorLayers.map(layer -> {
-              (img, place) = toMsdf(layer.path);
+              (img with {optId => Some(id)}, place)
+            };
+            layers = glyph.colorLayers.mapWithIndex((i, layer) -> {
+              (img, place) = toMsdf(layer.path, `msdf:${key}:layer${i}`);
               MsdfLayer(img, place, layer.color)
             });
             glyph.optPath.map(path -> {
-              (img, place) = toMsdf(path);
+              (img, place) = toMsdf(path, `msdf:${key}`);
               MsdfFile(img, place, layers)
             })
           })
