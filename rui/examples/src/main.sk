@@ -72,6 +72,7 @@ const demoSurfaces: Int = 2;
 const demoControls: Int = 3;
 const demoEditor: Int = 4;
 const demoAnimations: Int = 5;
+const demoDashboard: Int = 6;
 
 fun main(): void {
   command = Cli.Command("ruidemo")
@@ -120,6 +121,11 @@ fun main(): void {
         "Spring/Bezier/Steps easings, Keyframes, OKLab transitions, GPU Opacity & Transform",
       ),
     )
+    .subcommand(
+      Cli.Command("dashboard").about(
+        "Reactive Dashboard: synchronized Line/Area charts, Bar, Donut, animated Gauge & Sparklines",
+      ),
+    )
     .help();
   args = command.parseArgs();
   w = args.getInt("width");
@@ -131,6 +137,7 @@ fun main(): void {
   | Some("controls") -> run(demoControls, w, h, "RUi — Controls")
   | Some("editor") -> run(demoEditor, w, h, "RUi — CodeEditor & Markdown")
   | Some("animations") -> run(demoAnimations, w, h, "RUi — Animations")
+  | Some("dashboard") -> run(demoDashboard, w, h, "RUi — Reactive Dashboard")
   | _ -> print_string(Cli.usage(args.cmd, true))
   }
 }
@@ -1900,6 +1907,516 @@ fun buildAnimationsDemo(
   )
 }
 
+fun buildDashboardDemo(
+  context: mutable SKStore.Context,
+  width: Int,
+  height: Int,
+): RUi.Pipeline {
+  anims = RUi.AnimationStore::create(context, "dashdemo");
+  darkProp = RUi.Prop::create(context, "dash-dark", false);
+  themeProp = darkProp.map(context, "dash-theme", isDark ~>
+    if (isDark) darkTheme() else lightTheme()
+  );
+  chartThemeProp = darkProp.map(context, "dash-ctheme", isDark ~>
+    if (isDark) RUiCharts.ChartTheme::dark else RUiCharts.ChartTheme::light
+  );
+  bgColorProp = darkProp.map(context, "dash-bg", isDark ~>
+    if (isDark) .Color::rgbaInt(15, 23, 42) else .Color::rgbaInt(241, 245, 249)
+  );
+  cardBgProp = darkProp.map(context, "dash-card-bg", isDark ~>
+    if (isDark) .Color::rgbaInt(30, 41, 59) else .Color::rgbaInt(255, 255, 255)
+  );
+
+  sync = RUiCharts.ChartSyncGroup::create(context, "dashdemo");
+  linkZoomProp = RUi.Prop::create(context, "dash-link-zoom", false);
+  zoomRps = RUi.Prop::create(
+    context,
+    "dash-zoom-rps",
+    (None() : ?RUiCharts.Domain),
+  );
+  zoomLat = RUi.Prop::create(
+    context,
+    "dash-zoom-lat",
+    (None() : ?RUiCharts.Domain),
+  );
+  barHover = RUi.Prop::create(context, "dash-bar-hov", (None() : ?Int));
+  donutHover = RUi.Prop::create(context, "dash-donut-hov", (None() : ?String));
+  slaGauge = RUi.AnimatedProp::create(
+    context,
+    anims,
+    "sla-gauge",
+    94.2,
+    RUi.lerpFloat,
+    RUi.AnimationSpec{
+      durationMs => 550.0,
+      easing => RUi.SpringEasing(180.0, 14.0, 1.0),
+    },
+  );
+  cpuGauge = RUi.AnimatedProp::create(
+    context,
+    anims,
+    "cpu-gauge",
+    62.0,
+    RUi.lerpFloat,
+    RUi.AnimationSpec{
+      durationMs => 550.0,
+      easing => RUi.SpringEasing(180.0, 14.0, 1.0),
+    },
+  );
+
+  // Chunked time series (120 initial points; "+ Stream" appends live in O(1)).
+  reqSeries = RUiCharts.ReactiveSeries::create(
+    context,
+    "dash",
+    RUiCharts.SeriesStyle{
+      id => "rps",
+      name => "Req/s",
+      color => .Color::rgbaInt(37, 99, 235),
+      lineWidth => 2.2,
+      showArea => true,
+    },
+    Array::fillBy(120, i -> {
+      x = i.toFloat();
+      y = 420.0 + Math.sin(x * 0.14) * 110.0 + Math.cos(x * 0.37) * 45.0;
+      RUiCharts.DataPoint(x, y)
+    }),
+    32,
+  );
+  errSeries = RUiCharts.ReactiveSeries::create(
+    context,
+    "dash",
+    RUiCharts.SeriesStyle{
+      id => "err",
+      name => "Errors",
+      color => .Color::rgbaInt(239, 68, 68),
+      lineWidth => 2.0,
+      showArea => true,
+      areaTopAlpha => 0.22,
+    },
+    Array::fillBy(120, i -> {
+      x = i.toFloat();
+      y = Math.max(0.0, 28.0 + Math.sin(x * 0.23) * 18.0);
+      RUiCharts.DataPoint(x, y)
+    }),
+    32,
+  );
+  latSeries = RUiCharts.ReactiveSeries::create(
+    context,
+    "dash",
+    RUiCharts.SeriesStyle{
+      id => "p95",
+      name => "p95 Latency (ms)",
+      color => .Color::rgbaInt(16, 185, 129),
+      lineWidth => 2.2,
+      showArea => true,
+    },
+    Array::fillBy(120, i -> {
+      x = i.toFloat();
+      y = 48.0 + Math.cos(x * 0.12) * 14.0 + Math.sin(x * 0.41) * 7.0;
+      RUiCharts.DataPoint(x, y)
+    }),
+    32,
+  );
+
+  card = (keyName: String, title: String, content: RUi.Node) -> {
+    RUi.Decorated{
+      key => Some(keyName),
+      decoration => RUi.Bound(
+        cardBgProp.map(context, `dash-dec-${keyName}`, col ~>
+          (RUi.NestedDec(
+            Array[
+              RUi.ShadowDec{
+                color => .Color::rgbaInt(15, 23, 42, 30),
+                offset => Geometry.Offset(0.0, 3.0),
+                blurRadius => 8.0,
+                optCornerRadius => Some(RUi.Px(10.0)),
+              },
+              RUi.BackgroundDec{color => col, optRadius => Some(RUi.Px(10.0))},
+              RUi.PaddingDec(Geometry.Insets::all(12.0)),
+            ],
+          ) : RUi.Decoration)
+        ),
+      ),
+      child => RUi.Const(
+        RUi.Flex{
+          key => Some(`${keyName}-col`),
+          direction => RUi.Const(Ui.VerticalAxis()),
+          crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+          gap => RUi.Const(6.0),
+          items => RUi.Const(
+            RUi.NodeList::fromArray(
+              Array[
+                RUi.Text{
+                  key => Some(`${keyName}-t`),
+                  text => RUi.Const(title),
+                  font => RUi.Const(
+                    Some(
+                      RUi.FontSpec{
+                        family => "bold",
+                        size => 13.0,
+                        msdfSize => 32.0,
+                      },
+                    ),
+                  ),
+                },
+                content,
+              ],
+            ),
+          ),
+        },
+      ),
+    }
+  };
+
+  headerBar = RUi.Flex{
+    key => Some("dash-hdr"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+    gap => RUi.Const(12.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Text{
+            key => Some("dash-title"),
+            text => RUi.Const("RUi Reactive Dashboard (Chunked SKStore + GPU)"),
+            font => RUi.Const(
+              Some(
+                RUi.FontSpec{family => "bold", size => 18.0, msdfSize => 32.0},
+              ),
+            ),
+          },
+          RUi.Button{
+            key => Some("dash-stream"),
+            text => RUi.Const("+ Stream Tick"),
+            kind => RUi.Const(RUi.PrimaryButton()),
+            mode => RUi.Const(RUi.RaisedButtonMode()),
+            onPress => Some(ctx ~> {
+              n = reqSeries.unsafePointCount(ctx);
+              x = n.toFloat();
+              reqSeries.appendPoint(
+                ctx,
+                RUiCharts.DataPoint(
+                  x,
+                  430.0 + Math.sin(x * 0.17) * 140.0 + Math.cos(x * 0.5) * 40.0,
+                ),
+              );
+              errSeries.appendPoint(
+                ctx,
+                RUiCharts.DataPoint(
+                  x,
+                  Math.max(0.0, 26.0 + Math.sin(x * 0.3) * 20.0),
+                ),
+              );
+              latSeries.appendPoint(
+                ctx,
+                RUiCharts.DataPoint(x, 46.0 + Math.cos(x * 0.15) * 18.0),
+              );
+              nextSla = if (n % 2 == 0) 98.4 else 87.5;
+              nextCpu = if (n % 2 == 0) 44.0 else 79.0;
+              slaGauge.animateTo(ctx, nextSla);
+              cpuGauge.animateTo(ctx, nextCpu);
+              ctx.update()
+            }),
+          },
+          RUi.Button{
+            key => Some("dash-reset-zoom"),
+            text => RUi.Const("Reset Zoom"),
+            mode => RUi.Const(RUi.StrokedButtonMode()),
+            onPress => Some(ctx ~> {
+              sync.setDomainX(ctx, None());
+              zoomRps.set(ctx, None());
+              zoomLat.set(ctx, None());
+              ctx.update()
+            }),
+          },
+          RUi.Toggle{
+            key => Some("dash-link-zoom-tgl"),
+            label => RUi.Const("Link Zoom"),
+            kind => RUi.Const(RUi.CheckboxToggle()),
+            checked => RUi.Bound(linkZoomProp),
+            checkedProp => Some(linkZoomProp),
+          },
+          RUi.Toggle{
+            key => Some("dash-dark-tgl"),
+            label => RUi.Const("Dark"),
+            kind => RUi.Const(RUi.SwitchToggle()),
+            checked => RUi.Bound(darkProp),
+            checkedProp => Some(darkProp),
+          },
+        ],
+      ),
+    ),
+  };
+
+  topCharts = RUi.Grid{
+    key => Some("dash-row1"),
+    parentData => Some(RUi.FlexData{flex => 3}),
+    columns => RUi.Const(
+      Array[
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+      ],
+    ),
+    rows => RUi.Const(Array[RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0))]),
+    columnGap => RUi.Const(14.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          card(
+            "card-rps",
+            "Traffic & Errors (Wheel Zoom + Synced Crosshair)",
+            RUiCharts.lineAreaChart{
+              key => Some("chart-rps"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              series => Array[reqSeries, errSeries],
+              sync => Some(sync),
+              domainXProp => Some(zoomRps),
+              syncZoom => RUi.Bound(linkZoomProp),
+              theme => RUi.Bound(chartThemeProp),
+              includeZeroY => true,
+              preferredSize => Geometry.Size(160.0, 120.0),
+            },
+          ),
+          card(
+            "card-lat",
+            "p95 Latency (ms) — Independent Zoom (or toggle Link Zoom)",
+            RUiCharts.lineAreaChart{
+              key => Some("chart-lat"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              series => Array[latSeries],
+              sync => Some(sync),
+              domainXProp => Some(zoomLat),
+              syncZoom => RUi.Bound(linkZoomProp),
+              theme => RUi.Bound(chartThemeProp),
+              referenceLines => Array[
+                RUiCharts.ReferenceLine(
+                  60.0,
+                  "SLA 60ms",
+                  .Color::rgbaInt(245, 158, 11, 220),
+                ),
+              ],
+              preferredSize => Geometry.Size(160.0, 120.0),
+            },
+          ),
+        ],
+      ),
+    ),
+  };
+
+  bottomRow = RUi.Grid{
+    key => Some("dash-row2"),
+    parentData => Some(RUi.FlexData{flex => 2}),
+    columns => RUi.Const(
+      Array[
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(2.0)),
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+      ],
+    ),
+    rows => RUi.Const(Array[RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0))]),
+    columnGap => RUi.Const(14.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          card(
+            "card-bars",
+            "Regional Revenue (Grouped Batched Bar Chart)",
+            RUiCharts.barChart{
+              key => Some("chart-bars"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              seriesDefs => Array[
+                RUiCharts.BarSeriesDef(
+                  "q1",
+                  "Q1",
+                  .Color::rgbaInt(37, 99, 235),
+                ),
+                RUiCharts.BarSeriesDef(
+                  "q2",
+                  "Q2",
+                  .Color::rgbaInt(16, 185, 129),
+                ),
+                RUiCharts.BarSeriesDef(
+                  "q3",
+                  "Q3",
+                  .Color::rgbaInt(139, 92, 246),
+                ),
+              ],
+              categories => RUi.Const(
+                Array[
+                  RUiCharts.BarCategory(
+                    "EU",
+                    Array[120000.0, 145000.0, 168000.0],
+                  ),
+                  RUiCharts.BarCategory(
+                    "US",
+                    Array[185000.0, 210000.0, 240000.0],
+                  ),
+                  RUiCharts.BarCategory(
+                    "APAC",
+                    Array[92000.0, 112000.0, 138000.0],
+                  ),
+                  RUiCharts.BarCategory(
+                    "LATAM",
+                    Array[48000.0, 62000.0, 74000.0],
+                  ),
+                ],
+              ),
+              theme => RUi.Bound(chartThemeProp),
+              hoveredCategoryProp => Some(barHover),
+              preferredSize => Geometry.Size(160.0, 120.0),
+            },
+          ),
+          card(
+            "card-donut",
+            "Traffic Mix (SDF Donut)",
+            RUiCharts.donutChart{
+              key => Some("chart-donut"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              slices => RUi.Const(
+                Array[
+                  RUiCharts.SliceItem(
+                    "web",
+                    "Web",
+                    48.0,
+                    .Color::rgbaInt(37, 99, 235),
+                  ),
+                  RUiCharts.SliceItem(
+                    "api",
+                    "API",
+                    32.0,
+                    .Color::rgbaInt(16, 185, 129),
+                  ),
+                  RUiCharts.SliceItem(
+                    "mobile",
+                    "Mobile",
+                    20.0,
+                    .Color::rgbaInt(236, 72, 153),
+                  ),
+                ],
+              ),
+              centerLabel => RUi.Const("Total"),
+              theme => RUi.Bound(chartThemeProp),
+              hoveredSliceProp => Some(donutHover),
+              preferredSize => Geometry.Size(120.0, 120.0),
+            },
+          ),
+          card(
+            "card-kpis",
+            "Animated Gauges & Sparkline",
+            RUi.Flex{
+              key => Some("dash-kpi-col"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              direction => RUi.Const(Ui.VerticalAxis()),
+              crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+              gap => RUi.Const(8.0),
+              items => RUi.Const(
+                RUi.NodeList::fromArray(
+                  Array[
+                    RUi.Flex{
+                      key => Some("dash-gauges"),
+                      parentData => Some(RUi.FlexData{flex => 1}),
+                      direction => RUi.Const(Ui.HorizontalAxis()),
+                      crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+                      gap => RUi.Const(8.0),
+                      items => RUi.Const(
+                        RUi.NodeList::fromArray(
+                          Array[
+                            RUiCharts.radialGauge{
+                              key => Some("g-sla"),
+                              parentData => Some(RUi.FlexData{flex => 1}),
+                              value => RUi.Bound(slaGauge.prop()),
+                              label => RUi.Const("SLA"),
+                              color => RUi.Const(.Color::rgbaInt(16, 185, 129)),
+                              theme => RUi.Bound(chartThemeProp),
+                              preferredSize => Geometry.Size(80.0, 80.0),
+                            },
+                            RUiCharts.radialGauge{
+                              key => Some("g-cpu"),
+                              parentData => Some(RUi.FlexData{flex => 1}),
+                              value => RUi.Bound(cpuGauge.prop()),
+                              label => RUi.Const("CPU"),
+                              color => RUi.Const(.Color::rgbaInt(245, 158, 11)),
+                              theme => RUi.Bound(chartThemeProp),
+                              preferredSize => Geometry.Size(80.0, 80.0),
+                            },
+                          ],
+                        ),
+                      ),
+                    },
+                    RUi.Constrained{
+                      key => Some("dash-sp-box"),
+                      constraints => RUi.Const(
+                        RUi.BoxConstraints::tightFor{height => Some(38.0)},
+                      ),
+                      child => RUi.Const(
+                        RUiCharts.sparkline{
+                          key => Some("dash-sp"),
+                          series => reqSeries,
+                          preferredSize => Geometry.Size(120.0, 38.0),
+                        },
+                      ),
+                    },
+                  ],
+                ),
+              ),
+            },
+          ),
+        ],
+      ),
+    ),
+  };
+
+  root = RUi.ThemeScope{
+    theme => RUi.Bound(themeProp),
+    child => RUi.Const(
+      RUi.Stack{
+        key => Some("dash-root-stack"),
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Shape{
+                key => Some("dash-bg-shape"),
+                color => RUi.Bound(bgColorProp),
+              },
+              RUi.Padding{
+                key => Some("dash-pad"),
+                insets => RUi.Const(Geometry.Insets::all(16.0)),
+                child => RUi.Const(
+                  RUi.Flex{
+                    key => Some("dash-main-col"),
+                    direction => RUi.Const(Ui.VerticalAxis()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+                    gap => RUi.Const(14.0),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[headerBar, topCharts, bottomRow],
+                      ),
+                    ),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  fonts = makeFonts(context, "dashdemo");
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+    makeSupport(),
+    "dashdemo",
+    Some(lightTheme()),
+    Some(fonts),
+    None(),
+    Some(anims),
+  )
+}
+
 // The host creates and destroys the obstack around each of these calls.
 @cpp_export("SKIP_RUiDemo_init")
 fun initApp(demoId: Int, width: Int, height: Int): void {
@@ -1915,6 +2432,8 @@ fun initApp(demoId: Int, width: Int, height: Int): void {
       buildEditorDemo(context, width, height)
     } else if (demoId == demoAnimations) {
       buildAnimationsDemo(context, width, height)
+    } else if (demoId == demoDashboard) {
+      buildDashboardDemo(context, width, height)
     } else {
       buildShowcase(context, width, height)
     };

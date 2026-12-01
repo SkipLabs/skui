@@ -1,0 +1,576 @@
+module alias T = SKTest;
+
+module RUiChartsTest;
+
+// Minimal headless MockDrawable / MockSupport for `skui_rui_charts` tests.
+class ChartMockDrawable(
+  kind: String,
+  offset: Geometry.Offset,
+  dims: Geometry.Size,
+  count: Int = 1,
+) extends Ui.Drawable {
+  fun toOrigin(): this {
+    !this.offset = Geometry.Offset::zero;
+    this
+  }
+
+  fun translate(delta: Geometry.Offset): this {
+    !this.offset = this.offset + delta;
+    this
+  }
+
+  fun size(): Geometry.Size {
+    this.dims
+  }
+}
+
+class ChartMockSupport() extends Ui.DrawableSupport {
+  fun init(
+    _context: mutable SKStore.Context,
+    _drawables: SKStore.EHandle<Ui.KLayer, Ui.Drawables>,
+  ): void {
+    void
+  }
+
+  fun msdf(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _picture: Ui.Picture,
+    _conv: Geometry.Rect ~> Geometry.Rect,
+    _pxRange: Int,
+    _thickness: Float,
+    _paint: Ui.Paint,
+    _effects: Ui.TextEffects = Ui.TextEffects::none,
+  ): Ui.Drawable {
+    ChartMockDrawable("msdf", offset, size)
+  }
+
+  fun ellipse(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _paint: Ui.Paint,
+  ): Ui.Drawable {
+    ChartMockDrawable("ellipse", offset, size)
+  }
+
+  fun disk(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _paint: Ui.Paint,
+    _thickness: Float,
+  ): Ui.Drawable {
+    ChartMockDrawable("disk", offset, size)
+  }
+
+  fun roundedRectangle(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _color: .Color,
+    _radius: Float,
+    _smooth: Float = 2.0,
+    _optBorder: ?Ui.Border = None(),
+  ): Ui.Drawable {
+    ChartMockDrawable("rrect", offset, size)
+  }
+
+  fun rectangle(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _paint: Ui.Paint,
+  ): Ui.Drawable {
+    ChartMockDrawable("rect", offset, size)
+  }
+
+  fun diagonal(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _fromTopLeft: Bool,
+    _thickness: Float,
+    _color: .Color,
+  ): Ui.Drawable {
+    ChartMockDrawable("diag", offset, size)
+  }
+
+  fun triangle(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _paint: Ui.Paint,
+    _side: .UiSide,
+  ): Ui.Drawable {
+    ChartMockDrawable("tri", offset, size)
+  }
+
+  fun progress(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _progress: Float,
+    _color1: .Color,
+    _color2: .Color,
+    _thickness: Float,
+  ): Ui.Drawable {
+    ChartMockDrawable("progress", offset, size)
+  }
+
+  fun loading(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _color1: .Color,
+    _color2: .Color,
+    _step: Int,
+  ): Ui.Drawable {
+    ChartMockDrawable("loading", offset, size)
+  }
+
+  fun image(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _picture: Ui.Picture,
+  ): Ui.Drawable {
+    ChartMockDrawable("image", offset, size)
+  }
+
+  fun boxShadow(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _sigma: Float,
+    _paint: Ui.Paint,
+    _radius: Float = 0.0,
+    _shadowOffset: Geometry.Offset = Geometry.Offset::zero,
+    _spread: Float = 0.0,
+    _clip: Bool = false,
+  ): Ui.Drawable {
+    ChartMockDrawable("shadow", offset, size)
+  }
+
+  fun shape(_path: Shape.Path, _paint: Ui.Paint): Ui.Drawable {
+    ChartMockDrawable("shape", Geometry.Offset::zero, Geometry.Size::zero)
+  }
+
+  fun coloredTriangles(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    vertices: Array<Ui.ColoredVertex>,
+  ): Ui.Drawable {
+    ChartMockDrawable("mesh", offset, size, vertices.size())
+  }
+
+  fun arc(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _startAngle: Float,
+    _sweepAngle: Float,
+    _innerRadiusRatio: Float,
+    _color: .Color,
+    _roundedCaps: Bool = false,
+  ): Ui.Drawable {
+    ChartMockDrawable("arc", offset, size)
+  }
+}
+
+private fun assertNear(
+  actual: Float,
+  expected: Float,
+  eps: Float = 1e-2,
+): void {
+  T.expectTrue(
+    Math.abs(actual - expected) <= eps,
+    `expected ${expected} +/- ${eps}, got ${actual}`,
+  )
+}
+
+@test
+fun chunkedSeriesO1AppendAndCellEditIsolation(): void {
+  context = SKStore.Context::create{}.mclone();
+  pts = Array::fillBy(48, i ->
+    RUiCharts.DataPoint(i.toFloat(), (i * 2).toFloat())
+  );
+  series = RUiCharts.ReactiveSeries::create(
+    context,
+    "chunk-iso",
+    RUiCharts.SeriesStyle{
+      id => "cpu",
+      name => "CPU",
+      color => .Color::rgbaInt(37, 99, 235),
+    },
+    pts,
+    16,
+  );
+  chunkTicks = series
+    .statsHandle()
+    .map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      RUi.stageDir("chunk-iso", "ticks"),
+      (ctx, writer, key, _vals) ~>
+        writer.set(key, SKStore.IntFile(ctx.getTick().value))
+      ,
+    );
+  context.update();
+
+  t0 = chunkTicks.unsafeGet(context, SKStore.IID(0)).value;
+  t1 = chunkTicks.unsafeGet(context, SKStore.IID(1)).value;
+  t2 = chunkTicks.unsafeGet(context, SKStore.IID(2)).value;
+
+  // Streaming append lands in chunk #3 -> chunks #0, #1, #2 NEVER wake up!
+  series.appendPoint(context, RUiCharts.DataPoint(48.0, 96.0));
+  context.update();
+  T.expectEq(series.unsafePointCount(context), 49);
+  T.expectEq(chunkTicks.unsafeGet(context, SKStore.IID(0)).value, t0);
+  T.expectEq(chunkTicks.unsafeGet(context, SKStore.IID(1)).value, t1);
+  T.expectEq(chunkTicks.unsafeGet(context, SKStore.IID(2)).value, t2);
+  t3 = chunkTicks.unsafeGet(context, SKStore.IID(3)).value;
+  T.expectTrue(t3 > t2);
+
+  // In-place cell edit at index 5 (chunk #0) -> chunks #1, #2, #3 NEVER wake up!
+  series.setPoint(context, 5, RUiCharts.DataPoint(5.0, 500.0));
+  context.update();
+  T.expectTrue(chunkTicks.unsafeGet(context, SKStore.IID(0)).value > t0);
+  T.expectEq(chunkTicks.unsafeGet(context, SKStore.IID(1)).value, t1);
+  T.expectEq(chunkTicks.unsafeGet(context, SKStore.IID(2)).value, t2);
+  T.expectEq(chunkTicks.unsafeGet(context, SKStore.IID(3)).value, t3);
+  assertNear(series.unsafeOverallStats(context).maxY, 500.0)
+}
+
+@test
+fun lodMinMaxEnvelopePreservesSpikesAndCullsOffscreenChunks(): void {
+  context = SKStore.Context::create{}.mclone();
+  pts = Array::fillBy(2000, i -> {
+    y = if (i == 1234) {
+      999.0
+    } else if (i == 1235) {
+      -500.0
+    } else {
+      Math.sin(i.toFloat() * 0.05) * 10.0
+    };
+    RUiCharts.DataPoint(i.toFloat(), y)
+  });
+  series = RUiCharts.ReactiveSeries::create(
+    context,
+    "lod-test",
+    RUiCharts.SeriesStyle{
+      id => "sig",
+      name => "Signal",
+      color => .Color::rgbaInt(16, 185, 129),
+    },
+    pts,
+    64,
+  );
+  context.update();
+
+  // Sample [1000, 1500] into 40 buckets (500 raw points -> decimated to <= 162 pts).
+  sampled = series.sampleVisible(context, 1000.0, 1500.0, 40);
+  T.expectTrue(
+    sampled.size() <= 164,
+    `expected decimated <= 164 pts, got ${sampled.size()}`,
+  );
+  T.expectTrue(sampled.any(p -> Math.abs(p.y - 999.0) < 0.01));
+  T.expectTrue(sampled.any(p -> Math.abs(p.y - (-500.0)) < 0.01));
+
+  // O(log N) nearestPoint lookup finds the exact spike.
+  near = series.nearestPoint(context, 1234.2).fromSome();
+  assertNear(near.x, 1234.0);
+  assertNear(near.y, 999.0)
+}
+
+@test
+fun scalesNiceTicksAndCompactFormatting(): void {
+  dom = RUiCharts.Domain(0.0, 100.0);
+  sc = RUiCharts.LinearScale(dom, 200.0, 20.0);
+  assertNear(sc.toPixel(0.0), 200.0);
+  assertNear(sc.toPixel(100.0), 20.0);
+  assertNear(sc.toPixel(50.0), 110.0);
+  assertNear(sc.fromPixel(sc.toPixel(37.5)), 37.5);
+
+  ticks = RUiCharts.niceTicks(RUiCharts.Domain(0.0, 93.0), 5);
+  T.expectTrue(ticks.size() >= 4 && ticks.size() <= 7);
+
+  z = dom.zoomAround(50.0, 0.5);
+  assertNear(z.min, 25.0);
+  assertNear(z.max, 75.0);
+
+  T.expectEq(RUiCharts.formatCompactNumber(0.0), "0");
+  T.expectEq(RUiCharts.formatCompactNumber(1500.0), "1.5k");
+  T.expectEq(RUiCharts.formatCompactNumber(2500000.0), "2.5M");
+  T.expectEq(RUiCharts.formatCompactNumber(-42.5), "-42.5")
+}
+
+@test
+fun synchronizedCrosshairZeroRepaintOfAxesAndSeries(): void {
+  context = SKStore.Context::create{}.mclone();
+  sync = RUiCharts.ChartSyncGroup::create(context, "dash-sync");
+
+  s1 = RUiCharts.ReactiveSeries::create(
+    context,
+    "dash-s1",
+    RUiCharts.SeriesStyle{
+      id => "rev",
+      name => "Revenue",
+      color => .Color::rgbaInt(37, 99, 235),
+      showArea => true,
+    },
+    Array::fillBy(60, i ->
+      RUiCharts.DataPoint(i.toFloat(), 50.0 + i.toFloat())
+    ),
+    32,
+  );
+  s2 = RUiCharts.ReactiveSeries::create(
+    context,
+    "dash-s2",
+    RUiCharts.SeriesStyle{
+      id => "lat",
+      name => "Latency",
+      color => .Color::rgbaInt(236, 72, 153),
+    },
+    Array::fillBy(60, i ->
+      RUiCharts.DataPoint(i.toFloat(), 120.0 - i.toFloat())
+    ),
+    32,
+  );
+
+  root = RUi.Grid{
+    key => Some("dash-grid"),
+    columns => RUi.Const(Array[RUi.GridFr(1.0), RUi.GridFr(1.0)]),
+    rows => RUi.Const(Array[RUi.GridFr(1.0)]),
+    columnGap => RUi.Const(12.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUiCharts.lineAreaChart{
+            key => Some("c1"),
+            series => Array[s1],
+            sync => Some(sync),
+            syncZoom => RUi.Const(true),
+            showLegend => false,
+          },
+          RUiCharts.lineAreaChart{
+            key => Some("c2"),
+            series => Array[s2],
+            sync => Some(sync),
+            syncZoom => RUi.Const(true),
+            showLegend => false,
+          },
+        ],
+      ),
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(800.0, 300.0),
+    ChartMockSupport(),
+    "dash-sync-test",
+  );
+  paintTick = pipe.paintHdl.map(
+    RUi.ElementId::keyType,
+    SKStore.IntFile::type,
+    context,
+    RUi.stageDir("dash-sync-test", "ptick"),
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(ctx.getTick().value))
+    ,
+  );
+  context.update();
+
+  c1Stack = RUi.ElementId::root.child(RUi.NamedKey("c1"))
+    .child(RUi.NamedKey("c1-clip"))
+    .child(RUi.NamedKey("c1-stack"));
+  c2Stack = RUi.ElementId::root.child(RUi.NamedKey("c2"))
+    .child(RUi.NamedKey("c2-clip"))
+    .child(RUi.NamedKey("c2-stack"));
+
+  c1AxesId = c1Stack.child(RUi.NamedKey("c1-axes"));
+  c1SerId = c1Stack
+    .child(RUi.NamedKey("c1-scomp-rev"))
+    .child(RUi.NamedKey("c1-series-rev"));
+  c1OvId = c1Stack.child(RUi.NamedKey("c1-overlay"));
+
+  c2AxesId = c2Stack.child(RUi.NamedKey("c2-axes"));
+  c2SerId = c2Stack
+    .child(RUi.NamedKey("c2-scomp-lat"))
+    .child(RUi.NamedKey("c2-series-lat"));
+  c2OvId = c2Stack.child(RUi.NamedKey("c2-overlay"));
+
+  // Initially overlays emit 0 drawables (no hover).
+  T.expectEq(pipe.paintHdl.unsafeGet(context, c1OvId).drawables.size(), 0);
+  T.expectEq(pipe.paintHdl.unsafeGet(context, c2OvId).drawables.size(), 0);
+
+  c1Axes0 = paintTick.unsafeGet(context, c1AxesId).value;
+  c1Ser0 = paintTick.unsafeGet(context, c1SerId).value;
+  c2Axes0 = paintTick.unsafeGet(context, c2AxesId).value;
+  c2Ser0 = paintTick.unsafeGet(context, c2SerId).value;
+
+  // Hover Chart 1 plot area -> BOTH overlays draw synchronized crosshair,
+  // while BOTH axes and BOTH series have ZERO repaint!!
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerMove{position => Geometry.Offset(200.0, 120.0), timeMs => 10},
+  );
+  T.expectTrue(sync.hoveredX.unsafeGet(context).isSome());
+  T.expectTrue(pipe.paintHdl.unsafeGet(context, c1OvId).drawables.size() > 0);
+  T.expectTrue(pipe.paintHdl.unsafeGet(context, c2OvId).drawables.size() > 0);
+  T.expectEq(paintTick.unsafeGet(context, c1AxesId).value, c1Axes0);
+  T.expectEq(paintTick.unsafeGet(context, c1SerId).value, c1Ser0);
+  T.expectEq(paintTick.unsafeGet(context, c2AxesId).value, c2Axes0);
+  T.expectEq(paintTick.unsafeGet(context, c2SerId).value, c2Ser0);
+
+  // Streaming append to s1 wakes Chart 1, NEVER Chart 2's series!
+  s1.appendPoint(context, RUiCharts.DataPoint(60.0, 120.0));
+  context.update();
+  T.expectTrue(paintTick.unsafeGet(context, c1SerId).value > c1Ser0);
+  T.expectEq(paintTick.unsafeGet(context, c2SerId).value, c2Ser0);
+
+  // Wheel zoom over Chart 1 sets shared `sync.domainX`.
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerWheel{
+      position => Geometry.Offset(200.0, 120.0),
+      deltaY => -120.0,
+      timeMs => 20,
+    },
+  );
+  T.expectTrue(sync.domainX.unsafeGet(context).isSome());
+
+  // Pointer leave clears synchronized crosshair across both charts.
+  _ = pipe.dispatch(context, RUi.PointerLeave{timeMs => 30});
+  T.expectTrue(sync.hoveredX.unsafeGet(context).isNone());
+  T.expectEq(pipe.paintHdl.unsafeGet(context, c1OvId).drawables.size(), 0);
+  T.expectEq(pipe.paintHdl.unsafeGet(context, c2OvId).drawables.size(), 0)
+}
+
+@test
+fun barChartDonutGaugeAndSparklineRenderCleanly(): void {
+  context = SKStore.Context::create{}.mclone();
+  anims = RUi.AnimationStore::create(context, "dash-widgets");
+  gaugeAnim = RUi.AnimatedProp::create(
+    context,
+    anims,
+    "sla",
+    72.0,
+    RUi.lerpFloat,
+    RUi.AnimationSpec{durationMs => 200.0, easing => RUi.LinearEasing()},
+  );
+  barHover = RUi.Prop::create(context, "dash-bar-hov", (None() : ?Int));
+  donutHover = RUi.Prop::create(context, "dash-donut-hov", (None() : ?String));
+  sparkSeries = RUiCharts.ReactiveSeries::create(
+    context,
+    "dash-sp",
+    RUiCharts.SeriesStyle{
+      id => "sp",
+      name => "Trend",
+      color => .Color::rgbaInt(16, 185, 129),
+    },
+    Array[
+      RUiCharts.DataPoint(0.0, 10.0),
+      RUiCharts.DataPoint(1.0, 22.0),
+      RUiCharts.DataPoint(2.0, 18.0),
+      RUiCharts.DataPoint(3.0, 35.0),
+    ],
+  );
+
+  root = RUi.Grid{
+    key => Some("w-grid"),
+    columns => RUi.Const(Array[RUi.GridFr(1.0), RUi.GridFr(1.0)]),
+    rows => RUi.Const(Array[RUi.GridFr(1.0), RUi.GridFr(1.0)]),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUiCharts.barChart{
+            key => Some("bars"),
+            seriesDefs => Array[
+              RUiCharts.BarSeriesDef("a", "Q1", .Color::rgbaInt(37, 99, 235)),
+              RUiCharts.BarSeriesDef("b", "Q2", .Color::rgbaInt(16, 185, 129)),
+            ],
+            categories => RUi.Const(
+              Array[
+                RUiCharts.BarCategory("North", Array[40.0, 55.0]),
+                RUiCharts.BarCategory("South", Array[30.0, 48.0]),
+              ],
+            ),
+            mode => RUiCharts.StackedBars(),
+            hoveredCategoryProp => Some(barHover),
+          },
+          RUiCharts.donutChart{
+            key => Some("donut"),
+            slices => RUi.Const(
+              Array[
+                RUiCharts.SliceItem(
+                  "web",
+                  "Web",
+                  60.0,
+                  .Color::rgbaInt(37, 99, 235),
+                ),
+                RUiCharts.SliceItem(
+                  "api",
+                  "API",
+                  40.0,
+                  .Color::rgbaInt(236, 72, 153),
+                ),
+              ],
+            ),
+            centerLabel => RUi.Const("Traffic"),
+            hoveredSliceProp => Some(donutHover),
+          },
+          RUiCharts.radialGauge{
+            key => Some("gauge"),
+            value => RUi.Bound(gaugeAnim.prop()),
+            label => RUi.Const("SLA"),
+          },
+          RUiCharts.sparkline{key => Some("spark"), series => sparkSeries},
+        ],
+      ),
+    ),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(600.0, 400.0),
+    ChartMockSupport(),
+    "dash-widgets",
+    None(),
+    None(),
+    None(),
+    Some(anims),
+  );
+  context.update();
+
+  // All 4 charts emit drawables cleanly in drawList.
+  draws = pipe.drawList(context);
+  T.expectTrue(draws.size() >= 6);
+
+  // Hover inside Donut hole -> None(), then on Donut right ring -> Some("web").
+  donutId = RUi.ElementId::root.child(RUi.NamedKey("donut")).child(
+    RUi.NamedKey("donut-canvas"),
+  );
+  dg = pipe.geometryHdl.unsafeGet(context, donutId);
+  cx = dg.offset.dx + dg.size.width * 0.5;
+  cy = dg.offset.dy + dg.size.height * 0.5;
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerMove{position => Geometry.Offset(cx, cy), timeMs => 5},
+  );
+  T.expectEq(donutHover.unsafeGet(context), (None() : ?String));
+  ringR = Math.min(dg.size.width, dg.size.height) * 0.4;
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerMove{position => Geometry.Offset(cx + ringR, cy), timeMs => 10},
+  );
+  T.expectEq(donutHover.unsafeGet(context), Some("web"));
+
+  // Hover over BarChart first category (cell (0,0) is x=0..300, y=0..200 -> hit at (100, 100)).
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerMove{position => Geometry.Offset(100.0, 100.0), timeMs => 20},
+  );
+  T.expectEq(barHover.unsafeGet(context), Some(0));
+
+  // Animate RadialGauge via FrameTick!
+  gaugeAnim.animateTo(context, 96.0, None(), Some(0.0));
+  context.update();
+  _ = pipe.dispatch(context, RUi.FrameTick{timeMs => 200});
+  assertNear(gaugeAnim.unsafeValue(context), 96.0)
+}
+
+module end;

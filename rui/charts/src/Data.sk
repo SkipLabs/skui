@@ -1,0 +1,474 @@
+module RUiCharts;
+
+// ============================================================================
+// Chunked Reactive Chart Data Store (`Data.sk`)
+//
+// Stores time-series / numeric series in fixed-size SKStore chunks (`chunkId =
+// index / chunkSize`) so:
+// - Appending live streaming points or editing a single spreadsheet cell updates
+//   ONLY its own chunk key in SKStore (O(1) invalidation).
+// - Per-chunk `ChunkStats` (minX/maxX/minY/maxY/count) are projected lazily so
+//   domain calculation and viewport culling skip off-screen chunks completely.
+// - Automatic min/max envelope decimation (`sampleVisible`) caps rendered
+//   vertices proportionally to pixel width while preserving every peak/trough.
+// ============================================================================
+
+class DataPoint(
+  x: Float,
+  y: Float,
+  optLabel: ?String = None(),
+) uses Hashable, Equality
+
+class ChunkStats(
+  minX: Float,
+  maxX: Float,
+  minY: Float,
+  maxY: Float,
+  count: Int,
+) extends SKStore.File uses Hashable, Equality {
+  const empty: ChunkStats = ChunkStats(0.0, 0.0, 0.0, 0.0, 0);
+
+  fun isEmpty(): Bool {
+    this.count <= 0
+  }
+
+  fun overlapsX(lo: Float, hi: Float): Bool {
+    !this.isEmpty() && this.maxX >= lo && this.minX <= hi
+  }
+
+  fun merge(other: ChunkStats): ChunkStats {
+    if (this.isEmpty()) return other;
+    if (other.isEmpty()) return this;
+    ChunkStats(
+      Math.min(this.minX, other.minX),
+      Math.max(this.maxX, other.maxX),
+      Math.min(this.minY, other.minY),
+      Math.max(this.maxY, other.maxY),
+      this.count + other.count,
+    )
+  }
+
+  static fun fromPoints(points: Array<DataPoint>): ChunkStats {
+    if (points.isEmpty()) return static::empty;
+    minX = points[0].x;
+    maxX = points[0].x;
+    minY = points[0].y;
+    maxY = points[0].y;
+    for (p in points) {
+      if (p.x < minX) !minX = p.x;
+      if (p.x > maxX) !maxX = p.x;
+      if (p.y < minY) !minY = p.y;
+      if (p.y > maxY) !maxY = p.y
+    };
+    ChunkStats(minX, maxX, minY, maxY, points.size())
+  }
+}
+
+class DataChunk(
+  points: Array<DataPoint>,
+  stats: ChunkStats,
+) extends SKStore.File uses Equality {
+  static fun fromPoints(points: Array<DataPoint>): DataChunk {
+    DataChunk(points, ChunkStats::fromPoints(points))
+  }
+}
+
+class SeriesMeta(
+  chunkCount: Int,
+  totalCount: Int,
+) extends SKStore.File uses Equality
+
+// Visual styling metadata for a single chart series.
+class SeriesStyle{
+  id: String,
+  name: String,
+  color: .Color,
+  lineWidth: Float = 2.0,
+  showArea: Bool = false,
+  areaTopAlpha: Float = 0.28,
+  areaBottomAlpha: Float = 0.02,
+} uses Hashable, Equality
+
+// Reactive chunked series backed by SKStore input + derived directories.
+class ReactiveSeries private (
+  id: String,
+  style: SeriesStyle,
+  chunkSize: Int,
+  private chunksHdl: SKStore.EHandle<SKStore.IID, DataChunk>,
+  private statsHdl: SKStore.EHandle<SKStore.IID, ChunkStats>,
+  private metaHdl: SKStore.EHandle<SKStore.UnitID, SeriesMeta>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String,
+    style: SeriesStyle,
+    initialPoints: Array<DataPoint> = Array[],
+    chunkSize: Int = 256,
+  ): ReactiveSeries {
+    cs = Math.max(16, chunkSize);
+    baseDir = RUi.stageDir(`${prefix}-series`, style.id);
+    chunksHdl = RUi.makeInputDir(
+      SKStore.IID::keyType,
+      DataChunk::type,
+      context,
+      baseDir.sub("chunks"),
+    );
+    statsHdl = chunksHdl.map(
+      SKStore.IID::keyType,
+      ChunkStats::type,
+      context,
+      baseDir.sub("stats"),
+      (_ctx, writer, key, values) ~> {
+        writer.set(key, values.first.stats)
+      },
+    );
+    metaHdl = RUi.makeInputDir(
+      SKStore.UnitID::keyType,
+      SeriesMeta::type,
+      context,
+      baseDir.sub("meta"),
+      Array[(SKStore.UnitID::singleton, SeriesMeta(0, 0))],
+    );
+    series = ReactiveSeries(style.id, style, cs, chunksHdl, statsHdl, metaHdl);
+    if (!initialPoints.isEmpty()) {
+      series.setPoints(context, initialPoints)
+    };
+    series
+  }
+
+  fun chunksHandle(): SKStore.EHandle<SKStore.IID, DataChunk> {
+    this.chunksHdl
+  }
+
+  fun statsHandle(): SKStore.EHandle<SKStore.IID, ChunkStats> {
+    this.statsHdl
+  }
+
+  // Replaces all points while writing only chunks whose contents changed.
+  fun setPoints(
+    context: mutable SKStore.Context,
+    points: Array<DataPoint>,
+  ): void {
+    RUi.assertOutsideComputation(context);
+    prevMeta = this.metaHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    n = points.size();
+    nextChunkCount = if (n == 0) 0 else {
+      (n + this.chunkSize - 1) / this.chunkSize
+    };
+    for (ci in Range(0, nextChunkCount)) {
+      start = ci * this.chunkSize;
+      end = Math.min(n, start + this.chunkSize);
+      chunk = DataChunk::fromPoints(points.slice(start, end));
+      existing = this.chunksHdl.unsafeMaybeGet(context, SKStore.IID(ci));
+      if (existing != Some(chunk)) {
+        RUi.writeValue(context, this.chunksHdl, SKStore.IID(ci), chunk)
+      }
+    };
+    // Remove trailing chunks if series shrunk.
+    if (prevMeta.chunkCount > nextChunkCount) {
+      for (ci in Range(nextChunkCount, prevMeta.chunkCount)) {
+        RUi.removeValue(context, this.chunksHdl, SKStore.IID(ci))
+      }
+    };
+    nextMeta = SeriesMeta(nextChunkCount, n);
+    if (prevMeta != nextMeta) {
+      RUi.writeValue(context, this.metaHdl, SKStore.UnitID::singleton, nextMeta)
+    }
+  }
+
+  // O(1) streaming append: modifies ONLY the last chunk key in SKStore!
+  fun appendPoint(context: mutable SKStore.Context, point: DataPoint): void {
+    RUi.assertOutsideComputation(context);
+    meta = this.metaHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    idx = meta.totalCount;
+    ci = idx / this.chunkSize;
+    curPts = this.chunksHdl.unsafeMaybeGet(context, SKStore.IID(ci))
+      .map(c -> c.points)
+      .default(Array[]);
+    nextChunk = DataChunk::fromPoints(curPts.concat(Array[point]));
+    RUi.writeValue(context, this.chunksHdl, SKStore.IID(ci), nextChunk);
+    nextChunks = Math.max(meta.chunkCount, ci + 1);
+    RUi.writeValue(
+      context,
+      this.metaHdl,
+      SKStore.UnitID::singleton,
+      SeriesMeta(nextChunks, idx + 1),
+    )
+  }
+
+  // O(1) in-place point edit (ideal for live spreadsheet cell -> chart binding):
+  // modifies ONLY `index / chunkSize` in SKStore!
+  fun setPoint(
+    context: mutable SKStore.Context,
+    index: Int,
+    point: DataPoint,
+  ): void {
+    RUi.assertOutsideComputation(context);
+    meta = this.metaHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    if (index < 0 || index >= meta.totalCount) return void;
+    ci = index / this.chunkSize;
+    localIdx = index % this.chunkSize;
+    this.chunksHdl.unsafeMaybeGet(context, SKStore.IID(ci)).each(chunk -> {
+      if (localIdx < chunk.points.size() && chunk.points[localIdx] != point) {
+        arr = chunk.points.clone();
+        arr.set(localIdx, point);
+        RUi.writeValue(
+          context,
+          this.chunksHdl,
+          SKStore.IID(ci),
+          DataChunk::fromPoints(arr.chill()),
+        )
+      }
+    })
+  }
+
+  fun pointCount(context: mutable SKStore.Context): Int {
+    this.metaHdl.get(context, SKStore.UnitID::singleton).totalCount
+  }
+
+  fun unsafePointCount(context: readonly SKStore.Context): Int {
+    this.metaHdl.unsafeGet(context, SKStore.UnitID::singleton).totalCount
+  }
+
+  fun chunkCount(context: mutable SKStore.Context): Int {
+    this.metaHdl.get(context, SKStore.UnitID::singleton).chunkCount
+  }
+
+  // Tracked aggregate stats across all chunks (reads only lightweight `statsHdl`).
+  fun overallStats(context: mutable SKStore.Context): ChunkStats {
+    meta = this.metaHdl.get(context, SKStore.UnitID::singleton);
+    acc = ChunkStats::empty;
+    for (ci in Range(0, meta.chunkCount)) {
+      this.statsHdl.maybeGet(context, SKStore.IID(ci)).each(st ->
+        !acc = acc.merge(st)
+      )
+    };
+    acc
+  }
+
+  // Untracked aggregate stats (for outside-graph event/zoom helpers).
+  fun unsafeOverallStats(context: readonly SKStore.Context): ChunkStats {
+    meta = this.metaHdl.unsafeGet(context, SKStore.UnitID::singleton);
+    acc = ChunkStats::empty;
+    for (ci in Range(0, meta.chunkCount)) {
+      this.statsHdl.unsafeMaybeGet(context, SKStore.IID(ci)).each(st ->
+        !acc = acc.merge(st)
+      )
+    };
+    acc
+  }
+
+  // Tracked visible sampling with automatic chunk culling and min/max envelope
+  // LOD decimation. Never reads points of chunks outside `[viewMinX, viewMaxX]`.
+  fun sampleVisible(
+    context: mutable SKStore.Context,
+    viewMinX: Float,
+    viewMaxX: Float,
+    maxBuckets: Int = 512,
+  ): Array<DataPoint> {
+    meta = this.metaHdl.get(context, SKStore.UnitID::singleton);
+    if (meta.chunkCount == 0 || viewMaxX < viewMinX) return Array[];
+
+    // 1. Collect overlapping chunk IDs using lightweight `statsHdl` only.
+    visibleChunkIds = mutable Vector<Int>[];
+    visibleCount = 0;
+    for (ci in Range(0, meta.chunkCount)) {
+      this.statsHdl.maybeGet(context, SKStore.IID(ci)).each(st -> {
+        if (st.overlapsX(viewMinX, viewMaxX)) {
+          visibleChunkIds.push(ci);
+          !visibleCount = visibleCount + st.count
+        }
+      })
+    };
+    if (visibleChunkIds.isEmpty()) return Array[];
+
+    // Include immediate neighbor chunks (1 before, 1 after) so lines enter/exit
+    // viewport boundaries cleanly without clipping gaps.
+    firstCi = visibleChunkIds[0];
+    lastCi = visibleChunkIds[visibleChunkIds.size() - 1];
+    optPrevPoint: ?DataPoint = if (firstCi > 0) {
+      this.chunksHdl.maybeGet(context, SKStore.IID(firstCi - 1)).flatMap(ch ->
+        if (ch.points.isEmpty()) None() else {
+          Some(ch.points[ch.points.size() - 1])
+        }
+      )
+    } else {
+      None()
+    };
+    optNextPoint: ?DataPoint = if (lastCi + 1 < meta.chunkCount) {
+      this.chunksHdl.maybeGet(context, SKStore.IID(lastCi + 1)).flatMap(ch ->
+        if (ch.points.isEmpty()) None() else Some(ch.points[0])
+      )
+    } else {
+      None()
+    };
+
+    buckets = Math.max(16, maxBuckets);
+    // 2. Fast path: total points fit budget -> emit visible slice directly.
+    if (visibleCount <= buckets * 2) {
+      out = mutable Vector<DataPoint>[];
+      optPrevPoint.each(p -> out.push(p));
+      for (ci in visibleChunkIds) {
+        this.chunksHdl.maybeGet(context, SKStore.IID(ci)).each(ch -> {
+          for (p in ch.points) {
+            out.push(p)
+          }
+        })
+      };
+      optNextPoint.each(p -> out.push(p));
+      return out.toArray()
+    };
+
+    // 3. Min/Max envelope decimation into `buckets` X-columns: preserves every
+    //    local spike and trough visually in O(visiblePoints) with <= 4*buckets
+    //    emitted vertices.
+    span = Math.max(1e-9, viewMaxX - viewMinX);
+    bFirst = Array::mfill(buckets, (None() : ?DataPoint));
+    bMin = Array::mfill(buckets, (None() : ?DataPoint));
+    bMax = Array::mfill(buckets, (None() : ?DataPoint));
+    bLast = Array::mfill(buckets, (None() : ?DataPoint));
+
+    for (ci in visibleChunkIds) {
+      this.chunksHdl.maybeGet(context, SKStore.IID(ci)).each(ch -> {
+        for (p in ch.points) {
+          if (p.x < viewMinX || p.x > viewMaxX) continue;
+          bi = Math.clamp(
+            Math.floor(((p.x - viewMinX) / span) * buckets.toFloat()).toInt(),
+            0,
+            buckets - 1,
+          );
+          if (bFirst[bi].isNone()) {
+            bFirst.set(bi, Some(p));
+            bMin.set(bi, Some(p));
+            bMax.set(bi, Some(p));
+            bLast.set(bi, Some(p))
+          } else {
+            bMin[bi].each(curMin -> {
+              if (p.y < curMin.y) bMin.set(bi, Some(p))
+            });
+            bMax[bi].each(curMax -> {
+              if (p.y > curMax.y) bMax.set(bi, Some(p))
+            });
+            bLast.set(bi, Some(p))
+          }
+        }
+      })
+    };
+
+    out = mutable Vector<DataPoint>[];
+    optPrevPoint.each(p -> out.push(p));
+    for (bi in Range(0, buckets)) {
+      bFirst[bi].each(first -> {
+        lo = bMin[bi].fromSome();
+        hi = bMax[bi].fromSome();
+        last = bLast[bi].fromSome();
+        out.push(first);
+        // Emit min and max in chronological X order to preserve slope direction.
+        if (lo.x <= hi.x) {
+          if (lo != first) out.push(lo);
+          if (hi != lo && hi != first) out.push(hi)
+        } else {
+          if (hi != first) out.push(hi);
+          if (lo != hi && lo != first) out.push(lo)
+        };
+        if (last != first && last != lo && last != hi) {
+          out.push(last)
+        }
+      })
+    };
+    optNextPoint.each(p -> out.push(p));
+    out.toArray()
+  }
+
+  // O(log N) lookup of the point closest to `targetX` (tracked read inside
+  // crosshair overlay; reads ONLY the chunk overlapping `targetX`).
+  fun nearestPoint(
+    context: mutable SKStore.Context,
+    targetX: Float,
+  ): ?DataPoint {
+    meta = this.metaHdl.get(context, SKStore.UnitID::singleton);
+    if (meta.chunkCount == 0) return None();
+
+    // Find chunk whose [minX, maxX] contains targetX, or closest chunk.
+    bestChunk = -1;
+    bestChunkDist = Float::inf;
+    for (ci in Range(0, meta.chunkCount)) {
+      this.statsHdl.maybeGet(context, SKStore.IID(ci)).each(st -> {
+        if (!st.isEmpty()) {
+          d = if (targetX < st.minX) {
+            st.minX - targetX
+          } else if (targetX > st.maxX) {
+            targetX - st.maxX
+          } else {
+            0.0
+          };
+          if (d < bestChunkDist) {
+            !bestChunkDist = d;
+            !bestChunk = ci
+          }
+        }
+      })
+    };
+    if (bestChunk < 0) return None();
+
+    this.chunksHdl.maybeGet(context, SKStore.IID(bestChunk)).flatMap(ch -> {
+      pts = ch.points;
+      n = pts.size();
+      if (n == 0) return None();
+      // Binary search for insertion index assuming ascending X; fall back to
+      // checking neighbors for exact closest match.
+      lo = 0;
+      hi = n - 1;
+      while (lo < hi) {
+        mid = (lo + hi) / 2;
+        if (pts[mid].x < targetX) {
+          !lo = mid + 1
+        } else {
+          !hi = mid
+        }
+      };
+      best = pts[lo];
+      bestDist = Math.abs(best.x - targetX);
+      if (lo > 0) {
+        prev = pts[lo - 1];
+        dPrev = Math.abs(prev.x - targetX);
+        if (dPrev < bestDist) {
+          !best = prev;
+          !bestDist = dPrev
+        }
+      };
+      Some(best)
+    })
+  }
+}
+
+// Data models for Bar & Donut/Pie charts.
+
+class BarSeriesDef(
+  id: String,
+  name: String,
+  color: .Color,
+) uses Hashable, Equality
+
+class BarCategory(label: String, values: Array<Float>) uses Hashable, Equality
+
+base class BarMode uses Hashable, Equality {
+  children =
+  | GroupedBars()
+  | StackedBars()
+}
+
+class SliceItem(
+  id: String,
+  label: String,
+  value: Float,
+  color: .Color,
+) uses Hashable, Equality
+
+class ReferenceLine(
+  value: Float,
+  label: String,
+  color: .Color,
+) uses Hashable, Equality
+
+module end;

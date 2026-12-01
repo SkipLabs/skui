@@ -1,0 +1,206 @@
+module RUiCharts;
+
+// ============================================================================
+// Domains, Linear Scales, Nice Ticks, Formatting & `ChartSyncGroup`
+// ============================================================================
+
+value class Domain(min: Float, max: Float) uses Hashable, Equality, Show {
+  fun span(): Float {
+    this.max - this.min
+  }
+
+  fun isValid(): Bool {
+    this.max >= this.min
+  }
+
+  fun contains(v: Float): Bool {
+    v >= this.min && v <= this.max
+  }
+
+  fun union(other: Domain): Domain {
+    Domain(Math.min(this.min, other.min), Math.max(this.max, other.max))
+  }
+
+  // Adds proportional headroom/footroom so lines don't touch the plot border.
+  fun padded(ratio: Float = 0.08): Domain {
+    s = this.span();
+    if (s <= 1e-9) {
+      pad = Math.max(1.0, Math.abs(this.min) * 0.1);
+      Domain(this.min - pad, this.max + pad)
+    } else {
+      pad = s * ratio;
+      Domain(this.min - pad, this.max + pad)
+    }
+  }
+
+  // Ensures domain includes 0.0 (standard for bar/area charts).
+  fun includeZero(): Domain {
+    Domain(Math.min(0.0, this.min), Math.max(0.0, this.max))
+  }
+
+  // Zooms around `anchorValue` by `factor` (< 1 zooms in, > 1 zooms out).
+  fun zoomAround(anchorValue: Float, factor: Float): Domain {
+    f = Math.clamp(factor, 0.05, 20.0);
+    nextMin = anchorValue - (anchorValue - this.min) * f;
+    nextMax = anchorValue + (this.max - anchorValue) * f;
+    if (nextMax - nextMin < 1e-6) this else Domain(nextMin, nextMax)
+  }
+
+  fun toString(): String {
+    `Domain(${this.min}, ${this.max})`
+  }
+}
+
+// Linear mapping between data domain `[domain.min, domain.max]` and pixel
+// coordinates `[rangeStart, rangeEnd]` (note: Y axis typically maps min -> bottom,
+// max -> top, so `rangeStart > rangeEnd`).
+value class LinearScale(
+  domain: Domain,
+  rangeStart: Float,
+  rangeEnd: Float,
+) uses Hashable, Equality {
+  fun toPixel(value: Float): Float {
+    span = this.domain.span();
+    if (Math.abs(span) <= 1e-9) {
+      0.5 * (this.rangeStart + this.rangeEnd)
+    } else {
+      t = (value - this.domain.min) / span;
+      this.rangeStart + t * (this.rangeEnd - this.rangeStart)
+    }
+  }
+
+  fun fromPixel(px: Float): Float {
+    rSpan = this.rangeEnd - this.rangeStart;
+    if (Math.abs(rSpan) <= 1e-9) {
+      this.domain.min
+    } else {
+      t = (px - this.rangeStart) / rSpan;
+      this.domain.min + t * this.domain.span()
+    }
+  }
+}
+
+// Computes Heckbert 1-2-5-10 nice tick marks covering `domain`.
+fun niceTicks(domain: Domain, targetCount: Int = 5): Array<Float> {
+  span = domain.span();
+  count = Math.max(2, targetCount);
+  if (span <= 1e-9) {
+    return Array[domain.min]
+  };
+  rawStep = span / (count - 1).toFloat();
+  exp10 = Math.floor(Math.log10(rawStep));
+  mag = Math.pow(10.0, exp10);
+  norm = rawStep / mag;
+  niceFactor = if (norm <= 1.5) {
+    1.0
+  } else if (norm <= 3.0) {
+    2.0
+  } else if (norm <= 7.0) {
+    5.0
+  } else {
+    10.0
+  };
+  step = niceFactor * mag;
+  start = Math.ceil(domain.min / step - 1e-9) * step;
+  out = mutable Vector<Float>[];
+  cur = start;
+  guard = 0;
+  while (cur <= domain.max + step * 1e-6 && guard < 64) {
+    // Normalize -0.0 to 0.0.
+    v = if (Math.abs(cur) < step * 1e-6) 0.0 else cur;
+    out.push(v);
+    !cur = cur + step;
+    !guard = guard + 1
+  };
+  out.toArray()
+}
+
+// Compact dashboard number formatter (`1.2M`, `45k`, `12.5`, `0`).
+fun formatCompactNumber(v: Float): String {
+  a = Math.abs(v);
+  sign = if (v < 0.0 && a >= 1e-9) "-" else "";
+  formatScaled = (num: Float, suffix: String) -> {
+    rounded = Math.round(num * 10.0) / 10.0;
+    intVal = Math.round(rounded).toInt();
+    if (Math.abs(rounded - intVal.toFloat()) < 0.05) {
+      `${sign}${intVal}${suffix}`
+    } else {
+      whole = Math.floor(rounded).toInt();
+      tenth = Math.round((rounded - whole.toFloat()) * 10.0).toInt();
+      `${sign}${whole}.${tenth}${suffix}`
+    }
+  };
+  if (a >= 1000000000.0) {
+    formatScaled(a / 1000000000.0, "B")
+  } else if (a >= 1000000.0) {
+    formatScaled(a / 1000000.0, "M")
+  } else if (a >= 1000.0) {
+    formatScaled(a / 1000.0, "k")
+  } else if (a >= 100.0 || a < 1e-9) {
+    `${sign}${Math.round(a).toInt()}`
+  } else {
+    formatScaled(a, "")
+  }
+}
+
+// Shared reactive synchronization state across multiple charts in a dashboard.
+// - `hoveredX`: synchronized crosshair X coordinate across all linked charts.
+//   Changing `hoveredX` wakes ONLY each chart's lightweight overlay Canvas
+//   (zero repaint of axes or series geometry!).
+// - `domainX`: optional shared visible X window (zoom / brush / time range).
+// - `hoveredSeries`: hovered legend series id for GPU opacity dimming of peers.
+// - `hiddenSeries`: set of series IDs toggled off via legend clicks.
+class ChartSyncGroup private (
+  hoveredX: RUi.Prop<?Float>,
+  domainX: RUi.Prop<?Domain>,
+  hoveredSeries: RUi.Prop<?String>,
+  hiddenSeries: RUi.Prop<Array<String>>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    name: String,
+    initialDomainX: ?Domain = None(),
+  ): ChartSyncGroup {
+    ChartSyncGroup(
+      RUi.Prop::create(context, `chart-sync-${name}-hx`, (None() : ?Float)),
+      RUi.Prop::create(context, `chart-sync-${name}-dx`, initialDomainX),
+      RUi.Prop::create(context, `chart-sync-${name}-hs`, (None() : ?String)),
+      RUi.Prop::create(
+        context,
+        `chart-sync-${name}-hidden`,
+        (Array[] : Array<String>),
+      ),
+    )
+  }
+
+  fun setHoveredX(context: mutable SKStore.Context, optX: ?Float): void {
+    if (this.hoveredX.unsafeGet(context) != optX) {
+      this.hoveredX.set(context, optX)
+    }
+  }
+
+  fun setDomainX(context: mutable SKStore.Context, optDomain: ?Domain): void {
+    if (this.domainX.unsafeGet(context) != optDomain) {
+      this.domainX.set(context, optDomain)
+    }
+  }
+
+  fun toggleSeriesHidden(
+    context: mutable SKStore.Context,
+    seriesId: String,
+  ): void {
+    cur = this.hiddenSeries.unsafeGet(context);
+    next = if (cur.contains(seriesId)) {
+      cur.filter(s -> s != seriesId)
+    } else {
+      cur.concat(Array[seriesId])
+    };
+    this.hiddenSeries.set(context, next)
+  }
+
+  fun isSeriesHidden(context: mutable SKStore.Context, seriesId: String): Bool {
+    this.hiddenSeries.get(context).contains(seriesId)
+  }
+}
+
+module end;
