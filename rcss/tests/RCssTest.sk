@@ -1230,4 +1230,173 @@ fun transitionControllerKeyframesAndReducedMotion(): void {
   )
 }
 
+@test
+fun viewportUnitsStrictPostVarTypingAndExplainProvenance(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  eng = RCss.StyleEngine::create(ctx, "rcss-phase4");
+  eng.setContainer(
+    ctx,
+    "root",
+    RCss.ContainerMetrics{width => 1000.0, height => 800.0},
+  );
+  eng.setRootToken(ctx, "--spacing", RCss.px(12.0));
+  eng.setRootToken(ctx, "--accent", RCss.rgba(37, 99, 235, 255));
+  eng.setRootToken(ctx, "--btn-bg", RCss.varRef("--accent"));
+
+  css = `
+    @layer theme {
+      .root { color: #0f172a; }
+      .btn { background-color: #cbd5e1; }
+    }
+    @layer component {
+      .fluid {
+        font-size: clamp(14px, 2vw, 24px);
+        padding-top: 5vh;
+        transform: translateX(10vw);
+      }
+      .fluid-child {
+        padding-left: 1em;
+      }
+      .bad-types {
+        color: var(--spacing);
+        padding-top: var(--accent);
+        background-color: color-mix(in srgb, var(--spacing) 50%, white);
+      }
+      .btn {
+        background-color: var(--btn-bg);
+      }
+      .c1 { opacity: 0.4; }
+      .c2 { opacity: 0.8; }
+    }
+  `;
+  diags = eng.addStyleSheet(ctx, css, "sheet-p4");
+  T.expectTrue(
+    diags.isEmpty(),
+    `Phase 4 CSS should parse cleanly: ${diags
+      .map(d -> d.toString())
+      .join("; ")}`,
+  );
+
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "root", tag => "div", classes => Array["root"]},
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "fl",
+      tag => "div",
+      classes => Array["fluid"],
+      parentId => Some("root"),
+    },
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "flc",
+      tag => "div",
+      classes => Array["fluid-child"],
+      parentId => Some("fl"),
+    },
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "bad", tag => "div", classes => Array["bad-types"]},
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{
+      id => "btn",
+      tag => "button",
+      classes => Array["btn"],
+      parentId => Some("root"),
+    },
+  );
+  eng.setNode(
+    ctx,
+    RCss.StyledNode{id => "conf", tag => "div", classes => Array["c1", "c2"]},
+  );
+  ctx.update();
+
+  // 1. `vw` / `vh` resolution at 1000x800: clamp(14, 20, 24) = 20px, 5vh = 40px, 10vw = 100px.
+  flL = eng.unsafeLayoutStyle(ctx, "fl");
+  T.expectEq(flL.get(RCss.PropFontSize()), Some(RCss.px(20.0)));
+  T.expectEq(flL.get(RCss.PropPaddingTop()), Some(RCss.px(40.0)));
+  T.expectEq(
+    eng.unsafePaintStyle(ctx, "fl").get(RCss.PropTransform()),
+    Some(
+      RCss.ValTransform(
+        Array[RCss.TransTranslate(RCss.px(100.0), RCss.px(0.0))],
+      ),
+    ),
+  );
+  // Child `1em` inherits fluid `font-size` = 20px!
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "flc").get(RCss.PropPaddingLeft()),
+    Some(RCss.px(20.0)),
+  );
+
+  // Resizing viewport to 500x600 updates fluid typography (2vw=10px -> clamped 14px) and child `1em` -> 14px!
+  eng.setContainer(
+    ctx,
+    "root",
+    RCss.ContainerMetrics{width => 500.0, height => 600.0},
+  );
+  ctx.update();
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "fl").get(RCss.PropFontSize()),
+    Some(RCss.px(14.0)),
+  );
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "fl").get(RCss.PropPaddingTop()),
+    Some(RCss.px(30.0)),
+  );
+  T.expectEq(
+    eng.unsafeLayoutStyle(ctx, "flc").get(RCss.PropPaddingLeft()),
+    Some(RCss.px(14.0)),
+  );
+
+  // 2. Post-`var()` strict type checking rejects color<-px, padding<-color, color-mix(px)!
+  badDiags = eng.unsafeDiagnostics(ctx, "bad");
+  typeMismatchCount = badDiags
+    .filter(d -> d.code is RCss.TypeMismatch _)
+    .size();
+  T.expectEq(typeMismatchCount, 3);
+  T.expectTrue(
+    eng.unsafePaintStyle(ctx, "bad").get(RCss.PropColor()).isNone(),
+    "ill-typed color must not be committed",
+  );
+  T.expectTrue(
+    eng.unsafeLayoutStyle(ctx, "bad").get(RCss.PropPaddingTop()).isNone(),
+    "ill-typed padding-top must not be committed",
+  );
+
+  // 3. `explain()` provenance for local winner + overridden rule + multi-hop tokenChain.
+  exBg = eng.explain(ctx, "btn", RCss.PropBackgroundColor());
+  T.expectEq(exBg.source, "local");
+  T.expectEq(exBg.finalValue, Some(RCss.rgba(37, 99, 235, 255)));
+  T.expectEq(exBg.candidates.size(), 2);
+  T.expectEq(exBg.candidates[0].status, "winner");
+  T.expectEq(exBg.candidates[0].layer, RCss.LayerComponent());
+  T.expectEq(exBg.candidates[1].status, "overridden");
+  T.expectEq(exBg.candidates[1].layer, RCss.LayerTheme());
+  T.expectEq(exBg.tokenChain.size(), 2);
+  T.expectEq(exBg.tokenChain[0].i0, "--btn-bg");
+  T.expectEq(exBg.tokenChain[1].i0, "--accent");
+
+  // 4. `explain()` provenance for inherited property traces exact ancestor `"inherited:root"`.
+  exColor = eng.explain(ctx, "flc", RCss.PropColor());
+  T.expectEq(exColor.source, "inherited:root");
+  T.expectEq(exColor.finalValue, Some(RCss.rgba(15, 23, 42, 255)));
+
+  // 5. `explain()` provenance for a conflict reports `"conflict"` + both tied candidates.
+  exConf = eng.explain(ctx, "conf", RCss.PropOpacity());
+  T.expectEq(exConf.source, "conflict");
+  T.expectEq(exConf.winner, None());
+  T.expectEq(exConf.candidates.size(), 2);
+  T.expectEq(exConf.candidates[0].status, "conflict");
+  T.expectEq(exConf.candidates[1].status, "conflict");
+  T.expectTrue(exConf.diagnostics.any(d -> d.code is RCss.PropertyConflict _))
+}
+
 module end;

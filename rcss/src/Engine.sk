@@ -559,6 +559,124 @@ private fun resolveFontRelativeValue(
   }
 }
 
+private fun hasViewportRelativeUnit(val: CssValue): Bool {
+  val match {
+  | ValLength(_, UnitVw())
+  | ValLength(_, UnitVh()) ->
+    true
+  | ValCalc(e) -> calcHasViewportRelativeUnit(e)
+  | ValTransform(ops) ->
+    ops.any(op ->
+      op match {
+      | TransTranslate(dx, dy) ->
+        hasViewportRelativeUnit(dx) || hasViewportRelativeUnit(dy)
+      | _ -> false
+      }
+    )
+  | _ -> false
+  }
+}
+
+private fun calcHasViewportRelativeUnit(expr: CalcExpr): Bool {
+  expr match {
+  | CalcLength(_, UnitVw())
+  | CalcLength(_, UnitVh()) ->
+    true
+  | CalcBin(_, l, r) ->
+    calcHasViewportRelativeUnit(l) || calcHasViewportRelativeUnit(r)
+  | CalcFn(_, args) -> args.any(calcHasViewportRelativeUnit)
+  | _ -> false
+  }
+}
+
+private fun resolveViewportRelativeCalc(
+  expr: CalcExpr,
+  vwPx: Float,
+  vhPx: Float,
+): CalcExpr {
+  expr match {
+  | CalcLength(v, UnitVw()) if (vwPx > 0.0) ->
+    CalcLength(v * vwPx / 100.0, UnitPx())
+  | CalcLength(v, UnitVh()) if (vhPx > 0.0) ->
+    CalcLength(v * vhPx / 100.0, UnitPx())
+  | CalcBin(op, l, r) ->
+    rl = resolveViewportRelativeCalc(l, vwPx, vhPx);
+    rr = resolveViewportRelativeCalc(r, vwPx, vhPx);
+    (op, rl, rr) match {
+    | (CalcAdd(), CalcLength(a, UnitPx()), CalcLength(b, UnitPx())) ->
+      CalcLength(a + b, UnitPx())
+    | (CalcSub(), CalcLength(a, UnitPx()), CalcLength(b, UnitPx())) ->
+      CalcLength(a - b, UnitPx())
+    | (CalcMul(), CalcLength(a, UnitPx()), CalcNumber(b)) ->
+      CalcLength(a * b, UnitPx())
+    | (CalcMul(), CalcNumber(a), CalcLength(b, UnitPx())) ->
+      CalcLength(a * b, UnitPx())
+    | (CalcDiv(), CalcLength(a, UnitPx()), CalcNumber(b)) if (b != 0.0) ->
+      CalcLength(a / b, UnitPx())
+    | _ -> CalcBin(op, rl, rr)
+    }
+  | CalcFn(kind, args) ->
+    rArgs = args.map(a -> resolveViewportRelativeCalc(a, vwPx, vhPx));
+    if (rArgs.all(a -> a is CalcLength(_, UnitPx()))) {
+      vals = rArgs.map(a -> (a as CalcLength _).value);
+      res = kind match {
+      | CalcFnMin() ->
+        m = vals[0];
+        for (i in Range(1, vals.size())) if (vals[i] < m) !m = vals[i];
+        m
+      | CalcFnMax() ->
+        m = vals[0];
+        for (i in Range(1, vals.size())) if (vals[i] > m) !m = vals[i];
+        m
+      | CalcFnClamp() ->
+        if (vals.size() != 3) return CalcFn(kind, rArgs);
+        if (vals[1] < vals[0]) vals[0] else if (vals[1] > vals[2]) {
+          vals[2]
+        } else {
+          vals[1]
+        }
+      };
+      CalcLength(res, UnitPx())
+    } else {
+      CalcFn(kind, rArgs)
+    }
+  | other -> other
+  }
+}
+
+private fun resolveViewportRelativeValue(
+  val: CssValue,
+  vwPx: Float,
+  vhPx: Float,
+): CssValue {
+  val match {
+  | ValLength(v, UnitVw()) if (vwPx > 0.0) ->
+    ValLength(v * vwPx / 100.0, UnitPx())
+  | ValLength(v, UnitVh()) if (vhPx > 0.0) ->
+    ValLength(v * vhPx / 100.0, UnitPx())
+  | ValCalc(e) ->
+    resolveViewportRelativeCalc(e, vwPx, vhPx) match {
+    | CalcLength(v, u) -> ValLength(v, u)
+    | CalcNumber(n) -> ValNumber(n)
+    | other -> ValCalc(other)
+    }
+  | ValTransform(ops) ->
+    ValTransform(
+      ops.map(op ->
+        op match {
+        | TransTranslate(dx, dy) ->
+          TransTranslate(
+            resolveViewportRelativeValue(dx, vwPx, vhPx),
+            resolveViewportRelativeValue(dy, vwPx, vhPx),
+          )
+        | other -> other
+        }
+      ),
+    )
+  | other -> other
+  }
+}
+
 private fun lerpByte(x: Int, y: Int, t: Float): Int {
   v = Math.round(x.toFloat() + (y - x).toFloat() * t).toInt();
   if (v < 0) 0 else if (v > 255) 255 else v
@@ -805,6 +923,34 @@ private fun resolveCssValue(
   | ValColorMix(sp, l, lp, r, rp) ->
     rl = resolveCssValue(l, prop, loc, resolveToken, visited, diags);
     rr = resolveCssValue(r, prop, loc, resolveToken, visited, diags);
+    isColorLike = (v: CssValue) ->
+      v is ValColor _ || v is ValCurrentColor _ || v is ValColorMix _;
+    if (!isColorLike(rl) && !(rl is ValInitial _)) {
+      diags.push(
+        CssDiagnostic(
+          TypeMismatch(),
+          `color-mix() expects color operands on '${prop}', got '${rl}'`,
+          loc,
+          None(),
+          Some(prop.cssName()),
+          Some("Ensure tokens passed to color-mix() resolve to valid colors."),
+        ),
+      );
+      return ValInitial()
+    };
+    if (!isColorLike(rr) && !(rr is ValInitial _)) {
+      diags.push(
+        CssDiagnostic(
+          TypeMismatch(),
+          `color-mix() expects color operands on '${prop}', got '${rr}'`,
+          loc,
+          None(),
+          Some(prop.cssName()),
+          Some("Ensure tokens passed to color-mix() resolve to valid colors."),
+        ),
+      );
+      return ValInitial()
+    };
     (rl, rr) match {
     | (ValColor(c1), ValColor(c2)) ->
       ValColor(RgbaColor::mix(sp, c1, lp, c2, rp))
@@ -951,6 +1097,7 @@ private fun resolvePlaneCandidates(
   for (prop in winnerProps) {
     if (conflicts.containsKey(prop)) continue;
     w = winners[prop];
+    prevDiagCount = diags.size();
     v = if (expandVars) {
       resolveCssValue(
         w.decl.value,
@@ -963,7 +1110,26 @@ private fun resolvePlaneCandidates(
     } else {
       w.decl.value
     };
-    resolved.set(prop, v)
+    if (expandVars && !prop.acceptsResolvedValue(v)) {
+      if (diags.size() == prevDiagCount) {
+        diags.push(
+          CssDiagnostic(
+            TypeMismatch(),
+            `Property '${prop}' expects ${prop.expectedValueKind()}, got '${v}' (from '${
+              w.decl.value
+            }')`,
+            w.decl.loc,
+            None(),
+            Some(prop.cssName()),
+            Some(
+              `Provide a ${prop.expectedValueKind()} value or fix the referenced --token.`,
+            ),
+          ),
+        )
+      }
+    } else {
+      resolved.set(prop, v)
+    }
   };
 
   ResolvedPlaneStyle(resolved.chill(), diags.toArray())
@@ -1302,13 +1468,23 @@ class StyleEngine private (
           | None() -> Array[OptCssValueFile(prop.initialValue())]
           }
         | Some(concrete) ->
-          // When `font-size` itself is expressed in `em` / `rem` (e.g.
-          // `font-size: 1.5em` or `1.25rem`), resolve it against the parent's
-          // `font-size` (for `em`) and root font-size (for `rem`) so child
-          // nodes inherit concrete pixels cleanly!
+          // When `font-size` itself uses `em`/`rem` or `vw`/`vh` (e.g.
+          // `font-size: 1.5em` or `clamp(14px, 2vw, 24px)`), resolve it into
+          // concrete pixels so child nodes inherit exact pixels cleanly!
+          afterViewport = if (
+            prop is PropFontSize _ &&
+            hasViewportRelativeUnit(concrete)
+          ) {
+            vp = containersHdl
+              .maybeGet(ctx, SKStore.SID("root"))
+              .default(ContainerMetrics{});
+            resolveViewportRelativeValue(concrete, vp.width, vp.height)
+          } else {
+            concrete
+          };
           resolved = if (
             prop is PropFontSize _ &&
-            hasFontRelativeUnit(concrete)
+            hasFontRelativeUnit(afterViewport)
           ) {
             remPx = rootTokensHdl
               .maybeGet(ctx, SKStore.SID("--root-font-size"))
@@ -1333,9 +1509,9 @@ class StyleEngine private (
                 }
               )
               .default(remPx);
-            resolveFontRelativeValue(concrete, parentEmPx, remPx)
+            resolveFontRelativeValue(afterViewport, parentEmPx, remPx)
           } else {
-            concrete
+            afterViewport
           };
           Array[OptCssValueFile(Some(resolved))]
         | None() ->
@@ -1404,15 +1580,44 @@ class StyleEngine private (
           }
         }
       });
-      // 3. Resolve `em` / `rem` units if any property on this plane uses them.
-      needsFontRel = false;
+      // 3. Resolve `vw` / `vh` lazily (ONLY reading `containersHdl["root"]`
+      //    when a property on this plane actually uses viewport units!).
+      needsVpRel = false;
       for (_p => v in merged) {
+        if (hasViewportRelativeUnit(v)) {
+          !needsVpRel = true;
+          break void
+        }
+      };
+      afterVpMap = if (needsVpRel) {
+        vp = containersHdl
+          .maybeGet(ctx, SKStore.SID("root"))
+          .default(ContainerMetrics{});
+        vpMap = mutable Map<CssProperty, CssValue>[];
+        for (prop => v in merged) {
+          if (hasViewportRelativeUnit(v)) {
+            vpMap.set(
+              prop,
+              resolveViewportRelativeValue(v, vp.width, vp.height),
+            )
+          } else {
+            vpMap.set(prop, v)
+          }
+        };
+        vpMap
+      } else {
+        merged
+      };
+
+      // 4. Resolve `em` / `rem` units if any property on this plane uses them.
+      needsFontRel = false;
+      for (_p => v in afterVpMap) {
         if (hasFontRelativeUnit(v)) {
           !needsFontRel = true;
           break void
         }
       };
-      // 4. On PaintPlane, resolve `currentColor` against this node's resolved
+      // 5. On PaintPlane, resolve `currentColor` against this node's resolved
       //    `color` (local or inherited) and fold any remaining `color-mix()` /
       //    gradients / shadows referencing `currentColor`.
       finalMap = if (needsFontRel) {
@@ -1437,7 +1642,7 @@ class StyleEngine private (
           )
           .default(remPx);
         resolvedMap = mutable Map<CssProperty, CssValue>[];
-        for (prop => v in merged) {
+        for (prop => v in afterVpMap) {
           if (prop is PropFontSize _) {
             resolvedMap.set(prop, ValLength(ownFontSizePx, UnitPx()))
           } else if (hasFontRelativeUnit(v)) {
@@ -1451,7 +1656,7 @@ class StyleEngine private (
         };
         resolvedMap
       } else {
-        merged
+        afterVpMap
       };
 
       if (plane is PaintPlane _) {
@@ -1686,6 +1891,240 @@ class StyleEngine private (
     l = this.unsafeLayoutStyle(context, nodeId).diagnostics;
     p = this.unsafePaintStyle(context, nodeId).diagnostics;
     l.concat(p)
+  }
+
+  // Pure provenance inspector for humans & AI agents: explains why `(nodeId,
+  // prop)` resolved to its final value (winning rule, overridden/conflicting
+  // candidates, ancestor inheritance origin, `var(--*)` expansion trace, and
+  // any diagnostics on this property).
+  fun explain(
+    context: mutable SKStore.Context,
+    nodeId: String,
+    prop: CssProperty,
+  ): PropertyExplanation {
+    planeStyle = prop.plane() match {
+    | LayoutPlane() -> this.unsafeLayoutStyle(context, nodeId)
+    | PaintPlane() -> this.unsafePaintStyle(context, nodeId)
+    | TokenPlane() -> ResolvedPlaneStyle::empty
+    };
+    finalValue = prop match {
+    | CustomToken(tokName) ->
+      this.resolveToken(context, nodeId, tokName).optValue
+    | _ -> planeStyle.get(prop)
+    };
+    propName = prop.cssName();
+    propDiags = planeStyle.diagnostics.filter(d ->
+      d.optProperty == Some(propName)
+    );
+
+    optNode = this.nodesHdl.unsafeMaybeGet(context, SKStore.SID(nodeId));
+    optNode match {
+    | None() ->
+      PropertyExplanation(
+        nodeId,
+        prop,
+        None(),
+        "unset",
+        None(),
+        Array[],
+        Array[],
+        propDiags,
+      )
+    | Some(node) ->
+      m = this.matchedRulesHdl.unsafeMaybeGet(
+        context,
+        SKStore.SID(nodeId),
+      ).default(MatchedRulesFile(Array[], false, false, false));
+      stateMask = this.statesHdl.unsafeMaybeGet(context, SKStore.SID(nodeId))
+        .map(f -> f.mask)
+        .default(StateMask::none);
+
+      // Collect all active candidates targeting `prop` on `nodeId`.
+      rawCands = mutable Vector<
+        (String, String, CssLayer, (Int, Int, Int, Int, Int, Int), CssDecl),
+      >[];
+      for (r in m.rules) {
+        if (!stateMask.contains(r.selector.states)) continue;
+        for (d in r.declarations) {
+          if (d.property == prop) {
+            rawCands.push(
+              (
+                r.id,
+                r.selector.toString(),
+                r.effectiveLayer(),
+                r.precedence(),
+                d,
+              ),
+            )
+          }
+        }
+      };
+      for (d in node.inlineDecls) {
+        if (d.property == prop) {
+          rawCands.push(
+            (
+              `inline:${node.id}`,
+              "inline",
+              LayerCaller(),
+              (LayerCaller().rank(), 1, 0, 0, 0, 0),
+              d,
+            ),
+          )
+        }
+      };
+
+      // Sort candidates highest precedence first, then ruleId for determinism.
+      rawCands.sortBy(a ~>
+        (-a.i3.i0, -a.i3.i1, -a.i3.i2, -a.i3.i3, -a.i3.i4, -a.i3.i5, a.i0)
+      );
+      sorted = rawCands.toArray();
+
+      hasConflict = propDiags.any(d -> d.code is PropertyConflict _);
+      topPrec: ?(Int, Int, Int, Int, Int, Int) = if (sorted.isEmpty()) {
+        None()
+      } else {
+        Some(sorted[0].i3)
+      };
+
+      explained = mutable Vector<ExplainedCandidate>[];
+      optWinner: ?ExplainedCandidate = None();
+      for (i in Range(0, sorted.size())) {
+        (rid, selStr, lay, prec, d) = sorted[i];
+        status = if (hasConflict && topPrec == Some(prec)) {
+          "conflict"
+        } else if (i == 0 && !hasConflict) {
+          "winner"
+        } else {
+          "overridden"
+        };
+        ec = ExplainedCandidate(rid, selStr, lay, prec, d.value, d.loc, status);
+        if (status == "winner") !optWinner = Some(ec);
+        explained.push(ec)
+      };
+
+      // Trace `var(--*)` chain referenced by the winning raw value.
+      tokenChain = mutable Vector<(String, ?CssValue)>[];
+      seenToks = mutable Set<String>[];
+      collectTokens = (v: CssValue) -> {
+        stack = mutable Vector<CssValue>[v];
+        while (!stack.isEmpty()) {
+          cur = stack.pop();
+          cur match {
+          | ValVar(tok, optFb) ->
+            if (!seenToks.contains(tok)) {
+              seenToks.add(tok);
+              resolved = this.resolveToken(context, nodeId, tok).optValue;
+              tokenChain.push((tok, resolved));
+              resolved.each(rv -> stack.push(rv))
+            };
+            optFb.each(fb -> stack.push(fb))
+          | ValColorMix(_, l, _, r, _) ->
+            stack.push(r);
+            stack.push(l)
+          | ValGradient(LinearGradient(_, stops))
+          | ValGradient(RadialGradient(_, _, stops)) ->
+            for (s in stops) stack.push(s.color)
+          | ValShadowExprs(exprs) -> for (e in exprs) stack.push(e.color)
+          | ValTransform(ops) ->
+            for (op in ops) {
+              op match {
+              | TransTranslate(dx, dy) ->
+                stack.push(dy);
+                stack.push(dx)
+              | _ -> void
+              }
+            }
+          | ValCalc(e) ->
+            eStack = mutable Vector<CalcExpr>[e];
+            while (!eStack.isEmpty()) {
+              ec = eStack.pop();
+              ec match {
+              | CalcVar(tok, optFb) ->
+                if (!seenToks.contains(tok)) {
+                  seenToks.add(tok);
+                  resolved = this.resolveToken(context, nodeId, tok).optValue;
+                  tokenChain.push((tok, resolved));
+                  resolved.each(rv -> stack.push(rv))
+                };
+                optFb.each(fb -> stack.push(fb))
+              | CalcBin(_, l, r) ->
+                eStack.push(r);
+                eStack.push(l)
+              | CalcFn(_, args) -> for (a in args) eStack.push(a)
+              | _ -> void
+              }
+            }
+          | _ -> void
+          }
+        }
+      };
+      optWinner.each(w -> collectTokens(w.rawValue));
+
+      // Determine exact provenance source ("local" / "inherited:<id>" / "initial" / "conflict" / "unset").
+      source = if (hasConflict) {
+        "conflict"
+      } else {
+        optWinner match {
+        | Some(w) ->
+          w.rawValue match {
+          | ValInitial() -> "initial"
+          | ValInherit() ->
+            this.findInheritedOrigin(context, node.parentId, prop).default(
+              "initial",
+            )
+          | _ -> "local"
+          }
+        | None() ->
+          if (finalValue.isSome() && prop.isInherited()) {
+            this.findInheritedOrigin(context, node.parentId, prop).default(
+              "inherited:root",
+            )
+          } else {
+            "unset"
+          }
+        }
+      };
+
+      PropertyExplanation(
+        nodeId,
+        prop,
+        finalValue,
+        source,
+        optWinner,
+        explained.toArray(),
+        tokenChain.toArray(),
+        propDiags,
+      )
+    }
+  }
+
+  private fun findInheritedOrigin(
+    context: readonly SKStore.Context,
+    startParent: ?String,
+    prop: CssProperty,
+  ): ?String {
+    localHdl = prop.plane() match {
+    | LayoutPlane() -> this.localLayoutHdl
+    | _ -> this.localPaintHdl
+    };
+    cur = startParent;
+    steps = 0;
+    while (cur is Some _ && steps < 64) {
+      pid = cur.fromSome();
+      localHdl.unsafeMaybeGet(context, SKStore.SID(pid)).flatMap(st ->
+        st.get(prop)
+      ) match {
+      | Some(ValInitial()) -> return Some("initial")
+      | Some(ValInherit()) -> void
+      | Some(_) -> return Some(`inherited:${pid}`)
+      | None() -> void
+      };
+      !cur = this.nodesHdl.unsafeMaybeGet(context, SKStore.SID(pid)).flatMap(
+        n -> n.parentId,
+      );
+      !steps = steps + 1
+    };
+    None()
   }
 }
 
