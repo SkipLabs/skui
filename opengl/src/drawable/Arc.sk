@@ -1,0 +1,41 @@
+module GLDrawable;
+
+// Analytic SDF circular arc / donut / pie wedge / radial gauge slice drawable.
+class Arc(
+  startAngle: Float,
+  sweepAngle: Float,
+  innerRadiusRatio: Float,
+  color: .Color,
+  roundedCaps: Bool,
+) extends GLRectangleDrawable {
+  fun prepare(initializer: mutable GLProgram.Initializer): GLProgram.Used {
+    initializer.arc()
+  }
+
+  fun build(
+    _gl: GL.Ctx,
+    data: GLProgram.Data,
+    supplier: GLProgram.Supplier,
+  ): ?Ui.Handle {
+    buffer = data as GLProgram.Buffer _;
+    supplier.arc().map(drawer ->
+      Ui.LambdaHandle((shift, window, _height, ratio, _frame) ~> {
+        rect = this.bounds.shift(shift.toOffset()).scale(ratio);
+        drawer.run(
+          GLProgram.ArcParameters(
+            this.color,
+            this.startAngle,
+            this.sweepAngle,
+            this.innerRadiusRatio,
+            this.roundedCaps,
+            rect.size(),
+          ),
+          GLProgram.RectangleParameters(rect, buffer),
+          window.size() * ratio,
+        )
+      })
+    )
+  }
+}
+
+module end;

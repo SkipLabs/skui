@@ -1,0 +1,50 @@
+module GLDrawable;
+
+// GPU-batched colored triangle mesh drawable (single draw call per chunk).
+class ColoredMesh(
+  vertices: Array<Ui.ColoredVertex>,
+) extends GLRectangleDrawable {
+  fun prepare(initializer: mutable GLProgram.Initializer): GLProgram.Used {
+    initializer.coloredMesh(this.vertices)
+  }
+
+  fun build(
+    _gl: GL.Ctx,
+    data: GLProgram.Data,
+    supplier: GLProgram.Supplier,
+  ): ?Ui.Handle {
+    if (this.vertices.isEmpty()) return None();
+    mult = data as GLProgram.Multiple _;
+    optPos: ?GLProgram.Buffer = None();
+    optCol: ?GLProgram.Buffer = None();
+    for (kv in mult.value) {
+      (name, d) = kv;
+      if (name == "positions") {
+        !optPos = Some(d as GLProgram.Buffer _)
+      } else if (name == "colors") {
+        !optCol = Some(d as GLProgram.Buffer _)
+      }
+    };
+    (optPos, optCol) match {
+    | (Some(posBuf), Some(colBuf)) ->
+      supplier.coloredMesh().map(drawer ->
+        Ui.LambdaHandle((shift, window, _height, _ratio, _frame) ~> {
+          origin = this.bounds.topLeft() + shift.toOffset();
+          drawer.run(
+            GLProgram.EmptyParameters(),
+            GLProgram.ColoredMeshVertexParams(
+              origin,
+              this.vertices.size(),
+              posBuf,
+              colBuf,
+            ),
+            window.size(),
+          )
+        })
+      )
+    | _ -> None()
+    }
+  }
+}
+
+module end;

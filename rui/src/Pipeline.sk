@@ -563,6 +563,18 @@ fun isInteractiveNode(node: Node): Bool {
   | TextEditor _
   | CodeEditor _ ->
     true
+  | Canvas{
+    onPointerMove,
+    onPointerLeave,
+    onPointerDown,
+    onPointerUp,
+    onPointerWheel,
+  } ->
+    onPointerMove.isSome() ||
+      onPointerLeave.isSome() ||
+      onPointerDown.isSome() ||
+      onPointerUp.isSome() ||
+      onPointerWheel.isSome()
   | _ -> false
   }
 }
@@ -1458,6 +1470,22 @@ class Pipeline private (
       // Update pointer/click-count/drag/key-lock facts before routing.
       event match {
       | PointerMove{position, modifiers, timeMs} ->
+        // Notify a previously hovered Canvas when the pointer leaves its bounds.
+        curPointer.optPosition.each(prevPos -> {
+          prevHit = this.hitTest(context, prevPos);
+          nextHit = this.hitTest(context, position);
+          if (prevHit != nextHit) {
+            prevHit.each(pid -> {
+              this.elementsHdl.unsafeMaybeGet(context, pid).each(pel -> {
+                pel.node match {
+                | Canvas{onPointerLeave => Some(cb)} ->
+                  postNotify.push(ctx ~> cb(ctx))
+                | _ -> void
+                }
+              })
+            })
+          }
+        });
         // Moving the pointer resets multi-click streaks (matching framework).
         !curPointer = curPointer with {
           optPosition => Some(position),
@@ -1583,6 +1611,17 @@ class Pipeline private (
         };
         !pointerChanged = true
       | PointerLeave{} ->
+        curPointer.optPosition.each(prevPos -> {
+          this.hitTest(context, prevPos).each(pid -> {
+            this.elementsHdl.unsafeMaybeGet(context, pid).each(pel -> {
+              pel.node match {
+              | Canvas{onPointerLeave => Some(cb)} ->
+                postNotify.push(ctx ~> cb(ctx))
+              | _ -> void
+              }
+            })
+          })
+        });
         !curPointer = curPointer with {optPosition => None(), clickCount => 0};
         !pointerChanged = true
       | KeyDown{key, modifiers, timeMs} ->

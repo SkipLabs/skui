@@ -111,6 +111,14 @@ class Supplier(programs: GetProgram, textures: GetTexture = _ ~> None()) {
   fun materialDrawer(material: Ui.Material): ?TriangleProgram {
     this.programs(`FWK.Material.${material.name}.${material.hash()}`);
   }
+
+  fun coloredMesh(): ?TriangleProgram {
+    this.programs("FWK.ColoredMeshDrawer")
+  }
+
+  fun arc(): ?TriangleProgram {
+    this.programs("FWK.ArcDrawer")
+  }
 }
 
 base class Used extends SKStore.File {
@@ -305,6 +313,37 @@ mutable class Initializer(
     } else {
       this.rectanglePositionBuffer()
     }
+  }
+
+  mutable fun coloredMesh(vertices: Array<Ui.ColoredVertex>): Used {
+    h = vertices.hash();
+    posId = `FWK.ColoredMesh.Pos.${h}`;
+    colId = `FWK.ColoredMesh.Col.${h}`;
+    if (this.buffers.maybeGet(posId).isNone()) {
+      this.buffers.set(posId, gl ~>
+        Buffer(coloredMeshPositionBuffer(gl, vertices))
+      )
+    };
+    if (this.buffers.maybeGet(colId).isNone()) {
+      this.buffers.set(colId, gl ~>
+        Buffer(coloredMeshColorBuffer(gl, vertices))
+      )
+    };
+    id = "FWK.ColoredMeshDrawer";
+    if (this.programs.maybeGet(id).isNone()) {
+      this.programs.set(id, gl ~>
+        triangleProgram(
+          gl,
+          ColoredMeshFragmentBuilder(),
+          ColoredMeshVertexBuilder(),
+        )
+      )
+    };
+    UMany(Array[("positions", UBuffer(posId)), ("colors", UBuffer(colId))])
+  }
+
+  mutable fun arc(): Used {
+    this.rectangleBase("FWK.ArcDrawer", ArcShader())
   }
 
   private mutable fun rectangleBase(

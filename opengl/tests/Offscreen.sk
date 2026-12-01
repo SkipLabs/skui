@@ -1311,4 +1311,99 @@ fun opacityAndAffineTransformInPrelude(): void {
   expectPixel(xfImg, 65, 55, white, "outside transformed rect");
 }
 
+@test
+fun chartGpuPrimitivesBatchedRectsPolylineAreaAndArc(): void {
+  // 1. BatchedRects: red bar on left, green bar on right in 1 draw call.
+  barVerts = Ui.triangulateBatchedRects(
+    Array[
+      Ui.ColoredRect(
+        Geometry.Rect::fromLTWH(5.0, 10.0, 20.0, 40.0),
+        Colors.red(),
+      ),
+      Ui.ColoredRect(
+        Geometry.Rect::fromLTWH(35.0, 20.0, 20.0, 30.0),
+        .Color::rgbaInt(0, 200, 0, 255),
+      ),
+    ],
+  );
+  barMesh = GLDrawable.ColoredMesh(
+    barVerts,
+    Geometry.Rect::fromLTWH(0.0, 0.0, 60.0, 60.0),
+  );
+  barImg = renderList("chart_bars", Array[GLRender.Item(barMesh)], 60, 60);
+  expectPixel(barImg, 15, 30, red, "left red bar");
+  expectPixel(barImg, 30, 30, white, "gap between bars");
+  expectPixel(barImg, 45, 35, (0, 200, 0), "right green bar");
+
+  // 2. Polyline + vertical gradient Area in 2 draw calls.
+  pts = Array[
+    Geometry.Offset(5.0, 40.0),
+    Geometry.Offset(30.0, 15.0),
+    Geometry.Offset(55.0, 35.0),
+  ];
+  basePts = Array[
+    Geometry.Offset(5.0, 55.0),
+    Geometry.Offset(30.0, 55.0),
+    Geometry.Offset(55.0, 55.0),
+  ];
+  areaMesh = GLDrawable.ColoredMesh(
+    Ui.triangulateArea(
+      pts,
+      basePts,
+      .Color::rgbaInt(37, 99, 235, 160),
+      .Color::rgbaInt(37, 99, 235, 0),
+    ),
+    Geometry.Rect::fromLTWH(0.0, 0.0, 60.0, 60.0),
+  );
+  lineMesh = GLDrawable.ColoredMesh(
+    Ui.triangulatePolyline(pts, .Color::rgbaInt(220, 38, 38, 255), 4.0),
+    Geometry.Rect::fromLTWH(0.0, 0.0, 60.0, 60.0),
+  );
+  lineImg = renderList(
+    "chart_line_area",
+    Array[GLRender.Item(areaMesh, 0), GLRender.Item(lineMesh, 1)],
+    60,
+    60,
+  );
+  // Peak at (30, 15) must be strongly red (the polyline).
+  (lr, lg, lb) = pixel(lineImg, 30, 15);
+  T.expectEq(
+    lr > 180 && lg < 80 && lb < 80,
+    true,
+    `polyline peak red, got (${lr},${lg},${lb})`,
+  );
+  // Below peak inside area (30, 28): tinted blue, darker than white.
+  (ar, _, ab) = pixel(lineImg, 30, 28);
+  T.expectEq(
+    ab > ar + 30,
+    true,
+    `area tinted blue below peak, got r=${ar}, b=${ab}`,
+  );
+  // Above peak (30, 5): pure white.
+  expectPixel(lineImg, 30, 5, white, "above peak is white");
+
+  // 3. Analytic SDF Donut Arc: top-right quarter (start = -PI/2, sweep = PI/2, inner = 0.5).
+  donut = GLDrawable.Arc(
+    -Math.PI * 0.5,
+    Math.PI * 0.5,
+    0.5,
+    .Color::rgbaInt(16, 185, 129, 255),
+    false,
+    Geometry.Rect::fromLTWH(0.0, 0.0, 80.0, 80.0),
+  );
+  arcImg = renderList("chart_arc", Array[GLRender.Item(donut)], 80, 80);
+  // Center (40, 40): inside donut hole -> white.
+  expectPixel(arcImg, 40, 40, white, "donut hole is white");
+  // Midpoint of top-right ring (40 + 21, 40 - 21) = (61, 19) -> green!
+  expectPixel(
+    arcImg,
+    61,
+    19,
+    (16, 185, 129),
+    "top-right donut quadrant filled",
+  );
+  // Opposite bottom-left quadrant (19, 61) -> white!
+  expectPixel(arcImg, 19, 61, white, "outside arc sweep is white");
+}
+
 module end;

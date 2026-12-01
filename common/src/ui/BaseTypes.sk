@@ -401,6 +401,205 @@ class TextEffects{
   }
 }
 
+// Per-vertex position (in drawable-local logical coordinates) and RGBA color
+// for GPU-batched meshes (polylines, gradient areas, bar charts, grid lines).
+class ColoredVertex(x: Float, y: Float, color: .Color) uses Hashable, Equality
+
+// One rectangle entry in a GPU-batched rectangle call (bar charts, heatmaps,
+// spreadsheet cell fills & grid lines in a single draw call).
+class ColoredRect(rect: Geometry.Rect, color: .Color) uses Hashable, Equality
+
+// Triangulates a batch of axis-aligned colored rectangles into 6 vertices each.
+fun triangulateBatchedRects(rects: Array<ColoredRect>): Array<ColoredVertex> {
+  out = Vector::mcreate(rects.size() * 6);
+  for (cr in rects) {
+    r = cr.rect;
+    if (r.isEmpty()) continue;
+    c = cr.color;
+    v0 = ColoredVertex(r.left, r.top, c);
+    v1 = ColoredVertex(r.right, r.top, c);
+    v2 = ColoredVertex(r.right, r.bottom, c);
+    v3 = ColoredVertex(r.left, r.bottom, c);
+    out.push(v0);
+    out.push(v1);
+    out.push(v2);
+    out.push(v2);
+    out.push(v3);
+    out.push(v0)
+  };
+  out.toArray()
+}
+
+// Triangulates an antialiased thick polyline ribbon with miter-clamped joins
+// and 1px transparent AA feather skirts along both outer edges.
+fun triangulatePolyline(
+  points: Array<Geometry.Offset>,
+  color: .Color,
+  thickness: Float = 2.0,
+  closed: Bool = false,
+): Array<ColoredVertex> {
+  n = points.size();
+  if (n < 2) return Array[];
+  // Filter consecutive duplicate points.
+  pts = mutable Vector<Geometry.Offset>[];
+  for (p in points) {
+    if (pts.isEmpty()) {
+      pts.push(p)
+    } else {
+      prev = pts[pts.size() - 1];
+      dx = p.dx - prev.dx;
+      dy = p.dy - prev.dy;
+      if (dx * dx + dy * dy > 1e-6) {
+        pts.push(p)
+      }
+    }
+  };
+  m = pts.size();
+  if (m < 2) return Array[];
+
+  // Feather width for smooth 1px antialiasing on outer edges.
+  feather = 0.85;
+  coreHalf = Math.max(0.0, thickness * 0.5 - feather * 0.5);
+  outerHalf = coreHalf + feather;
+  edgeAlpha = if (thickness < 1.0) {
+    Math.clamp(thickness, 0.0, 1.0) * color.alpha
+  } else {
+    color.alpha
+  };
+  coreCol = .Color::new(color.red, color.green, color.blue, edgeAlpha);
+  zeroCol = .Color::new(color.red, color.green, color.blue, 0.0);
+
+  segCount = if (closed) m else m - 1;
+  out = Vector::mcreate(segCount * 18);
+
+  pushQuad = (
+    a: Geometry.Offset,
+    ca: .Color,
+    b: Geometry.Offset,
+    cb: .Color,
+    c: Geometry.Offset,
+    cc: .Color,
+    d: Geometry.Offset,
+    cd: .Color,
+  ) -> {
+    va = ColoredVertex(a.dx, a.dy, ca);
+    vb = ColoredVertex(b.dx, b.dy, cb);
+    vc = ColoredVertex(c.dx, c.dy, cc);
+    vd = ColoredVertex(d.dx, d.dy, cd);
+    out.push(va);
+    out.push(vb);
+    out.push(vc);
+    out.push(vc);
+    out.push(vd);
+    out.push(va)
+  };
+
+  // Precompute segment unit normals (perpendicular to each segment).
+  normals = mutable Vector<Geometry.Offset>[];
+  for (i in Range(0, segCount)) {
+    p0 = pts[i];
+    p1 = pts[(i + 1) % m];
+    dx = p1.dx - p0.dx;
+    dy = p1.dy - p0.dy;
+    len = Math.sqrt(dx * dx + dy * dy);
+    if (len > 1e-6) {
+      normals.push(Geometry.Offset(-dy / len, dx / len))
+    } else {
+      normals.push(Geometry.Offset(0.0, -1.0))
+    }
+  };
+
+  // Compute miter-clamped join offset vectors per vertex (limit = 2.0x).
+  miterAt = (idx: Int, halfW: Float) -> {
+    if (!closed && idx == 0) {
+      n0 = normals[0];
+      Geometry.Offset(n0.dx * halfW, n0.dy * halfW)
+    } else if (!closed && idx == m - 1) {
+      nLast = normals[segCount - 1];
+      Geometry.Offset(nLast.dx * halfW, nLast.dy * halfW)
+    } else {
+      nPrev = normals[(idx - 1 + segCount) % segCount];
+      nNext = normals[idx % segCount];
+      mx = nPrev.dx + nNext.dx;
+      my = nPrev.dy + nNext.dy;
+      mLen = Math.sqrt(mx * mx + my * my);
+      if (mLen < 1e-5) {
+        Geometry.Offset(nNext.dx * halfW, nNext.dy * halfW)
+      } else {
+        ux = mx / mLen;
+        uy = my / mLen;
+        dot = ux * nNext.dx + uy * nNext.dy;
+        scale = if (Math.abs(dot) < 0.35) {
+          halfW * 2.0
+        } else {
+          Math.min(halfW * 2.0, halfW / dot)
+        };
+        Geometry.Offset(ux * scale, uy * scale)
+      }
+    }
+  };
+
+  for (i in Range(0, segCount)) {
+    i0 = i;
+    i1 = (i + 1) % m;
+    p0 = pts[i0];
+    p1 = pts[i1];
+    mc0 = miterAt(i0, coreHalf);
+    mc1 = miterAt(i1, coreHalf);
+    mo0 = miterAt(i0, outerHalf);
+    mo1 = miterAt(i1, outerHalf);
+
+    c0L = Geometry.Offset(p0.dx + mc0.dx, p0.dy + mc0.dy);
+    c0R = Geometry.Offset(p0.dx - mc0.dx, p0.dy - mc0.dy);
+    c1L = Geometry.Offset(p1.dx + mc1.dx, p1.dy + mc1.dy);
+    c1R = Geometry.Offset(p1.dx - mc1.dx, p1.dy - mc1.dy);
+
+    o0L = Geometry.Offset(p0.dx + mo0.dx, p0.dy + mo0.dy);
+    o0R = Geometry.Offset(p0.dx - mo0.dx, p0.dy - mo0.dy);
+    o1L = Geometry.Offset(p1.dx + mo1.dx, p1.dy + mo1.dy);
+    o1R = Geometry.Offset(p1.dx - mo1.dx, p1.dy - mo1.dy);
+
+    // Core opaque ribbon.
+    if (coreHalf > 0.0) {
+      pushQuad(c0L, coreCol, c1L, coreCol, c1R, coreCol, c0R, coreCol)
+    };
+    // Left & right 1px AA feather skirts.
+    pushQuad(o0L, zeroCol, o1L, zeroCol, c1L, coreCol, c0L, coreCol);
+    pushQuad(c0R, coreCol, c1R, coreCol, o1R, zeroCol, o0R, zeroCol)
+  };
+  out.toArray()
+}
+
+// Triangulates a shaded area strip between `topPoints` and `bottomPoints`
+// (equal length >= 2) with vertical GPU-interpolated color gradient.
+fun triangulateArea(
+  topPoints: Array<Geometry.Offset>,
+  bottomPoints: Array<Geometry.Offset>,
+  topColor: .Color,
+  bottomColor: .Color,
+): Array<ColoredVertex> {
+  n = Math.min(topPoints.size(), bottomPoints.size());
+  if (n < 2) return Array[];
+  out = Vector::mcreate((n - 1) * 6);
+  for (i in Range(0, n - 1)) {
+    t0 = topPoints[i];
+    t1 = topPoints[i + 1];
+    b0 = bottomPoints[i];
+    b1 = bottomPoints[i + 1];
+    vt0 = ColoredVertex(t0.dx, t0.dy, topColor);
+    vt1 = ColoredVertex(t1.dx, t1.dy, topColor);
+    vb0 = ColoredVertex(b0.dx, b0.dy, bottomColor);
+    vb1 = ColoredVertex(b1.dx, b1.dy, bottomColor);
+    out.push(vt0);
+    out.push(vt1);
+    out.push(vb1);
+    out.push(vb1);
+    out.push(vb0);
+    out.push(vt0)
+  };
+  out.toArray()
+}
+
 base class DrawableSupport {
   //
   fun init(
@@ -514,6 +713,69 @@ base class DrawableSupport {
     _uniforms: Map<String, Ui.UniformValue> = Map[],
   ): Ui.Drawable {
     invariant_violation("DrawableSupport.custom is not implemented")
+  }
+
+  // GPU-batched colored triangle mesh (single draw call per chunk).
+  overridable fun coloredTriangles(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _vertices: Array<ColoredVertex>,
+  ): Ui.Drawable {
+    this.rectangle(offset, size, .Color::new(0.0, 0.0, 0.0, 0.0))
+  }
+
+  // GPU-batched axis-aligned rectangles (bars, heatmap cells, spreadsheet grid).
+  overridable fun batchedRects(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    rects: Array<ColoredRect>,
+  ): Ui.Drawable {
+    this.coloredTriangles(offset, size, triangulateBatchedRects(rects))
+  }
+
+  // GPU-batched antialiased polyline ribbon (line charts, sparklines).
+  overridable fun polyline(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    points: Array<Geometry.Offset>,
+    color: .Color,
+    thickness: Float = 2.0,
+    closed: Bool = false,
+  ): Ui.Drawable {
+    this.coloredTriangles(
+      offset,
+      size,
+      triangulatePolyline(points, color, thickness, closed),
+    )
+  }
+
+  // GPU-batched area strip with vertical color/alpha gradient (area charts).
+  overridable fun area(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    topPoints: Array<Geometry.Offset>,
+    bottomPoints: Array<Geometry.Offset>,
+    topColor: .Color,
+    bottomColor: .Color,
+  ): Ui.Drawable {
+    this.coloredTriangles(
+      offset,
+      size,
+      triangulateArea(topPoints, bottomPoints, topColor, bottomColor),
+    )
+  }
+
+  // Analytic SDF circular arc / donut / pie wedge / radial gauge slice.
+  overridable fun arc(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _startAngle: Float,
+    _sweepAngle: Float,
+    _innerRadiusRatio: Float,
+    color: .Color,
+    _roundedCaps: Bool = false,
+  ): Ui.Drawable {
+    this.ellipse(offset, size, color)
   }
 }
 
