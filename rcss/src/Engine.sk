@@ -634,6 +634,8 @@ fun interpolateCssValue(
   if (t >= 1.0) return to;
   (from, to) match {
   | (ValNumber(a), ValNumber(b)) -> ValNumber(a + (b - a) * t)
+  | (ValLength(0.0, _), ValNumber(b)) -> ValNumber(b * t)
+  | (ValNumber(a), ValLength(0.0, _)) -> ValNumber(a * (1.0 - t))
   | (ValLength(a, u1), ValLength(b, u2)) if (u1 == u2) ->
     ValLength(a + (b - a) * t, u1)
   | (ValColor(c1), ValColor(c2)) -> ValColor(lerpRgba(c1, c2, t))
@@ -974,6 +976,7 @@ private fun resolvePlaneCandidates(
 class StyleEngine private (
   prefix: String,
   rulesHdl: SKStore.EHandle<SKStore.SID, StyleRule>,
+  keyframesHdl: SKStore.EHandle<SKStore.SID, KeyframesRule>,
   nodesHdl: SKStore.EHandle<SKStore.SID, StyledNode>,
   statesHdl: SKStore.EHandle<SKStore.SID, StateMaskFile>,
   containersHdl: SKStore.EHandle<SKStore.SID, ContainerMetrics>,
@@ -997,6 +1000,13 @@ class StyleEngine private (
       SKStore.SID::keyType,
       StyleRule::type,
       baseDir.sub("rules"),
+      Array[],
+      true,
+    );
+    keyframesHdl = context.mkdir(
+      SKStore.SID::keyType,
+      KeyframesRule::type,
+      baseDir.sub("keyframes"),
       Array[],
       true,
     );
@@ -1500,6 +1510,7 @@ class StyleEngine private (
     StyleEngine(
       prefix,
       rulesHdl,
+      keyframesHdl,
       nodesHdl,
       statesHdl,
       containersHdl,
@@ -1525,7 +1536,15 @@ class StyleEngine private (
     this.rulesHdl.writeArray(context, SKStore.SID(ruleId), Array[])
   }
 
-  // Parses and installs a full CSS stylesheet; returns parse diagnostics.
+  fun setKeyframes(context: mutable SKStore.Context, kf: KeyframesRule): void {
+    this.keyframesHdl.writeArray(context, SKStore.SID(kf.name), Array[kf])
+  }
+
+  fun removeKeyframes(context: mutable SKStore.Context, name: String): void {
+    this.keyframesHdl.writeArray(context, SKStore.SID(name), Array[])
+  }
+
+  // Parses and installs a full CSS stylesheet (rules + @keyframes); returns parse diagnostics.
   fun addStyleSheet(
     context: mutable SKStore.Context,
     source: String,
@@ -1535,6 +1554,7 @@ class StyleEngine private (
   ): Array<CssDiagnostic> {
     res = parseStyleSheet(source, sourceName, scope, defaultLayer);
     for (r in res.rules) this.setRule(context, r);
+    for (kf in res.keyframes) this.setKeyframes(context, kf);
     res.diagnostics
   }
 
@@ -1629,6 +1649,36 @@ class StyleEngine private (
     )
   }
 
+  fun unsafeKeyframes(
+    context: readonly SKStore.Context,
+    name: String,
+  ): ?KeyframesRule {
+    this.keyframesHdl.unsafeMaybeGet(context, SKStore.SID(name))
+  }
+
+  // Samples all active `@keyframes` animations declared on `nodeId` at
+  // explicit `elapsedMs` (pure, deterministic; no wall-clock).
+  fun sampleAnimations(
+    context: readonly SKStore.Context,
+    nodeId: String,
+    elapsedMs: Float,
+    reducedMotion: Bool = false,
+  ): Map<CssProperty, CssValue> {
+    paint = this.unsafePaintStyle(context, nodeId);
+    out = mutable Map<CssProperty, CssValue>[];
+    paint.get(PropAnimation()) match {
+    | Some(ValAnimations(specs)) ->
+      for (spec in specs) {
+        this.unsafeKeyframes(context, spec.name).each(kf -> {
+          sampled = sampleKeyframes(kf, spec, elapsedMs, reducedMotion);
+          for (prop => val in sampled) out.set(prop, val)
+        })
+      }
+    | _ -> void
+    };
+    out.chill()
+  }
+
   fun unsafeDiagnostics(
     context: readonly SKStore.Context,
     nodeId: String,
@@ -1636,6 +1686,289 @@ class StyleEngine private (
     l = this.unsafeLayoutStyle(context, nodeId).diagnostics;
     p = this.unsafePaintStyle(context, nodeId).diagnostics;
     l.concat(p)
+  }
+}
+
+// ============================================================================
+// Pure Deterministic Animation & Transition Evaluators (Outside SKStore Graph)
+// ============================================================================
+
+// Evaluates a `@keyframes` rule for `spec` at explicit `elapsedMs` (no wall-clock).
+// Respects `delayMs`, `iterations` (`< 0` = infinite), `direction`, `fillMode`,
+// and `reducedMotion`.
+fun sampleKeyframes(
+  kf: KeyframesRule,
+  spec: AnimationSpec,
+  elapsedMs: Float,
+  reducedMotion: Bool = false,
+): Map<CssProperty, CssValue> {
+  if (kf.stops.isEmpty() || spec.iterations == 0.0) return Map[];
+
+  evalAtProgress = (progress: Float) -> {
+    p = if (progress < 0.0) 0.0 else if (progress > 1.0) 1.0 else progress;
+    // Collect distinct animated properties across all stops.
+    propStops = mutable Map<CssProperty, mutable Vector<(Float, CssValue)>>[];
+    for (stop in kf.stops) {
+      for (d in stop.declarations) {
+        vec = propStops.getOrAdd(d.property, () ->
+          mutable Vector<(Float, CssValue)>[]
+        );
+        vec.push((stop.offset, d.value))
+      }
+    };
+    out = mutable Map<CssProperty, CssValue>[];
+    for (prop => entries in propStops) {
+      n = entries.size();
+      if (n == 0) continue;
+      if (p <= entries[0].i0) {
+        out.set(prop, entries[0].i1)
+      } else if (p >= entries[n - 1].i0) {
+        out.set(prop, entries[n - 1].i1)
+      } else {
+        // Find bracketing stops [i, i+1].
+        for (i in Range(0, n - 1)) {
+          (o0, v0) = entries[i];
+          (o1, v1) = entries[i + 1];
+          if (p >= o0 && p <= o1) {
+            span = o1 - o0;
+            localT = if (span <= 0.0) 1.0 else (p - o0) / span;
+            out.set(prop, interpolateCssValue(v0, v1, localT, spec.easing));
+            break void
+          }
+        }
+      }
+    };
+    out.chill()
+  };
+
+  if (reducedMotion) {
+    return spec.fillMode match {
+    | FillForwards()
+    | FillBoth() ->
+      finalP = spec.direction match {
+      | AnimReverse() -> 0.0
+      | _ -> 1.0
+      };
+      evalAtProgress(finalP)
+    | _ -> Map[]
+    }
+  };
+
+  t = elapsedMs - spec.delayMs;
+  if (t < 0.0) {
+    return spec.fillMode match {
+    | FillBackwards()
+    | FillBoth() ->
+      initP = spec.direction match {
+      | AnimReverse()
+      | AnimAlternateReverse() ->
+        1.0
+      | _ -> 0.0
+      };
+      evalAtProgress(initP)
+    | _ -> Map[]
+    }
+  };
+
+  if (spec.durationMs <= 0.0) {
+    return spec.fillMode match {
+    | FillForwards()
+    | FillBoth() ->
+      evalAtProgress(1.0)
+    | _ -> Map[]
+    }
+  };
+
+  totalIter = t / spec.durationMs;
+  if (!spec.isInfinite() && totalIter >= spec.iterations) {
+    return spec.fillMode match {
+    | FillForwards()
+    | FillBoth() ->
+      // Last completed iteration's endpoint respecting direction.
+      lastIter = Math.floor(spec.iterations).toInt();
+      frac = spec.iterations - Math.floor(spec.iterations);
+      rawEnd = if (frac > 0.0001) frac else 1.0;
+      iterIdx = if (frac > 0.0001) lastIter else max(0, lastIter - 1);
+      dirP = spec.direction match {
+      | AnimNormal() -> rawEnd
+      | AnimReverse() -> 1.0 - rawEnd
+      | AnimAlternate() -> if (iterIdx % 2 == 1) 1.0 - rawEnd else rawEnd
+      | AnimAlternateReverse() -> if (iterIdx % 2 == 0) 1.0 - rawEnd else rawEnd
+      };
+      evalAtProgress(dirP)
+    | _ -> Map[]
+    }
+  };
+
+  iterIdx = Math.floor(totalIter).toInt();
+  localP = totalIter - Math.floor(totalIter);
+  dirP = spec.direction match {
+  | AnimNormal() -> localP
+  | AnimReverse() -> 1.0 - localP
+  | AnimAlternate() -> if (iterIdx % 2 == 1) 1.0 - localP else localP
+  | AnimAlternateReverse() -> if (iterIdx % 2 == 0) 1.0 - localP else localP
+  };
+  evalAtProgress(dirP)
+}
+
+// One in-flight property transition tracked outside the reactive graph.
+class ActiveTransition(
+  property: CssProperty,
+  from: CssValue,
+  to: CssValue,
+  startMs: Float,
+  durationMs: Float,
+  delayMs: Float,
+  easing: EasingKind,
+) uses Hashable, Equality {
+  fun sample(nowMs: Float): CssValue {
+    elapsed = nowMs - this.startMs - this.delayMs;
+    if (elapsed <= 0.0) return this.from;
+    if (this.durationMs <= 0.0 || elapsed >= this.durationMs) return this.to;
+    interpolateCssValue(
+      this.from,
+      this.to,
+      elapsed / this.durationMs,
+      this.easing,
+    )
+  }
+
+  fun isDone(nowMs: Float): Bool {
+    nowMs >= this.startMs + this.delayMs + this.durationMs
+  }
+}
+
+// Pure clock-parameterized transition controller running OUTSIDE SKStore.
+// Diffs each node's resolved style against its previous committed snapshot,
+// starts or smoothly retargets transitions mid-flight, and samples interpolated
+// styles at explicit `nowMs` (100% deterministic, zero wall-clock or `pre/`).
+mutable class TransitionController(
+  private committed: mutable Map<
+    (String, CssProperty),
+    CssValue,
+  > = mutable Map[],
+  private active: mutable Map<
+    (String, CssProperty),
+    ActiveTransition,
+  > = mutable Map[],
+) {
+  private readonly fun findTransitionSpec(
+    specs: Array<TransitionSpec>,
+    prop: CssProperty,
+  ): ?TransitionSpec {
+    name = prop.cssName();
+    optAll: ?TransitionSpec = None();
+    for (s in specs) {
+      if (s.propertyName == name) return Some(s);
+      if (s.propertyName == "all") !optAll = Some(s)
+    };
+    optAll
+  }
+
+  // Synchronizes `nodeId` with its latest resolved style at `nowMs`.
+  // When a transitioned property changes target value and `!reducedMotion`,
+  // starts (or smoothly retargets from the current interpolated value) an
+  // `ActiveTransition`.
+  mutable fun syncNode(
+    nodeId: String,
+    targetStyle: ResolvedPlaneStyle,
+    nowMs: Float,
+    reducedMotion: Bool = false,
+  ): void {
+    specs = targetStyle.get(PropTransition()) match {
+    | Some(ValTransitions(items)) -> items
+    | _ -> Array[]
+    };
+    for (prop => nextVal in targetStyle.values) {
+      if (prop is PropTransition _ || prop is PropAnimation _) continue;
+      key = (nodeId, prop);
+      this.committed.maybeGet(key) match {
+      | None() -> this.committed.set(key, nextVal)
+      | Some(prevTarget) ->
+        if (prevTarget != nextVal) {
+          this.committed.set(key, nextVal);
+          if (reducedMotion || specs.isEmpty()) {
+            _ = this.active.maybeRemove(key)
+          } else {
+            this.findTransitionSpec(specs, prop) match {
+            | Some(spec) if (spec.durationMs > 0.0) ->
+              // Mid-flight retargeting: start from the currently displayed value!
+              startVal = this.active.maybeGet(key) match {
+              | Some(cur) -> cur.sample(nowMs)
+              | None() -> prevTarget
+              };
+              this.active.set(
+                key,
+                ActiveTransition(
+                  prop,
+                  startVal,
+                  nextVal,
+                  nowMs,
+                  spec.durationMs,
+                  spec.delayMs,
+                  spec.easing,
+                ),
+              )
+            | _ -> _ = this.active.maybeRemove(key)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Returns `targetStyle` overlaid with any in-flight interpolated values at
+  // `nowMs`, pruning completed transitions.
+  mutable fun sampleStyle(
+    nodeId: String,
+    targetStyle: ResolvedPlaneStyle,
+    nowMs: Float,
+  ): ResolvedPlaneStyle {
+    hasAny = false;
+    for (k => _ in this.active) {
+      if (k.i0 == nodeId) {
+        !hasAny = true;
+        break void
+      }
+    };
+    if (!hasAny) return targetStyle;
+
+    out = mutable Map<CssProperty, CssValue>[];
+    for (prop => val in targetStyle.values) out.set(prop, val);
+    toRemove = mutable Vector<(String, CssProperty)>[];
+    for (key => tr in this.active) {
+      if (key.i0 != nodeId) continue;
+      if (tr.isDone(nowMs)) {
+        out.set(tr.property, tr.to);
+        toRemove.push(key)
+      } else {
+        out.set(tr.property, tr.sample(nowMs))
+      }
+    };
+    for (k in toRemove) _ = this.active.maybeRemove(k);
+    ResolvedPlaneStyle(out.chill(), targetStyle.diagnostics)
+  }
+
+  // Returns true if any transition is still active at `nowMs`.
+  readonly fun hasActive(nowMs: Float): Bool {
+    for (_ => tr in this.active) {
+      if (!tr.isDone(nowMs)) return true
+    };
+    false
+  }
+
+  // Clears tracked state for a removed node.
+  mutable fun removeNode(nodeId: String): void {
+    rmC = mutable Vector<(String, CssProperty)>[];
+    for (k => _ in this.committed) {
+      if (k.i0 == nodeId) rmC.push(k)
+    };
+    for (k in rmC) _ = this.committed.maybeRemove(k);
+    rmA = mutable Vector<(String, CssProperty)>[];
+    for (k => _ in this.active) {
+      if (k.i0 == nodeId) rmA.push(k)
+    };
+    for (k in rmA) _ = this.active.maybeRemove(k)
   }
 }
 
