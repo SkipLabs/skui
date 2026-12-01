@@ -24,10 +24,9 @@ Traditional CSS cascade semantics are fragile (import-order sensitivity, specifi
    - A higher layer **always** beats a lower layer without needing `!important` or longer selectors.
    - Explicit `@layer` blocks (`@layer defaults`, `@layer theme`, `@layer component`, `@layer override`) map directly onto these fixed layers.
 4. **Canonical State Precedence:**
-   - States form a finite bitmask: `hover`, `focus`, `active`, `checked`, `indeterminate`, `invalid`, `disabled`.
+   - States form a finite bitmask: `hover < focus < focus-visible < active < selected < checked < indeterminate < read-only < invalid < disabled`.
    - When a rule combines states (e.g. `:hover:focus`), its state count (`2`) beats a single-state rule (`1`), which beats base (`0`).
-   - Between two single-state rules active simultaneously (e.g. `:hover` and `:disabled` both active on the same property), canonical priority applies:
-     `hover < focus < active < checked < indeterminate < invalid < disabled`.
+   - Between two single-state rules active simultaneously (e.g. `:hover` and `:disabled`, or `:focus` and `:focus-visible`), canonical priority applies.
    - Two distinct rules with the **same** layer, same specificity, and same state rank targeting the same atomic property always raise a `PropertyConflict` error.
 5. **Local-Only Selectors (Guaranteed O(1) SKStore Isolation):**
    - Allowed: universal `*`, element type/role (`button`, `input`), class (`.card`), attribute/variant (`[variant="primary"]`), pseudo-states (`:hover`, `:focus`, `:active`, `:disabled`, `:checked`, `:indeterminate`, `:invalid`), named sub-part (`::part(thumb)`), and `@container (min-width: ...)` / `@media (...)` queries.
@@ -36,7 +35,9 @@ Traditional CSS cascade semantics are fragile (import-order sensitivity, specifi
 6. **Strict Style vs. Layout Separation & No `z-index`:**
    - **Forbidden (`ForbiddenLayoutProperty`)**: structural layout and external placement (`display`, `flex-*`, `grid-*`, `width`/`height`/`min-*`/`max-*`, `margin*`, `gap`, `position`, `top`/`right`/`bottom`/`left`/`inset`, `float`, `overflow`). Layout belongs to explicit UI containers (`Flex`, `Wrap`, `Grid`, `Stack`, `Split`, `Scroll`, `Constrained`); spacing/sizing scales can be shared via `--tokens`.
    - **Forbidden (`ForbiddenZIndex`)**: arbitrary `z-index` integers and implicit stacking contexts. Stacking belongs to explicit `Stack` containers and finite semantic `Layer`s (`Content < Sticky < Overlay < Modal < Tooltip`).
-   - **Allowed Skin Metrics (`LayoutPlane`)**: only internal component box metrics (`padding-*`, `border-*-width`) and typography (`font-family`, `font-size`, `font-weight`, `line-height`, `text-align`), plus pure visual appearance (`PaintPlane`: `color`, `background-color`, `border-*-color`, `border-*-radius`, `opacity`, `box-shadow`, `cursor`, `text-decoration`, `transition`).
+   - **Allowed Skin Metrics (`LayoutPlane`)**: only internal component box metrics (`padding-*`, `border-*-width`) and inherited typography (`font-family`, `font-size`, `font-weight`, `font-style`, `line-height`, `letter-spacing`, `text-align`, `text-transform`), plus pure visual appearance (`PaintPlane`: `color`, `background-color`, `background-image`, `border-*-color`, `border-*-style`, `border-*-radius`, `outline-*`, `opacity`, `box-shadow` multi + `inset`, `transform`, `transform-origin`, `cursor`, `text-decoration`, `text-overflow`, `transition`, `animation`).
+- **Modern Values & Units**: `hsl()`/`hsla()`, `oklch()`/`oklab()`, `color-mix(in srgb|oklab, ...)`, `currentColor`, `linear-gradient()`, `radial-gradient()`, `calc()`/`min()`/`max()`/`clamp()`, lazy `em`/`rem` and `vw`/`vh` resolution, `@keyframes` + pure clock-parameterized `TransitionController` / `sampleKeyframes` outside SKStore, and `@media (prefers-reduced-motion: reduce)`.
+- **Strict Post-`var()` Typing & Provenance**: every resolved value is type-checked against its property (`TypeMismatch`), and `engine.explain(ctx, nodeId, prop)` returns full winning/overridden/conflicting rules, ancestor inheritance origin, and `var(--*)` expansion trace.
 7. **Atomic Desugaring at Parse Time:**
    - Shorthands (`padding`, `border`, `border-width`, `border-color`, `border-radius`) desugar immediately into typed atomic properties (`padding-top`, `padding-right`, `padding-bottom`, `padding-left`, etc.).
    - Every property belongs to exactly one of 3 reactive planes: `TokenPlane`, `LayoutPlane` (skin metrics), or `PaintPlane`.

@@ -27,6 +27,7 @@ base class DiagnosticCode uses Hashable, Equality, Show {
   | PropertyConflict()
   | UnknownProperty()
   | InvalidValue()
+  | TypeMismatch()
   | SyntaxError()
   | CyclicVariable()
   | UnresolvedVariable()
@@ -40,6 +41,7 @@ base class DiagnosticCode uses Hashable, Equality, Show {
   | PropertyConflict() -> "PROPERTY_CONFLICT"
   | UnknownProperty() -> "UNKNOWN_PROPERTY"
   | InvalidValue() -> "INVALID_VALUE"
+  | TypeMismatch() -> "TYPE_MISMATCH"
   | SyntaxError() -> "SYNTAX_ERROR"
   | CyclicVariable() -> "CYCLIC_VARIABLE"
   | UnresolvedVariable() -> "UNRESOLVED_VARIABLE"
@@ -428,6 +430,218 @@ base class CssProperty uses Hashable, Orderable, Show {
 
   fun toString(): String {
     this.cssName()
+  }
+
+  // Human-readable description of the value type expected by this property.
+  fun expectedValueKind(): String {
+    this match {
+    | CustomToken _ -> "any value"
+    | PropPaddingTop()
+    | PropPaddingRight()
+    | PropPaddingBottom()
+    | PropPaddingLeft()
+    | PropBorderTopWidth()
+    | PropBorderRightWidth()
+    | PropBorderBottomWidth()
+    | PropBorderLeftWidth()
+    | PropBorderTopLeftRadius()
+    | PropBorderTopRightRadius()
+    | PropBorderBottomRightRadius()
+    | PropBorderBottomLeftRadius()
+    | PropFontSize()
+    | PropOutlineWidth()
+    | PropOutlineOffset() ->
+      "length"
+    | PropLetterSpacing() -> "length or 'normal'"
+    | PropColor()
+    | PropBorderTopColor()
+    | PropBorderRightColor()
+    | PropBorderBottomColor()
+    | PropBorderLeftColor()
+    | PropOutlineColor() ->
+      "color"
+    | PropBackgroundColor() -> "color or gradient"
+    | PropBackgroundImage() -> "gradient or 'none'"
+    | PropOpacity() -> "number"
+    | PropFontWeight() -> "number or font-weight keyword"
+    | PropLineHeight() -> "number, length, or 'normal'"
+    | PropFontFamily() -> "font-family string or keyword"
+    | PropFontStyle() -> "'normal', 'italic', or 'oblique'"
+    | PropTextAlign() ->
+      "'left', 'center', 'right', 'justify', 'start', or 'end'"
+    | PropTextTransform() -> "'none', 'uppercase', 'lowercase', or 'capitalize'"
+    | PropTextDecoration() ->
+      "'none', 'underline', 'line-through', or 'overline'"
+    | PropTextOverflow() -> "'clip' or 'ellipsis'"
+    | PropBorderTopStyle()
+    | PropBorderRightStyle()
+    | PropBorderBottomStyle()
+    | PropBorderLeftStyle()
+    | PropOutlineStyle() ->
+      "'none', 'solid', 'dashed', or 'dotted'"
+    | PropCursor() -> "cursor keyword"
+    | PropBoxShadow() -> "box-shadow or 'none'"
+    | PropTransform() -> "transform or 'none'"
+    | PropTransformOrigin() -> "length or alignment keyword"
+    | PropTransition() -> "transition spec or 'none'"
+    | PropAnimation() -> "animation spec or 'none'"
+    }
+  }
+
+  // Strict post-`var()` type validation: returns true iff `val` has a valid
+  // runtime type for this atomic property.
+  fun acceptsResolvedValue(val: CssValue): Bool {
+    if (val is ValInherit _ || val is ValInitial _) return true;
+    this match {
+    | CustomToken _ -> true
+    | PropPaddingTop()
+    | PropPaddingRight()
+    | PropPaddingBottom()
+    | PropPaddingLeft()
+    | PropBorderTopWidth()
+    | PropBorderRightWidth()
+    | PropBorderBottomWidth()
+    | PropBorderLeftWidth()
+    | PropBorderTopLeftRadius()
+    | PropBorderTopRightRadius()
+    | PropBorderBottomRightRadius()
+    | PropBorderBottomLeftRadius()
+    | PropFontSize()
+    | PropOutlineWidth()
+    | PropOutlineOffset() ->
+      val is ValLength _ || val is ValCalc _
+    | PropLetterSpacing() ->
+      val is ValLength _ ||
+        val is ValCalc _ ||
+        (val match {
+        | ValKeyword("normal") -> true
+        | _ -> false
+        })
+    | PropColor()
+    | PropBorderTopColor()
+    | PropBorderRightColor()
+    | PropBorderBottomColor()
+    | PropBorderLeftColor()
+    | PropOutlineColor() ->
+      val is ValColor _ || val is ValCurrentColor _ || val is ValColorMix _
+    | PropBackgroundColor() ->
+      val is ValColor _ ||
+        val is ValCurrentColor _ ||
+        val is ValColorMix _ ||
+        val is ValGradient _
+    | PropBackgroundImage() ->
+      val is ValGradient _ ||
+        (val match {
+        | ValKeyword("none") -> true
+        | _ -> false
+        })
+    | PropOpacity() -> val is ValNumber _
+    | PropFontWeight() ->
+      val match {
+      | ValNumber _ -> true
+      | ValKeyword("normal")
+      | ValKeyword("bold")
+      | ValKeyword("lighter")
+      | ValKeyword("bolder") ->
+        true
+      | _ -> false
+      }
+    | PropLineHeight() ->
+      val is ValNumber _ ||
+        val is ValLength _ ||
+        val is ValCalc _ ||
+        (val match {
+        | ValKeyword("normal") -> true
+        | _ -> false
+        })
+    | PropFontFamily() -> val is ValString _ || val is ValKeyword _
+    | PropFontStyle() ->
+      val match {
+      | ValKeyword("normal")
+      | ValKeyword("italic")
+      | ValKeyword("oblique") ->
+        true
+      | _ -> false
+      }
+    | PropTextAlign() ->
+      val match {
+      | ValKeyword("left")
+      | ValKeyword("center")
+      | ValKeyword("right")
+      | ValKeyword("justify")
+      | ValKeyword("start")
+      | ValKeyword("end") ->
+        true
+      | _ -> false
+      }
+    | PropTextTransform() ->
+      val match {
+      | ValKeyword("none")
+      | ValKeyword("uppercase")
+      | ValKeyword("lowercase")
+      | ValKeyword("capitalize") ->
+        true
+      | _ -> false
+      }
+    | PropTextDecoration() ->
+      val match {
+      | ValKeyword("none")
+      | ValKeyword("underline")
+      | ValKeyword("line-through")
+      | ValKeyword("overline") ->
+        true
+      | _ -> false
+      }
+    | PropTextOverflow() ->
+      val match {
+      | ValKeyword("clip")
+      | ValKeyword("ellipsis") ->
+        true
+      | _ -> false
+      }
+    | PropBorderTopStyle()
+    | PropBorderRightStyle()
+    | PropBorderBottomStyle()
+    | PropBorderLeftStyle()
+    | PropOutlineStyle() ->
+      val match {
+      | ValKeyword("none")
+      | ValKeyword("solid")
+      | ValKeyword("dashed")
+      | ValKeyword("dotted") ->
+        true
+      | _ -> false
+      }
+    | PropCursor() -> val is ValKeyword _
+    | PropBoxShadow() ->
+      val is ValShadow _ ||
+        val is ValShadows _ ||
+        val is ValShadowExprs _ ||
+        (val match {
+        | ValKeyword("none") -> true
+        | _ -> false
+        })
+    | PropTransform() ->
+      val is ValTransform _ ||
+        (val match {
+        | ValKeyword("none") -> true
+        | _ -> false
+        })
+    | PropTransformOrigin() ->
+      val is ValKeyword _ || val is ValLength _ || val is ValString _
+    | PropTransition() ->
+      val is ValTransitions _ ||
+        (val match {
+        | ValKeyword("none") -> true
+        | _ -> false
+        })
+    | PropAnimation() ->
+      val is ValAnimations _ ||
+        (val match {
+        | ValKeyword("none") -> true
+        | _ -> false
+        })
+    }
   }
 
   // Returns true for structural layout/placement CSS properties intentionally
@@ -1332,6 +1546,55 @@ class StyledNode{
       }
     };
     true
+  }
+}
+
+// Structured provenance record for one matching candidate rule returned by
+// `StyleEngine.explain(ctx, nodeId, prop)`.
+class ExplainedCandidate(
+  ruleId: String,
+  selector: String,
+  layer: CssLayer,
+  precedence: (Int, Int, Int, Int, Int, Int),
+  rawValue: CssValue,
+  loc: SourceLoc,
+  status: String, // "winner" | "overridden" | "conflict"
+) uses Hashable, Equality, Show {
+  fun toString(): String {
+    `[${this.status}] ${this.ruleId} (${this.layer}) '${this.selector}' @ ${
+      this.loc
+    } => ${this.rawValue}`
+  }
+}
+
+// Complete resolution provenance for `(nodeId, property)`: final resolved
+// value, winning rule, beaten/conflicting candidates, ancestor inheritance
+// source, `var(--*)` expansion trace, and any diagnostics.
+class PropertyExplanation(
+  nodeId: String,
+  property: CssProperty,
+  finalValue: ?CssValue,
+  source: String, // "local" | "inherited:<ancestorId>" | "initial" | "conflict" | "unset"
+  winner: ?ExplainedCandidate,
+  candidates: Array<ExplainedCandidate>,
+  tokenChain: Array<(String, ?CssValue)>,
+  diagnostics: Array<CssDiagnostic>,
+) uses Hashable, Equality, Show {
+  fun toString(): String {
+    lines = mutable Vector<String>[
+      `explain(${this.nodeId}, ${this.property}) = ${
+        this.finalValue
+      } [source: ${this.source}]`,
+    ];
+    for (c in this.candidates) lines.push(`  ${c}`);
+    if (!this.tokenChain.isEmpty()) {
+      chainStr = this.tokenChain.map(p ->
+        `${p.i0} -> ${p.i1.map(v -> v.toString()).default("<unset>")}`
+      ).join(" ; ");
+      lines.push(`  tokens: ${chainStr}`)
+    };
+    for (d in this.diagnostics) lines.push(`  diag: ${d}`);
+    lines.join("\n")
   }
 }
 
