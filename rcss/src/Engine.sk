@@ -538,6 +538,31 @@ private fun resolveFontRelativeValue(
   }
 }
 
+private fun lerpByte(x: Int, y: Int, t: Float): Int {
+  v = Math.round(x.toFloat() + (y - x).toFloat() * t).toInt();
+  if (v < 0) 0 else if (v > 255) 255 else v
+}
+
+private fun lerpRgba(c1: RgbaColor, c2: RgbaColor, t: Float): RgbaColor {
+  RgbaColor(
+    lerpByte(c1.r, c2.r, t),
+    lerpByte(c1.g, c2.g, t),
+    lerpByte(c1.b, c2.b, t),
+    lerpByte(c1.a, c2.a, t),
+  )
+}
+
+private fun lerpShadow(s1: ShadowSpec, s2: ShadowSpec, t: Float): ShadowSpec {
+  ShadowSpec(
+    s1.offsetX + (s2.offsetX - s1.offsetX) * t,
+    s1.offsetY + (s2.offsetY - s1.offsetY) * t,
+    s1.blur + (s2.blur - s1.blur) * t,
+    s1.spread + (s2.spread - s1.spread) * t,
+    lerpRgba(s1.color, s2.color, t),
+    s1.inset,
+  )
+}
+
 // Pure interpolation helper for animating between two resolved `CssValue`s
 // at raw progress `t in [0.0, 1.0]` using `easing`.
 fun interpolateCssValue(
@@ -553,46 +578,134 @@ fun interpolateCssValue(
   | (ValNumber(a), ValNumber(b)) -> ValNumber(a + (b - a) * t)
   | (ValLength(a, u1), ValLength(b, u2)) if (u1 == u2) ->
     ValLength(a + (b - a) * t, u1)
-  | (ValColor(c1), ValColor(c2)) ->
-    lerpByte = (x: Int, y: Int) -> {
-      v = Math.round(x.toFloat() + (y - x).toFloat() * t).toInt();
-      if (v < 0) 0 else if (v > 255) 255 else v
+  | (ValColor(c1), ValColor(c2)) -> ValColor(lerpRgba(c1, c2, t))
+  | (ValShadow(s1), ValShadow(s2)) if (s1.inset == s2.inset) ->
+    ValShadow(lerpShadow(s1, s2, t))
+  | (ValShadows(a1), ValShadows(a2)) if (a1.size() == a2.size()) ->
+    ok = true;
+    for (i in Range(0, a1.size())) {
+      if (a1[i].inset != a2[i].inset) !ok = false
     };
-    ValColor(
-      RgbaColor(
-        lerpByte(c1.r, c2.r),
-        lerpByte(c1.g, c2.g),
-        lerpByte(c1.b, c2.b),
-        lerpByte(c1.a, c2.a),
-      ),
-    )
-  | (ValShadow(s1), ValShadow(s2)) ->
-    lerpF = (x: Float, y: Float) -> x + (y - x) * t;
-    lerpByte = (x: Int, y: Int) -> {
-      v = Math.round(x.toFloat() + (y - x).toFloat() * t).toInt();
-      if (v < 0) 0 else if (v > 255) 255 else v
-    };
-    ValShadow(
-      ShadowSpec(
-        lerpF(s1.offsetX, s2.offsetX),
-        lerpF(s1.offsetY, s2.offsetY),
-        lerpF(s1.blur, s2.blur),
-        lerpF(s1.spread, s2.spread),
-        RgbaColor(
-          lerpByte(s1.color.r, s2.color.r),
-          lerpByte(s1.color.g, s2.color.g),
-          lerpByte(s1.color.b, s2.color.b),
-          lerpByte(s1.color.a, s2.color.a),
-        ),
-      ),
-    )
+    if (!ok) {
+      if (t < 0.5) from else to
+    } else {
+      ValShadows(Array::fillBy(a1.size(), i -> lerpShadow(a1[i], a2[i], t)))
+    }
   | _ -> if (t < 0.5) from else to
   }
 }
 
-// Resolves `ValVar("--foo", fallback)` and `ValCalc(...)` recursively via
-// `resolveToken`, detecting cycles (`CyclicVariable`), missing tokens
-// (`UnresolvedVariable`), and invalid calc() dimensions/div-by-zero.
+// Fills in missing gradient stop positions evenly between explicit anchors
+// (CSS Images 3 §3.4.3 color stop fixup).
+private fun normalizeGradientStops(
+  stops: Array<GradientStop>,
+): Array<GradientStop> {
+  n = stops.size();
+  if (n == 0) return stops;
+  pos = Array::mfill(n, (None() : ?Float));
+  for (i in Range(0, n)) pos.set(i, stops[i].position);
+  if (pos[0].isNone()) pos.set(0, Some(0.0));
+  if (n > 1 && pos[n - 1].isNone()) pos.set(n - 1, Some(1.0));
+  // Distribute runs of `None()` evenly between surrounding anchored stops.
+  i = 0;
+  while (i < n) {
+    if (pos[i].isNone()) {
+      start = i - 1;
+      end = i + 1;
+      while (end < n && pos[end].isNone()) !end = end + 1;
+      lo = pos[start].default(0.0);
+      hi = pos[end].default(1.0);
+      span = (end - start).toFloat();
+      for (k in Range(start + 1, end)) {
+        pos.set(k, Some(lo + (hi - lo) * ((k - start).toFloat() / span)))
+      };
+      !i = end
+    } else {
+      !i = i + 1
+    }
+  };
+  Array::fillBy(n, idx -> GradientStop(stops[idx].color, pos[idx]))
+}
+
+private fun foldShadowExprs(exprs: Array<ShadowExpr>): CssValue {
+  allConcrete = exprs.all(e -> e.color is ValColor _);
+  if (!allConcrete) return ValShadowExprs(exprs);
+  specs = exprs.map(e ->
+    ShadowSpec(
+      e.offsetX,
+      e.offsetY,
+      e.blur,
+      e.spread,
+      (e.color as ValColor _).color,
+      e.inset,
+    )
+  );
+  if (specs.size() == 1) ValShadow(specs[0]) else ValShadows(specs)
+}
+
+private fun hasDynamicPaintColor(val: CssValue): Bool {
+  val match {
+  | ValCurrentColor()
+  | ValColorMix _
+  | ValShadowExprs _ ->
+    true
+  | ValGradient(LinearGradient(_, stops))
+  | ValGradient(RadialGradient(_, _, stops)) ->
+    stops.any(s -> hasDynamicPaintColor(s.color))
+  | _ -> false
+  }
+}
+
+private fun resolveCurrentColorInValue(
+  val: CssValue,
+  currentColor: RgbaColor,
+): CssValue {
+  val match {
+  | ValCurrentColor() -> ValColor(currentColor)
+  | ValColorMix(sp, l, lp, r, rp) ->
+    rl = resolveCurrentColorInValue(l, currentColor);
+    rr = resolveCurrentColorInValue(r, currentColor);
+    (rl, rr) match {
+    | (ValColor(c1), ValColor(c2)) ->
+      ValColor(RgbaColor::mix(sp, c1, lp, c2, rp))
+    | _ -> ValColorMix(sp, rl, lp, rr, rp)
+    }
+  | ValGradient(LinearGradient(deg, stops)) ->
+    rStops = stops.map(s ->
+      GradientStop(
+        resolveCurrentColorInValue(s.color, currentColor),
+        s.position,
+      )
+    );
+    ValGradient(LinearGradient(deg, normalizeGradientStops(rStops)))
+  | ValGradient(RadialGradient(cx, cy, stops)) ->
+    rStops = stops.map(s ->
+      GradientStop(
+        resolveCurrentColorInValue(s.color, currentColor),
+        s.position,
+      )
+    );
+    ValGradient(RadialGradient(cx, cy, normalizeGradientStops(rStops)))
+  | ValShadowExprs(exprs) ->
+    rExprs = exprs.map(e ->
+      ShadowExpr(
+        e.offsetX,
+        e.offsetY,
+        e.blur,
+        e.spread,
+        resolveCurrentColorInValue(e.color, currentColor),
+        e.inset,
+      )
+    );
+    foldShadowExprs(rExprs)
+  | other -> other
+  }
+}
+
+// Resolves `ValVar("--foo", fallback)`, `ValCalc(...)`, `ValColorMix(...)`,
+// `ValGradient(...)`, and `ValShadowExprs(...)` recursively via `resolveToken`,
+// detecting cycles (`CyclicVariable`), missing tokens (`UnresolvedVariable`),
+// and invalid calc() dimensions/div-by-zero.
 private fun resolveCssValue(
   raw: CssValue,
   prop: CssProperty,
@@ -609,6 +722,42 @@ private fun resolveCssValue(
     | Some(other) -> ValCalc(other)
     | None() -> ValInitial()
     }
+  | ValColorMix(sp, l, lp, r, rp) ->
+    rl = resolveCssValue(l, prop, loc, resolveToken, visited, diags);
+    rr = resolveCssValue(r, prop, loc, resolveToken, visited, diags);
+    (rl, rr) match {
+    | (ValColor(c1), ValColor(c2)) ->
+      ValColor(RgbaColor::mix(sp, c1, lp, c2, rp))
+    | _ -> ValColorMix(sp, rl, lp, rr, rp)
+    }
+  | ValGradient(LinearGradient(deg, stops)) ->
+    rStops = stops.map(s ->
+      GradientStop(
+        resolveCssValue(s.color, prop, loc, resolveToken, visited, diags),
+        s.position,
+      )
+    );
+    ValGradient(LinearGradient(deg, normalizeGradientStops(rStops)))
+  | ValGradient(RadialGradient(cx, cy, stops)) ->
+    rStops = stops.map(s ->
+      GradientStop(
+        resolveCssValue(s.color, prop, loc, resolveToken, visited, diags),
+        s.position,
+      )
+    );
+    ValGradient(RadialGradient(cx, cy, normalizeGradientStops(rStops)))
+  | ValShadowExprs(exprs) ->
+    rExprs = exprs.map(e ->
+      ShadowExpr(
+        e.offsetX,
+        e.offsetY,
+        e.blur,
+        e.spread,
+        resolveCssValue(e.color, prop, loc, resolveToken, visited, diags),
+        e.inset,
+      )
+    );
+    foldShadowExprs(rExprs)
   | ValVar(tok, optFallback) ->
     if (visited.contains(tok)) {
       diags.push(
@@ -1162,7 +1311,10 @@ class StyleEngine private (
           break void
         }
       };
-      if (needsFontRel) {
+      // 4. On PaintPlane, resolve `currentColor` against this node's resolved
+      //    `color` (local or inherited) and fold any remaining `color-mix()` /
+      //    gradients / shadows referencing `currentColor`.
+      finalMap = if (needsFontRel) {
         remPx = rootTokensHdl
           .maybeGet(ctx, SKStore.SID("--root-font-size"))
           .flatMap(v ->
@@ -1196,10 +1348,40 @@ class StyleEngine private (
             resolvedMap.set(prop, v)
           }
         };
-        ResolvedPlaneStyle(resolvedMap.chill(), local.diagnostics)
+        resolvedMap
       } else {
-        ResolvedPlaneStyle(merged.chill(), local.diagnostics)
-      }
+        merged
+      };
+
+      if (plane is PaintPlane _) {
+        needsCurColor = false;
+        for (_p => v in finalMap) {
+          if (hasDynamicPaintColor(v)) {
+            !needsCurColor = true;
+            break void
+          }
+        };
+        if (needsCurColor) {
+          curCol = finalMap.maybeGet(PropColor()) match {
+          | Some(ValColor(c)) -> c
+          | _ ->
+            PropColor().initialValue() match {
+            | Some(ValColor(c)) -> c
+            | _ -> RgbaColor(15, 23, 42, 255)
+            }
+          };
+          outMap = mutable Map<CssProperty, CssValue>[];
+          for (prop => v in finalMap) {
+            if (hasDynamicPaintColor(v)) {
+              outMap.set(prop, resolveCurrentColorInValue(v, curCol))
+            } else {
+              outMap.set(prop, v)
+            }
+          };
+          return ResolvedPlaneStyle(outMap.chill(), local.diagnostics)
+        }
+      };
+      ResolvedPlaneStyle(finalMap.chill(), local.diagnostics)
     };
 
     // Stage 5: Final Layout plane (local + inherited font/text layout props).
