@@ -4,9 +4,16 @@ type GetBuffer = String ~> ?Buffer;
 type GetVertexArray = String ~> ?VertexArray;
 type Builder = GL.Ctx ~> TriangleProgram;
 type GetProgram = String ~> ?TriangleProgram;
+type GetTexture = String ~> ?GL.Texture;
 
-class Supplier(programs: GetProgram) {
+// `textures` returns the shared texture a drawable declared with
+// `Initializer.textures`, when the renderer caches textures by id.
+class Supplier(programs: GetProgram, textures: GetTexture = _ ~> None()) {
   //
+  fun texture(id: String): ?GL.Texture {
+    this.textures(id)
+  }
+
   fun linearGradientRectangle(count: Int): ?TriangleProgram {
     this.programs(`FWK.LinearGradientRectangleDrawer.${count}`)
   }
@@ -117,6 +124,9 @@ mutable class Initializer(
   programs: mutable Map<String, Builder> = mutable Map[],
   buffers: mutable Map<String, GL.Ctx ~> Buffer> = mutable Map[],
   arrays: mutable Map<String, GL.Ctx ~> VertexArray> = mutable Map[],
+  // Textures shared by id: drawables with the same image declare the same id,
+  // so a renderer that caches them uploads each image once.
+  textures: mutable Map<String, GL.Ctx ~> ?GL.Texture> = mutable Map[],
 ) {
   //
   mutable fun linearGradientRectangle(count: Int): Used {

@@ -109,6 +109,49 @@ private class LocalPrepared(
 
 class ElementHandles(handles: Array<Ui.Handle>) extends SKStore.File
 
+// A texture shared by every drawable that declares the same id (the same
+// glyph image, for instance): it is uploaded once per GL context and deleted
+// when no element uses it any more.
+class TexKey(
+  webgl: Int,
+  name: String,
+  builder: GL.Ctx ~> ?GL.Texture,
+) extends SKStore.Key {
+  fun toString(): String {
+    `${this.webgl}:${this.name}`
+  }
+
+  fun hash(): Int {
+    h = this.getClassName().hash();
+    !h = Hashable.combine(h, this.webgl);
+    Hashable.combine(h, this.name);
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | oKey @ TexKey _ ->
+      (this.webgl, this.name).compare((oKey.webgl, oKey.name))
+    | _ -> this.getClassName().compare(other.getClassName())
+    }
+  }
+
+  fun toTexId(): TexId {
+    TexId(this.webgl, this.name)
+  }
+}
+
+class TexId(webgl: Int, name: String) extends SKStore.Key {
+  fun toString(): String {
+    `${this.webgl}:${this.name}`
+  }
+
+  fun hash(): Int {
+    h = this.getClassName().hash();
+    !h = Hashable.combine(h, this.webgl);
+    Hashable.combine(h, this.name);
+  }
+}
+
 // Descriptor supplied by a UI framework (such as RUi) for one visible element
 // at frame time: local handles are cached per key K in `ReactiveRenderer`,
 // while offset, clip, order and z are resolved cheaply at draw time.
@@ -171,6 +214,9 @@ class ReactiveRenderer<K: SKStore.Key> private (
           );
           initializer.arrays.each((k, v) ->
             writer.set(SKUIGL.ArrayKey(cid, k, v), SKStore.KeyFile(key))
+          );
+          initializer.textures.each((k, v) ->
+            writer.set(TexKey(cid, k, v), SKStore.KeyFile(key))
           )
         })
       },
@@ -186,7 +232,8 @@ class ReactiveRenderer<K: SKStore.Key> private (
         key match {
         | SKUIGL.BufKey _
         | SKUIGL.ArrayKey _
-        | SKUIGL.PrgKey _ ->
+        | SKUIGL.PrgKey _
+        | TexKey _ ->
           writer.set(key, SKStore.IntFile(0))
         | _ -> writer.set(key, values.first)
         }
@@ -242,6 +289,22 @@ class ReactiveRenderer<K: SKStore.Key> private (
       },
     );
 
+    // Upload each shared texture once.
+    texturesHdl = dedupHdl.map(
+      TexId::keyType,
+      GL.Texture::type,
+      context,
+      baseDir.sub("textures"),
+      (_context, writer, key, _values) ~> {
+        key match {
+        | tk @ TexKey _ ->
+          gl = GL.Ctx(UInt32::truncate(tk.webgl));
+          tk.builder(gl).each(texture -> writer.set(tk.toTexId(), texture))
+        | _ -> void
+        }
+      },
+    );
+
     // 4. Build local-coordinate Ui.Handles (and upload textures) per element.
     // Only elements whose LocalPrepared changed are rebuilt!
     handlesHdl = dedupHdl.map(
@@ -268,7 +331,17 @@ class ReactiveRenderer<K: SKStore.Key> private (
               )
             );
             frozenProgs = progs.chill();
-            supplier = GLProgram.Supplier(frozenProgs.maybeGet);
+            textures = mutable Map<String, GL.Texture>[];
+            localInit.textures.each((name, _builder) ->
+              texturesHdl.maybeGet(context, TexId(cid, name)).each(texture ->
+                textures.set(name, texture)
+              )
+            );
+            frozenTextures = textures.chill();
+            supplier = GLProgram.Supplier(
+              frozenProgs.maybeGet,
+              frozenTextures.maybeGet,
+            );
             bufGetter = id ->
               buffersHdl.maybeGet(context, SKUIGL.BufId(cid, id));
             arrGetter = id ->
