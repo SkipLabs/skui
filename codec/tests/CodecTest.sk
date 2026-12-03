@@ -1,0 +1,209 @@
+module alias T = SKTest;
+
+module SKUICodecTest;
+
+fun bytesOf(s: String): Array<UInt8> {
+  s.bytes().toArray()
+}
+
+fun uint8s(values: Array<Int>): Array<UInt8> {
+  values.map(v -> UInt8::truncate(v))
+}
+
+// Deterministic pseudo-random bytes (LCG).
+fun noise(n: Int, seed: Int): Array<UInt8> {
+  x = seed;
+  Array::fillBy(n, _ -> {
+    !x = (x * 1103515245 + 12345).and(0x7fffffff);
+    UInt8::truncate(x.shr(16))
+  })
+}
+
+// Text-like data with repetitions at many distances.
+fun prose(n: Int): Array<UInt8> {
+  words = Array[
+    "reactive ",
+    "layout ",
+    "skui ",
+    "the ",
+    "adaptive ",
+    "print ",
+    "page ",
+    "of ",
+    "a ",
+    "deflate ",
+  ];
+  out = mutable Vector<UInt8>[];
+  x = 7;
+  while (out.size() < n) {
+    !x = (x * 1103515245 + 12345).and(0x7fffffff);
+    for (b in words[x.shr(16) % words.size()].bytes()) {
+      if (out.size() < n) out.push(b)
+    }
+  };
+  out.toArray()
+}
+
+fun samples(): Array<(String, Array<UInt8>)> {
+  Array[
+    ("empty", Array[]),
+    ("one byte", bytesOf("a")),
+    ("short", bytesOf("hello hello hello")),
+    ("zeros 100k", Array::fill(100000, UInt8::truncate(0))),
+    ("noise 70k", noise(70000, 42)),
+    ("prose 200k", prose(200000)),
+    (
+      "gradient rows",
+      Array::fillBy(64 * 1024, i -> UInt8::truncate((i % 256) + (i / 4096))),
+    ),
+  ]
+}
+
+@test
+fun deflateRoundTripsAtEveryLevel(): void {
+  for (sample in samples()) {
+    (name, data) = sample;
+    for (level in Array[0, 1, 4, 6, 9]) {
+      packed = Codec.deflate(data, level);
+      unpacked = Codec.inflate(packed, 0, Some(data.size()));
+      T.expectEq(unpacked == data, true, `${name} level ${level}`)
+    }
+  }
+}
+
+@test
+fun zlibRoundTripChecksAdler(): void {
+  data = prose(50000);
+  packed = Codec.zlibCompress(data);
+  T.expectEq(Codec.zlibDecompress(packed) == data, true, "round trip");
+  // Header check bits are valid.
+  T.expectEq((packed[0].toInt() * 256 + packed[1].toInt()) % 31, 0, "FCHECK");
+  // A damaged checksum is reported.
+  bad = Array::mcreateFromItems(packed);
+  last = bad.size() - 1;
+  bad.set(last, UInt8::truncate(bad[last].toInt().xor(1)));
+  T.expectThrow(() -> _ = Codec.zlibDecompress(bad.chill()))
+}
+
+@test
+fun deflateCompresses(): void {
+  data = prose(200000);
+  packed = Codec.deflate(data, 6);
+  // Repetitive text compresses well; noise does not grow much.
+  T.expectEq(packed.size() * 4 < data.size(), true, `prose ${packed.size()}`);
+  n = noise(70000, 1);
+  T.expectEq(
+    Codec.deflate(n, 6).size() <= n.size() + n.size() / 100 + 16,
+    true,
+    "noise stays close to stored size",
+  );
+  zeros = Array::fill(100000, UInt8::truncate(0));
+  T.expectEq(Codec.deflate(zeros, 6).size() < 300, true, "zeros")
+}
+
+@test
+fun inflatesReferenceZlibStreams(): void {
+  // Produced by zlib (Python zlib.compress): fixed and dynamic blocks.
+  fixed = uint8s(
+    Array[
+      0x78,
+      0xda,
+      0xcb,
+      0x48,
+      0xcd,
+      0xc9,
+      0xc9,
+      0x57,
+      0xc8,
+      0x40,
+      0x90,
+      0x00,
+      0x3a,
+      0x2e,
+      0x06,
+      0x7d,
+    ],
+  );
+  T.expectEq(
+    String::fromUtf8(Codec.zlibDecompress(fixed, Some(17))),
+    "hello hello hello",
+    "fixed",
+  );
+  stored = uint8s(
+    Array[
+      0x78,
+      0x01,
+      0x01,
+      0x03,
+      0x00,
+      0xfc,
+      0xff,
+      0x61,
+      0x62,
+      0x63,
+      0x02,
+      0x4d,
+      0x01,
+      0x27,
+    ],
+  );
+  T.expectEq(String::fromUtf8(Codec.zlibDecompress(stored)), "abc", "stored")
+}
+
+@test
+fun malformedStreams(): void {
+  T.expectThrow(() -> _ = Codec.zlibDecompress(uint8s(Array[0, 0, 0, 0])));
+  T.expectThrow(() -> _ = Codec.inflate(uint8s(Array[0x07])));
+  // Output limit.
+  packed = Codec.deflate(Array::fill(10000, UInt8::truncate(0)));
+  T.expectThrow(() -> _ = Codec.inflate(packed, 0, None(), 100))
+}
+
+@test
+fun huffmanLengthsAreLimitedAndComplete(): void {
+  // Fibonacci frequencies give a maximally deep tree (> 15 levels).
+  freqs = mutable Vector<Int>[1, 1];
+  while (freqs.size() < 30) {
+    freqs.push(freqs[freqs.size() - 1] + freqs[freqs.size() - 2])
+  };
+  lengths = Codec.huffmanLengths(freqs.toArray(), 15);
+  kraft = 0.0;
+  for (l in lengths) {
+    T.expectEq(l >= 1 && l <= 15, true, `length ${l}`);
+    !kraft = kraft + Math.pow(2.0, -l.toFloat())
+  };
+  T.expectEq(kraft, 1.0, "complete code")
+}
+
+// With SKUI_CODEC_OUT set to a directory, writes each sample (`.raw`) and its
+// zlib stream at levels 1, 6 and 9 (`.z<level>`) there, to check them with
+// another zlib implementation.
+@test
+fun writeSamplesForInterop(): void {
+  Environ.varOpt("SKUI_CODEC_OUT").each(dir -> {
+    for (sample in samples()) {
+      (name, data) = sample;
+      base = `${dir}/${name.replace(" ", "_")}`;
+      writeBytes(`${base}.raw`, data);
+      for (level in Array[1, 6, 9]) {
+        writeBytes(`${base}.z${level}`, Codec.zlibCompress(data, level))
+      }
+    }
+  })
+}
+
+fun writeBytes(path: String, data: Array<UInt8>): void {
+  file = IO.File::open(
+    path,
+    IO.OpenOptions{
+      write => true,
+      create => true,
+      truncate => true,
+      mode => 0o644,
+    },
+  );
+  _ = file.write_all(data.bytes());
+  file.close()
+}
+
+module end;

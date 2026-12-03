@@ -1,0 +1,703 @@
+module Codec;
+
+/**
+ * DEFLATE (RFC 1951) and zlib (RFC 1950) compression. Pure Skip.
+ *
+ * - LZ77 over a 32 KiB window with hash chains (3-byte hashes), and lazy
+ *   matching from level 4.
+ * - Each block (up to `deflateBlockSymbols` symbols) is written in the
+ *   cheapest of the three block types: stored, fixed Huffman, or dynamic
+ *   Huffman with length-limited codes (15 bits, 7 for the code-length code).
+ *
+ * Levels: 0 = stored only, 1 = fastest, 6 = default, 9 = best.
+ */
+
+const deflateWindow: Int = 32768;
+const deflateMinMatch: Int = 3;
+const deflateMaxMatch: Int = 258;
+const deflateBlockSymbols: Int = 16384;
+private const deflateHashBits: Int = 15;
+private const deflateNoPos: Int = -1;
+
+// (max chain length, good-enough length, lazy matching) per level 1..9.
+private fun levelParams(level: Int): (Int, Int, Bool) {
+  level match {
+  | 1 -> (4, 8, false)
+  | 2 -> (8, 16, false)
+  | 3 -> (16, 32, false)
+  | 4 -> (16, 32, true)
+  | 5 -> (32, 64, true)
+  | 6 -> (128, 128, true)
+  | 7 -> (256, 258, true)
+  | 8 -> (1024, 258, true)
+  | _ -> (4096, 258, true)
+  }
+}
+
+/**
+ * Writes bits least significant first.
+ */
+mutable class BitWriter(
+  out: mutable Vector<UInt8> = mutable Vector[],
+  mutable bitBuf: Int = 0,
+  mutable bitCount: Int = 0,
+) {
+  mutable fun bits(value: Int, n: Int): void {
+    this.!bitBuf = this.bitBuf.or(value.shl(this.bitCount));
+    this.!bitCount = this.bitCount + n;
+    while (this.bitCount >= 8) {
+      this.out.push(UInt8::truncate(this.bitBuf.and(0xff)));
+      this.!bitBuf = this.bitBuf.shr(8);
+      this.!bitCount = this.bitCount - 8
+    }
+  }
+
+  // Huffman codes are stored most significant bit first.
+  mutable fun code(code: Int, len: Int): void {
+    this.bits(reverseBits(code, len), len)
+  }
+
+  mutable fun alignToByte(): void {
+    if (this.bitCount > 0) {
+      this.out.push(UInt8::truncate(this.bitBuf.and(0xff)));
+      this.!bitBuf = 0;
+      this.!bitCount = 0
+    }
+  }
+
+  mutable fun byte(b: Int): void {
+    this.out.push(UInt8::truncate(b))
+  }
+}
+
+fun reverseBits(code: Int, len: Int): Int {
+  r = 0;
+  c = code;
+  for (_ in Range(0, len)) {
+    !r = r.shl(1).or(c.and(1));
+    !c = c.shr(1)
+  };
+  r
+}
+
+// ---------------------------------------------------------------------------
+// Huffman code construction
+// ---------------------------------------------------------------------------
+
+/**
+ * Code lengths of a Huffman code for the given symbol frequencies, limited to
+ * maxLen bits. Unused symbols get length 0. A single used symbol gets length
+ * 1 (DEFLATE needs at least one code).
+ */
+fun huffmanLengths(freqs: readonly Array<Int>, maxLen: Int): Array<Int> {
+  n = freqs.size();
+  lengths = Array::mfill(n, 0);
+  used = mutable Vector<Int>[];
+  for (s in Range(0, n)) {
+    if (freqs[s] > 0) used.push(s)
+  };
+  if (used.size() == 0) return lengths.chill();
+  if (used.size() == 1) {
+    lengths.set(used[0], 1);
+    return lengths.chill()
+  };
+
+  // Plain Huffman tree over the used symbols (nodes: leaves then internal).
+  count = used.size();
+  weights = mutable Vector<Int>[];
+  parents = mutable Vector<Int>[];
+  for (s in used) {
+    weights.push(freqs[s]);
+    parents.push(-1)
+  };
+  // Two queues: sorted leaves, and internal nodes in creation order (their
+  // weights are non-decreasing), so each merge is O(1) after the sort.
+  leaves = Array::fillBy(count, i -> (weights[i], i)).sorted().map(p -> p.i1);
+  li = 0;
+  internal = mutable Vector<Int>[];
+  ii = 0;
+  pick = () -> {
+    useLeaf = if (li >= count) {
+      false
+    } else if (ii >= internal.size()) {
+      true
+    } else {
+      weights[leaves[li]] <= weights[internal[ii]]
+    };
+    if (useLeaf) {
+      !li = li + 1;
+      leaves[li - 1]
+    } else {
+      !ii = ii + 1;
+      internal[ii - 1]
+    }
+  };
+  for (_ in Range(0, count - 1)) {
+    a = pick();
+    b = pick();
+    node = weights.size();
+    weights.push(weights[a] + weights[b]);
+    parents.push(-1);
+    parents.set(a, node);
+    parents.set(b, node);
+    internal.push(node)
+  };
+  // Depth of each leaf.
+  leafDepth = Array::mfill(count, 0);
+  for (i in Range(0, count)) {
+    d = 0;
+    p = parents[i];
+    while (p >= 0) {
+      !d = d + 1;
+      !p = parents[p]
+    };
+    leafDepth.set(i, d)
+  };
+  maxDepth = 0;
+  for (d in leafDepth) !maxDepth = max(maxDepth, d);
+  blCount = Array::mfill(max(maxDepth, maxLen) + 1, 0);
+  for (d in leafDepth) blCount.set(d, blCount[d] + 1);
+
+  // Limit lengths to maxLen (JPEG Annex K.3 style adjustment): each step
+  // keeps the code complete.
+  i = maxDepth;
+  while (i > maxLen) {
+    while (blCount[i] > 0) {
+      j = i - 2;
+      while (blCount[j] == 0) {
+        !j = j - 1
+      };
+      blCount.set(i, blCount[i] - 2);
+      blCount.set(i - 1, blCount[i - 1] + 1);
+      blCount.set(j + 1, blCount[j + 1] + 2);
+      blCount.set(j, blCount[j] - 1)
+    };
+    !i = i - 1
+  };
+
+  // Shortest lengths to the most frequent symbols.
+  byFreq = used.toArray().map(s -> (-freqs[s], s)).sorted().map(p -> p.i1);
+  k = 0;
+  for (len in Range(1, maxLen + 1)) {
+    for (_ in Range(0, blCount[len])) {
+      lengths.set(byFreq[k], len);
+      !k = k + 1
+    }
+  };
+  lengths.chill()
+}
+
+/**
+ * Canonical codes (RFC 1951 3.2.2) for the given code lengths.
+ */
+fun canonicalCodes(lengths: readonly Array<Int>): Array<Int> {
+  maxLen = 0;
+  for (l in lengths) !maxLen = max(maxLen, l);
+  blCount = Array::mfill(maxLen + 2, 0);
+  for (l in lengths) if (l > 0) blCount.set(l, blCount[l] + 1);
+  nextCode = Array::mfill(maxLen + 2, 0);
+  code = 0;
+  for (bits in Range(1, maxLen + 1)) {
+    !code = (code + blCount[bits - 1]).shl(1);
+    nextCode.set(bits, code)
+  };
+  codes = Array::mfill(lengths.size(), 0);
+  for (s in Range(0, lengths.size())) {
+    l = lengths[s];
+    if (l > 0) {
+      codes.set(s, nextCode[l]);
+      nextCode.set(l, nextCode[l] + 1)
+    }
+  };
+  codes.chill()
+}
+
+// ---------------------------------------------------------------------------
+// Symbols
+// ---------------------------------------------------------------------------
+
+// Length symbol (257..285) and extra bits for a match length.
+private fun lengthSymbol(length: Int): (Int, Int, Int) {
+  code = 28;
+  for (c in Range(0, 29)) {
+    if (c == 28 || inflateLengthBase[c + 1] > length) {
+      !code = c;
+      break void
+    }
+  };
+  // 258 has its own code.
+  if (length == 258) !code = 28;
+  (257 + code, inflateLengthExtra[code], length - inflateLengthBase[code])
+}
+
+// Distance code (0..29) and extra bits.
+private fun distanceSymbol(distance: Int): (Int, Int, Int) {
+  code = 29;
+  for (c in Range(0, 30)) {
+    if (c == 29 || inflateDistBase[c + 1] > distance) {
+      !code = c;
+      break void
+    }
+  };
+  (code, inflateDistExtra[code], distance - inflateDistBase[code])
+}
+
+// One LZ77 output: a literal (dist == 0) or a (length, distance) match.
+value class Lz77(litOrLen: Int, dist: Int)
+
+// ---------------------------------------------------------------------------
+// LZ77 matcher
+// ---------------------------------------------------------------------------
+
+private mutable class Matcher(
+  data: readonly Array<UInt8>,
+  head: mutable Array<Int>,
+  prev: mutable Array<Int>,
+  maxChain: Int,
+  goodLength: Int,
+) {
+  static fun create(
+    data: readonly Array<UInt8>,
+    maxChain: Int,
+    goodLength: Int,
+  ): mutable Matcher {
+    mutable Matcher(
+      data,
+      Array::mfill(1.shl(deflateHashBits), deflateNoPos),
+      Array::mfill(deflateWindow, deflateNoPos),
+      maxChain,
+      goodLength,
+    )
+  }
+
+  readonly fun hash(pos: Int): Int {
+    d = this.data;
+    h = d[pos]
+      .toInt()
+      .shl(10)
+      .xor(d[pos + 1].toInt().shl(5))
+      .xor(d[pos + 2].toInt());
+    (h * 2654435761).shr(32 - deflateHashBits).and(1.shl(deflateHashBits) - 1)
+  }
+
+  mutable fun insert(pos: Int): void {
+    if (pos + deflateMinMatch <= this.data.size()) {
+      h = this.hash(pos);
+      this.prev.set(pos.and(deflateWindow - 1), this.head[h]);
+      this.head.set(h, pos)
+    }
+  }
+
+  // Longest match at pos among earlier positions: (length, distance), or
+  // (0, 0) when shorter than deflateMinMatch.
+  readonly fun longest(pos: Int, minLength: Int): (Int, Int) {
+    d = this.data;
+    n = d.size();
+    if (pos + deflateMinMatch > n) return (0, 0);
+    maxLen = min(deflateMaxMatch, n - pos);
+    bestLen = max(minLength, deflateMinMatch - 1);
+    if (bestLen >= maxLen) return (0, 0);
+    bestDist = 0;
+    cand = this.head[this.hash(pos)];
+    chain = this.maxChain;
+    while (cand != deflateNoPos && chain > 0) {
+      dist = pos - cand;
+      if (dist <= 0 || dist > deflateWindow) break void;
+      // Quick reject on the byte that would extend the best match.
+      if (
+        d[cand + bestLen] == d[pos + bestLen] &&
+        d[cand] == d[pos] &&
+        d[cand + 1] == d[pos + 1]
+      ) {
+        len = 2;
+        while (len < maxLen && d[cand + len] == d[pos + len]) !len = len + 1;
+        if (len > bestLen) {
+          !bestLen = len;
+          !bestDist = dist;
+          if (len >= maxLen || len >= this.goodLength) break void
+        }
+      };
+      next = this.prev[cand.and(deflateWindow - 1)];
+      // Older than the window or a stale slot: stop.
+      if (next >= cand) break void;
+      !cand = next;
+      !chain = chain - 1
+    };
+    if (bestDist == 0) (0, 0) else (bestLen, bestDist)
+  }
+}
+
+/**
+ * LZ77 parse of data: literals and (length, distance) matches.
+ */
+fun lz77(data: readonly Array<UInt8>, level: Int): Array<Lz77> {
+  out = mutable Vector<Lz77>[];
+  n = data.size();
+  (maxChain, goodLength, lazy) = levelParams(level);
+  m = Matcher::create(data, maxChain, goodLength);
+  pos = 0;
+  while (pos < n) {
+    (len, dist) = m.longest(pos, 0);
+    if (len >= deflateMinMatch && lazy && pos + 1 < n) {
+      // Lazy matching: a longer match one byte later wins.
+      m.insert(pos);
+      (len2, dist2) = m.longest(pos + 1, len);
+      if (len2 > len) {
+        out.push(Lz77(data[pos].toInt(), 0));
+        !pos = pos + 1;
+        out.push(Lz77(len2, dist2));
+        for (k in Range(pos, pos + len2)) m.insert(k);
+        !pos = pos + len2
+      } else {
+        out.push(Lz77(len, dist));
+        for (k in Range(pos + 1, pos + len)) m.insert(k);
+        !pos = pos + len
+      }
+    } else if (len >= deflateMinMatch) {
+      out.push(Lz77(len, dist));
+      for (k in Range(pos, pos + len)) m.insert(k);
+      !pos = pos + len
+    } else {
+      out.push(Lz77(data[pos].toInt(), 0));
+      m.insert(pos);
+      !pos = pos + 1
+    }
+  };
+  out.toArray()
+}
+
+// ---------------------------------------------------------------------------
+// Block writing
+// ---------------------------------------------------------------------------
+
+private fun fixedLitLengths(): Array<Int> {
+  Array::fillBy(288, i ->
+    if (i < 144) 8 else if (i < 256) 9 else if (i < 280) 7 else 8
+  )
+}
+
+// Literal/length and distance frequencies of a block (with end of block).
+private fun blockFreqs(
+  syms: readonly Array<Lz77>,
+  from: Int,
+  to: Int,
+): (Array<Int>, Array<Int>) {
+  lit = Array::mfill(286, 0);
+  dist = Array::mfill(30, 0);
+  for (i in Range(from, to)) {
+    s = syms[i];
+    if (s.dist == 0) {
+      lit.set(s.litOrLen, lit[s.litOrLen] + 1)
+    } else {
+      (ls, _, _) = lengthSymbol(s.litOrLen);
+      lit.set(ls, lit[ls] + 1);
+      (ds, _, _) = distanceSymbol(s.dist);
+      dist.set(ds, dist[ds] + 1)
+    }
+  };
+  lit.set(256, 1);
+  (lit.chill(), dist.chill())
+}
+
+// Bits needed for the block data (without header/tables).
+private fun dataBits(
+  lit: readonly Array<Int>,
+  dist: readonly Array<Int>,
+  litLen: readonly Array<Int>,
+  distLen: readonly Array<Int>,
+): Int {
+  total = 0;
+  for (s in Range(0, lit.size())) {
+    if (lit[s] > 0) {
+      extra = if (s >= 257) inflateLengthExtra[s - 257] else 0;
+      !total = total + lit[s] * (litLen[s] + extra)
+    }
+  };
+  for (s in Range(0, dist.size())) {
+    if (dist[s] > 0) {
+      !total = total + dist[s] * (distLen[s] + inflateDistExtra[s])
+    }
+  };
+  total
+}
+
+// Run-length encoding of the code lengths with symbols 16/17/18:
+// (symbol, extra value, extra bits).
+private fun rleLengths(lengths: readonly Array<Int>): Array<(Int, Int, Int)> {
+  out = mutable Vector<(Int, Int, Int)>[];
+  n = lengths.size();
+  i = 0;
+  while (i < n) {
+    v = lengths[i];
+    run = 1;
+    while (i + run < n && lengths[i + run] == v) !run = run + 1;
+    if (v == 0 && run >= 3) {
+      r = run;
+      while (r >= 3) {
+        if (r >= 11) {
+          take = min(r, 138);
+          out.push((18, take - 11, 7));
+          !r = r - take
+        } else {
+          take = min(r, 10);
+          out.push((17, take - 3, 3));
+          !r = r - take
+        }
+      };
+      for (_ in Range(0, r)) out.push((0, 0, 0))
+    } else if (v != 0 && run >= 4) {
+      out.push((v, 0, 0));
+      r = run - 1;
+      while (r >= 3) {
+        take = min(r, 6);
+        out.push((16, take - 3, 2));
+        !r = r - take
+      };
+      for (_ in Range(0, r)) out.push((v, 0, 0))
+    } else {
+      for (_ in Range(0, run)) out.push((v, 0, 0))
+    };
+    !i = i + run
+  };
+  out.toArray()
+}
+
+const deflateCodeLengthOrder: Array<Int> = Array[
+  16,
+  17,
+  18,
+  0,
+  8,
+  7,
+  9,
+  6,
+  10,
+  5,
+  11,
+  4,
+  12,
+  3,
+  13,
+  2,
+  14,
+  1,
+  15,
+];
+
+// Dynamic block header: everything needed to write the tables.
+private class DynamicHeader(
+  litLen: Array<Int>,
+  distLen: Array<Int>,
+  hlit: Int,
+  hdist: Int,
+  hclen: Int,
+  clLen: Array<Int>,
+  rle: Array<(Int, Int, Int)>,
+  bits: Int,
+)
+
+private fun dynamicHeader(
+  lit: readonly Array<Int>,
+  dist: readonly Array<Int>,
+): DynamicHeader {
+  litLen = huffmanLengths(lit, 15);
+  distLen0 = huffmanLengths(dist, 15);
+  // At least one distance code (a block without matches still needs one).
+  distLen = if (distLen0.all(l -> l == 0)) {
+    Array::fillBy(30, i -> if (i == 0) 1 else 0)
+  } else {
+    distLen0
+  };
+  hlit = 286;
+  while (hlit > 257 && litLen[hlit - 1] == 0) !hlit = hlit - 1;
+  hdist = 30;
+  while (hdist > 1 && distLen[hdist - 1] == 0) !hdist = hdist - 1;
+  all = litLen.slice(0, hlit).concat(distLen.slice(0, hdist));
+  rle = rleLengths(all);
+  clFreq = Array::mfill(19, 0);
+  for (r in rle) clFreq.set(r.i0, clFreq[r.i0] + 1);
+  clLen0 = huffmanLengths(clFreq.chill(), 7);
+  // zlib rejects an incomplete code-length code: with a single used symbol,
+  // give a second symbol a code too.
+  clLen = if (clLen0.filter(l -> l > 0).size() == 1) {
+    other = if (clLen0[0] > 0) 1 else 0;
+    clLen0.mapWithIndex((i, l) -> if (i == other) 1 else l)
+  } else {
+    clLen0
+  };
+  hclen = 19;
+  while (hclen > 4 && clLen[deflateCodeLengthOrder[hclen - 1]] == 0) {
+    !hclen = hclen - 1
+  };
+  bits = 5 + 5 + 4 + 3 * hclen;
+  for (r in rle) !bits = bits + clLen[r.i0] + r.i2;
+  DynamicHeader(litLen, distLen, hlit, hdist, hclen, clLen, rle, bits)
+}
+
+private fun writeSymbols(
+  w: mutable BitWriter,
+  syms: readonly Array<Lz77>,
+  from: Int,
+  to: Int,
+  litLen: readonly Array<Int>,
+  litCodes: readonly Array<Int>,
+  distLen: readonly Array<Int>,
+  distCodes: readonly Array<Int>,
+): void {
+  for (i in Range(from, to)) {
+    s = syms[i];
+    if (s.dist == 0) {
+      w.code(litCodes[s.litOrLen], litLen[s.litOrLen])
+    } else {
+      (ls, lExtraBits, lExtra) = lengthSymbol(s.litOrLen);
+      w.code(litCodes[ls], litLen[ls]);
+      if (lExtraBits > 0) w.bits(lExtra, lExtraBits);
+      (ds, dExtraBits, dExtra) = distanceSymbol(s.dist);
+      w.code(distCodes[ds], distLen[ds]);
+      if (dExtraBits > 0) w.bits(dExtra, dExtraBits)
+    }
+  };
+  w.code(litCodes[256], litLen[256])
+}
+
+private fun writeStored(
+  w: mutable BitWriter,
+  data: readonly Array<UInt8>,
+  from: Int,
+  to: Int,
+  last: Bool,
+): void {
+  // Stored blocks hold at most 65535 bytes each.
+  pos = from;
+  loop {
+    len = min(65535, to - pos);
+    isLast = last && pos + len >= to;
+    w.bits(if (isLast) 1 else 0, 1);
+    w.bits(0, 2);
+    w.alignToByte();
+    w.byte(len.and(0xff));
+    w.byte(len.shr(8));
+    w.byte(len.xor(0xffff).and(0xff));
+    w.byte(len.xor(0xffff).shr(8));
+    for (i in Range(pos, pos + len)) w.out.push(data[i]);
+    !pos = pos + len;
+    if (pos >= to) break void
+  }
+}
+
+/**
+ * Compresses data as a raw DEFLATE stream (RFC 1951).
+ */
+fun deflate(data: readonly Array<UInt8>, level: Int = 6): Array<UInt8> {
+  w = mutable BitWriter();
+  n = data.size();
+  if (level <= 0 || n == 0) {
+    if (n == 0) {
+      // One empty final fixed block: 3 header bits + end of block.
+      w.bits(1, 1);
+      w.bits(1, 2);
+      w.code(0, 7);
+      w.alignToByte()
+    } else {
+      writeStored(w, data, 0, n, true)
+    };
+    return w.out.toArray()
+  };
+  syms = lz77(data, min(level, 9));
+  fixedLit = fixedLitLengths();
+  fixedLitCodes = canonicalCodes(fixedLit);
+  fixedDist = Array::fill(30, 5);
+  fixedDistCodes = canonicalCodes(fixedDist);
+  from = 0;
+  bytePos = 0;
+  while (from < syms.size()) {
+    to = min(syms.size(), from + deflateBlockSymbols);
+    last = to >= syms.size();
+    // Input bytes covered by this block (for a stored fallback).
+    blockBytes = 0;
+    for (i in Range(from, to)) {
+      s = syms[i];
+      !blockBytes = blockBytes + (if (s.dist == 0) 1 else s.litOrLen)
+    };
+    (lit, dist) = blockFreqs(syms, from, to);
+    header = dynamicHeader(lit, dist);
+    dynBits =
+      3 +
+      header.bits +
+      dataBits(lit, dist, header.litLen, header.distLen);
+    fixBits = 3 + dataBits(lit, dist, fixedLit, fixedDist);
+    storedBits = (blockBytes + 5 * (1 + blockBytes / 65535)) * 8 + 7;
+    if (storedBits <= dynBits && storedBits <= fixBits) {
+      writeStored(w, data, bytePos, bytePos + blockBytes, last)
+    } else if (fixBits <= dynBits) {
+      w.bits(if (last) 1 else 0, 1);
+      w.bits(1, 2);
+      writeSymbols(
+        w,
+        syms,
+        from,
+        to,
+        fixedLit,
+        fixedLitCodes,
+        fixedDist,
+        fixedDistCodes,
+      )
+    } else {
+      w.bits(if (last) 1 else 0, 1);
+      w.bits(2, 2);
+      w.bits(header.hlit - 257, 5);
+      w.bits(header.hdist - 1, 5);
+      w.bits(header.hclen - 4, 4);
+      for (i in Range(0, header.hclen)) {
+        w.bits(header.clLen[deflateCodeLengthOrder[i]], 3)
+      };
+      clCodes = canonicalCodes(header.clLen);
+      for (r in header.rle) {
+        (sym, extra, extraBits) = r;
+        w.code(clCodes[sym], header.clLen[sym]);
+        if (extraBits > 0) w.bits(extra, extraBits)
+      };
+      writeSymbols(
+        w,
+        syms,
+        from,
+        to,
+        header.litLen,
+        canonicalCodes(header.litLen),
+        header.distLen,
+        canonicalCodes(header.distLen),
+      )
+    };
+    !bytePos = bytePos + blockBytes;
+    !from = to
+  };
+  w.alignToByte();
+  w.out.toArray()
+}
+
+/**
+ * Compresses data as a zlib stream (RFC 1950): header, DEFLATE data and
+ * Adler-32.
+ */
+fun zlibCompress(data: readonly Array<UInt8>, level: Int = 6): Array<UInt8> {
+  // CMF: deflate, 32 KiB window. FLG: compression level hint + check bits.
+  cmf = 0x78;
+  flevel = if (level <= 1) 0 else if (level <= 5) 1 else if (level == 6) {
+    2
+  } else {
+    3
+  };
+  flg0 = flevel.shl(6);
+  flg = flg0 + (31 - (cmf * 256 + flg0) % 31) % 31;
+  body = deflate(data, level);
+  out = mutable Vector<UInt8>[UInt8::truncate(cmf), UInt8::truncate(flg)];
+  for (b in body) out.push(b);
+  a = adler32(data);
+  out.push(UInt8::truncate(a.shr(24).and(0xff)));
+  out.push(UInt8::truncate(a.shr(16).and(0xff)));
+  out.push(UInt8::truncate(a.shr(8).and(0xff)));
+  out.push(UInt8::truncate(a.and(0xff)));
+  out.toArray()
+}
+
+module end;
