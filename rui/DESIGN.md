@@ -296,6 +296,10 @@ styles through `Skin.resolveStyleFor(context, node, theme, media)` (default:
 Both come from the per-element `elementMediaHdl` (nearest `MediaScope`
 ancestor, else the root media).
 
+Components read it through `MediaComponent{render: (Context, Media) ~> Node}`,
+expanded like `Component` (its own expansion boundary) with the media of its
+position in the tree, and rendered again when that media changes.
+
 ## 6. Skins and themes
 
 ### 6.1 Skin
