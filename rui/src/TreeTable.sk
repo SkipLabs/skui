@@ -366,6 +366,7 @@ fun treeView{
       // its own `Component` boundary reading ONLY `state.isSelected(ctx, id)`
       // (a sparse per-node key in `selectedByIdHdl`), so changing selection
       // from row A to row B wakes ONLY rows A and B!
+      isCell = rowHeight <= 2.0;
       Scroll{
         key => Some("tree-scroll"),
         axis => Const(Ui.VerticalAxis()),
@@ -375,7 +376,7 @@ fun treeView{
             key => Some("tree-list"),
             itemCount => Const(rows.size()),
             itemExtent => Const(rowHeight),
-            gap => Const(2.0),
+            gap => Const(if (isCell) 0.0 else 2.0),
             itemBuilder => (_ctx, i) ~> {
               row = rows[i];
               Component{
@@ -457,15 +458,15 @@ fun treeView{
                                 insets => Const(
                                   Geometry.Insets::only{
                                     left => row.depth.toFloat() * indentPx +
-                                      6.0,
-                                    right => 6.0,
+                                      (if (isCell) 1.0 else 6.0),
+                                    right => if (isCell) 1.0 else 6.0,
                                   },
                                 ),
                                 child => Const(
                                   Flex{
                                     direction => Const(Ui.HorizontalAxis()),
                                     crossAxisAlignment => Const(CrossCenter()),
-                                    gap => Const(4.0),
+                                    gap => Const(if (isCell) 1.0 else 4.0),
                                     items => Const(
                                       NodeList::fromArray(rowItems.toArray()),
                                     ),
@@ -689,8 +690,13 @@ fun tableView{
             }),
           }
         } else {
+          hdrPad = if (rowHeight <= 2.0) {
+            Geometry.Insets::fromLTRB(1.0, 0.0, 1.0, 0.0)
+          } else {
+            Geometry.Insets::fromLTRB(10.0, 6.0, 10.0, 6.0)
+          };
           Padding{
-            insets => Const(Geometry.Insets::fromLTRB(10.0, 6.0, 10.0, 6.0)),
+            insets => Const(hdrPad),
             child => Const(
               Text{text => Const(col.title), hAlign => Const(col.align)},
             ),
@@ -714,6 +720,17 @@ fun tableView{
           ),
         }
       } else {
+        isCell = rowHeight <= 2.0;
+        cellPad = if (isCell) {
+          Geometry.Insets::fromLTRB(1.0, 0.0, 1.0, 0.0)
+        } else {
+          Geometry.Insets::fromLTRB(10.0, 6.0, 10.0, 6.0)
+        };
+        richPad = if (isCell) {
+          Geometry.Insets::fromLTRB(1.0, 0.0, 1.0, 0.0)
+        } else {
+          Geometry.Insets::fromLTRB(10.0, 4.0, 10.0, 4.0)
+        };
         Scroll{
           key => Some("body-scroll"),
           parentData => Some(FlexData{flex => 1}),
@@ -723,7 +740,7 @@ fun tableView{
               key => Some("body-list"),
               itemCount => Const(allRows.size()),
               itemExtent => Const(rowHeight),
-              gap => Const(if (showSeparators) 1.0 else 0.0),
+              gap => Const(if (showSeparators && !isCell) 1.0 else 0.0),
               itemBuilder => (_ctx, ri) ~> {
                 row = allRows[ri];
                 Component{
@@ -735,7 +752,13 @@ fun tableView{
                     | None() -> selectedRowProp.get(rctx) == Some(row.id)
                     };
                     rowBg = if (isSel) {
-                      .Color::rgbaInt(37, 99, 235, 45)
+                      .Color::rgbaInt(37, 99, 235, 65)
+                    } else if (isCell) {
+                      if (showOddEven && ri % 2 == 1) {
+                        .Color::rgbaInt(148, 163, 184, 24)
+                      } else {
+                        Colors.transparent()
+                      }
                     } else if (showOddEven && ri % 2 == 1) {
                       .Color::rgbaInt(248, 250, 252)
                     } else {
@@ -817,14 +840,12 @@ fun tableView{
                           )
                         };
                         Padding{
-                          insets => Const(
-                            Geometry.Insets::fromLTRB(10.0, 4.0, 10.0, 4.0),
-                          ),
+                          insets => Const(richPad),
                           child => Const(
                             Flex{
                               direction => Const(Ui.HorizontalAxis()),
                               crossAxisAlignment => Const(CrossCenter()),
-                              gap => Const(6.0),
+                              gap => Const(if (isCell) 1.0 else 6.0),
                               items => Const(
                                 NodeList::fromArray(parts.toArray()),
                               ),
@@ -834,9 +855,7 @@ fun tableView{
                       | None() ->
                         cellText = row.cells.maybeGet(ci).default("");
                         Padding{
-                          insets => Const(
-                            Geometry.Insets::fromLTRB(10.0, 6.0, 10.0, 6.0),
-                          ),
+                          insets => Const(cellPad),
                           child => Const(
                             Text{
                               text => Const(cellText),

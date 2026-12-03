@@ -13,10 +13,15 @@ fun codeEditorGutterWidths(
   showAnnotations: Bool,
   showFoldGutter: Bool,
 ): (Float, Float, Float, Float) { // (annotW, numW, foldW, totalGutterW)
-  annotW = if (showAnnotations) 14.0 else 0.0;
+  isCell = charW <= 2.0;
+  annotW = if (showAnnotations) (if (isCell) 2.0 else 14.0) else 0.0;
   digits = Math.max(3, `${Math.max(1, lineCount)}`.length());
-  numW = if (showLineNumbers) digits.toFloat() * charW + 10.0 else 0.0;
-  foldW = if (showFoldGutter) 14.0 else 0.0;
+  numW = if (showLineNumbers) {
+    digits.toFloat() * charW + (if (isCell) 1.0 else 10.0)
+  } else {
+    0.0
+  };
+  foldW = if (showFoldGutter) (if (isCell) 2.0 else 14.0) else 0.0;
   (annotW, numW, foldW, annotW + numW + foldW)
 }
 
@@ -78,10 +83,16 @@ fun reduceCodeEditor(
   };
 
   readOnly = ce.readOnly.unsafeGet(context);
-  lineH = Math.max(10.0, ce.lineHeight.unsafeGet(context));
-  charW = 8.4;
+  rawLineH = ce.lineHeight.unsafeGet(context);
+  isCell = rawLineH <= 2.0;
+  lineH = if (isCell) Math.max(1.0, rawLineH) else Math.max(10.0, rawLineH);
+  charW = if (isCell) 1.0 else 8.4;
+  padPx = if (isCell) 1.0 else 6.0;
   tabW = doc.indentationProp.unsafeGet(context).tabWidth();
-  pageRows = Math.max(1, Math.floor((rect.height() - 12.0) / lineH).toInt());
+  pageRows = Math.max(
+    1,
+    Math.floor((rect.height() - padPx * 2.0) / lineH).toInt(),
+  );
   (annotW, numW, foldW, gutterW) = codeEditorGutterWidths(
     lineCount,
     charW,
@@ -101,7 +112,7 @@ fun reduceCodeEditor(
   visTotal = Math.max(1, proj.visibleCount());
 
   logicalLineAtY = (y: Float) -> {
-    relY = Math.max(0.0, y - (rect.top + 6.0));
+    relY = Math.max(0.0, y - (rect.top + padPx));
     vRow = Math.clamp(
       st.scrollLine + Math.floor(relY / lineH).toInt(),
       0,
@@ -112,7 +123,7 @@ fun reduceCodeEditor(
 
   posFromPoint = (pt: Geometry.Offset) -> {
     lIdx = logicalLineAtY(pt.dy);
-    relX = Math.max(0.0, pt.dx - (rect.left + 6.0 + gutterW));
+    relX = Math.max(0.0, pt.dx - (rect.left + padPx + gutterW));
     dispCol = st.scrollCol + Math.round(relX / charW).toInt();
     lStr = doc.unsafeLineAt(context, lIdx);
     cIdx = displayColToText(lStr, dispCol, tabW);
@@ -843,7 +854,9 @@ fun buildCodeEditorLineChildren(
   | Some(s @ EditorState _) -> s
   | _ -> EditorState()
   };
-  lineH = Math.max(12.0, ce.lineHeight.get(context));
+  rawLineH = ce.lineHeight.get(context);
+  isCell = rawLineH <= 2.0;
+  lineH = if (isCell) Math.max(1.0, rawLineH) else Math.max(12.0, rawLineH);
   winH = windowSizeHdl.get(context, SKStore.UnitID::singleton).size.height;
   maxVisRows = Math.ceil(Math.max(lineH, winH) / lineH).toInt() + 2;
   scrollRow = Math.clamp(edState.scrollLine, 0, Math.max(0, visTotal - 1));
@@ -856,12 +869,12 @@ fun buildCodeEditorLineChildren(
   showOverview = ce.showOverviewScrollbar.get(context);
   (annotW, numW, _foldW, gutterW) = codeEditorGutterWidths(
     ids.size(),
-    8.4,
+    if (isCell) 1.0 else 8.4,
     showNums,
     showAnnots,
     showFold,
   );
-  overviewW = if (showOverview) 10.0 else 0.0;
+  overviewW = if (showOverview) (if (isCell) 1.0 else 10.0) else 0.0;
 
   selRange = DocRange::normalized(
     DocPosition(edState.line, edState.col),
