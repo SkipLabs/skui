@@ -13,18 +13,14 @@ private native fun begin(width: UInt32, height: UInt32): Bool;
 private native fun read(data: mutable Array<UInt8>): void;
 
 /**
- * Renders the drawables to an image of width x height logical pixels,
- * drawn with the device pixel ratio as the window drawing does: the image
- * is width * ratio x height * ratio device pixels, on a white background.
+ * Starts an offscreen frame of width x height logical pixels (width * ratio x
+ * height * ratio device pixels): binds the framebuffer, sets the viewport and
+ * blending, and clears it to white. Draw with the returned context, then call
+ * `readFrame` with the same arguments.
  *
  * Returns None() when no OpenGL implementation is available.
  */
-fun render(
-  drawables: Array<GLDrawable>,
-  width: Int,
-  height: Int,
-  ratio: Float = 1.0,
-): ?Ui.Image {
+fun beginFrame(width: Int, height: Int, ratio: Float = 1.0): ?GL.Ctx {
   dWidth = (width.toFloat() * ratio).toInt();
   dHeight = (height.toFloat() * ratio).toInt();
   if (!begin(UInt32::truncate(dWidth), UInt32::truncate(dHeight))) {
@@ -42,24 +38,55 @@ fun render(
   );
   ctx.clearColor(1.0, 1.0, 1.0, 1.0);
   ctx.clear();
-  ctx.clearClip();
-  ctx.setDepth(0.0);
-  handles = toHandles(ctx, drawables);
-  shift = Ui.Shift(0, 0);
-  window = Geometry.Rectangle(
-    Geometry.Point(0, 0),
-    Geometry.Point(width, height),
-  );
-  handles.each(handle -> handle.draw(shift, window, height, ratio, 0));
+  Some(ctx)
+}
+
+/**
+ * Finishes the frame started by `beginFrame` and reads it back as an image of
+ * width * ratio x height * ratio device pixels.
+ */
+fun readFrame(
+  ctx: GL.Ctx,
+  width: Int,
+  height: Int,
+  ratio: Float = 1.0,
+): Ui.Image {
+  dWidth = (width.toFloat() * ratio).toInt();
+  dHeight = (height.toFloat() * ratio).toInt();
   ctx.flush();
   data = Array::mfill(dWidth * dHeight * 4, UInt8::truncate(0));
   read(data);
-  Some(
-    Ui.Image::make(dWidth, dHeight, (x, y) -> {
-      i = (y * dWidth + x) * 4;
-      Ui.Pix(data[i], data[i + 1], data[i + 2], data[i + 3])
-    }),
-  )
+  Ui.Image::make(dWidth, dHeight, (x, y) -> {
+    i = (y * dWidth + x) * 4;
+    Ui.Pix(data[i], data[i + 1], data[i + 2], data[i + 3])
+  })
+}
+
+/**
+ * Renders the drawables to an image of width x height logical pixels,
+ * drawn with the device pixel ratio as the window drawing does: the image
+ * is width * ratio x height * ratio device pixels, on a white background.
+ *
+ * Returns None() when no OpenGL implementation is available.
+ */
+fun render(
+  drawables: Array<GLDrawable>,
+  width: Int,
+  height: Int,
+  ratio: Float = 1.0,
+): ?Ui.Image {
+  beginFrame(width, height, ratio).map(ctx -> {
+    ctx.clearClip();
+    ctx.setDepth(0.0);
+    handles = toHandles(ctx, drawables);
+    shift = Ui.Shift(0, 0);
+    window = Geometry.Rectangle(
+      Geometry.Point(0, 0),
+      Geometry.Point(width, height),
+    );
+    handles.each(handle -> handle.draw(shift, window, height, ratio, 0));
+    readFrame(ctx, width, height, ratio)
+  })
 }
 
 /**
@@ -73,34 +100,11 @@ fun renderItems(
   height: Int,
   ratio: Float = 1.0,
 ): ?Ui.Image {
-  dWidth = (width.toFloat() * ratio).toInt();
-  dHeight = (height.toFloat() * ratio).toInt();
-  if (!begin(UInt32::truncate(dWidth), UInt32::truncate(dHeight))) {
-    return None()
-  };
-  ctx = GL.Ctx(UInt32::truncate(0));
-  ctx.bindMainFrameBuffer();
-  ctx.enableBlend();
-  ctx.straitAlphaBlending();
-  ctx.viewport(
-    Int32::truncate(0),
-    Int32::truncate(0),
-    UInt32::truncate(dWidth),
-    UInt32::truncate(dHeight),
-  );
-  ctx.clearColor(1.0, 1.0, 1.0, 1.0);
-  ctx.clear();
-  list = GLRender.DrawList::prepare(ctx, items);
-  list.draw(ctx, width, height, ratio, 0);
-  ctx.flush();
-  data = Array::mfill(dWidth * dHeight * 4, UInt8::truncate(0));
-  read(data);
-  Some(
-    Ui.Image::make(dWidth, dHeight, (x, y) -> {
-      i = (y * dWidth + x) * 4;
-      Ui.Pix(data[i], data[i + 1], data[i + 2], data[i + 3])
-    }),
-  )
+  beginFrame(width, height, ratio).map(ctx -> {
+    list = GLRender.DrawList::prepare(ctx, items);
+    list.draw(ctx, width, height, ratio, 0);
+    readFrame(ctx, width, height, ratio)
+  })
 }
 
 /**

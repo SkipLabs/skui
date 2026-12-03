@@ -1,0 +1,149 @@
+module alias T = SKTest;
+
+module SKUIRUiPrintTest;
+
+// Print rendering tests. They need OpenGL (EGL surfaceless, as the opengl
+// offscreen tests). To look at the pages, set SKUI_GL_IMAGES to a directory:
+// each test writes its page there as PNG.
+
+private fun pixel(image: Ui.Image, x: Int, y: Int): (Int, Int, Int) {
+  p = image.data[y * image.width + x];
+  (p.red.toInt(), p.green.toInt(), p.blue.toInt())
+}
+
+private fun expectNear(
+  actual: (Int, Int, Int),
+  expected: (Int, Int, Int),
+  what: String,
+): void {
+  (r, g, b) = actual;
+  (er, eg, eb) = expected;
+  near =
+    Math.abs(r - er) <= 2 &&
+    Math.abs(g - eg) <= 2 &&
+    Math.abs(b - eb) <= 2;
+  if (!near) {
+    throw T.ExpectationError(what, `${expected}`, `${actual}`)
+  }
+}
+
+private fun page(
+  context: mutable SKStore.Context,
+  name: String,
+  root: RUi.Node,
+  options: RUiPrint.PrintOptions,
+): Ui.Image {
+  RUiPrint.printToImage(context, root, options) match {
+  | Some(image) ->
+    Environ.varOpt("SKUI_GL_IMAGES").each(dir ->
+      RUiPrint.writePNG(image, `${dir}/${name}.png`)
+    );
+    image
+  | None() -> throw T.ExpectationError("OpenGL", "available", "unavailable")
+  }
+}
+
+// 1 inch square page: 96 x 96 CSS pixels.
+private const inchPage: RUiPrint.PageSize = RUiPrint.PageSize(
+  "inch",
+  25.4,
+  25.4,
+);
+
+private fun fill(color: .Color): RUi.Node {
+  RUi.Shape{color => RUi.Const(color)}
+}
+
+@test
+fun printSelectsPrintViewsAndFillsThePage(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = RUi.Adaptive{
+    cases => Array[
+      RUi.AdaptiveCase{
+        when => RUi.MediaQuery{output => Some(RUi.PrintOutput())},
+        child => RUi.Const(fill(.Color::rgbaInt(220, 20, 20))),
+      },
+    ],
+    fallback => Some(RUi.Const(fill(.Color::rgbaInt(20, 20, 220)))),
+  };
+  image = page(
+    context,
+    "print_adaptive",
+    root,
+    RUiPrint.PrintOptions{page => inchPage, dpi => 192.0, prefix => "p1"},
+  );
+  T.expectEq(image.width, 192, "width at 192 dpi");
+  T.expectEq(image.height, 192, "height at 192 dpi");
+  expectNear(pixel(image, 96, 96), (220, 20, 20), "print view drawn");
+  expectNear(pixel(image, 2, 189), (220, 20, 20), "whole page");
+}
+
+@test
+fun printLaysOutAtPageSize(): void {
+  context = SKStore.Context::create{}.mclone();
+  // Left half red, right half white page background.
+  root = RUi.Align{
+    alignment => RUi.Const(RUi.Alignment::topLeft),
+    child => RUi.Const(
+      RUi.Constrained{
+        constraints => RUi.Const(RUi.BoxConstraints::tight(48.0, 96.0)),
+        child => RUi.Const(fill(.Color::rgbaInt(220, 20, 20))),
+      },
+    ),
+  };
+  image = page(
+    context,
+    "print_half",
+    root,
+    RUiPrint.PrintOptions{page => inchPage, dpi => 96.0, prefix => "p2"},
+  );
+  T.expectEq(image.width, 96, "width at 96 dpi");
+  expectNear(pixel(image, 20, 50), (220, 20, 20), "left half");
+  expectNear(pixel(image, 75, 50), (255, 255, 255), "white paper");
+}
+
+@test
+fun pageSizes(): void {
+  T.expectEq(RUiPrint.PageSize::a4.widthPx(), 794, "A4 width");
+  T.expectEq(RUiPrint.PageSize::a4.heightPx(), 1123, "A4 height");
+  T.expectEq(RUiPrint.PageSize::a4.landscape().widthPx(), 1123, "landscape");
+  T.expectEq(RUiPrint.PageSize::letter.widthPx(), 816, "Letter width");
+}
+
+@test
+fun pngStructure(): void {
+  image = Ui.Image::make(3, 2, (x, y) ->
+    Ui.Pix(
+      UInt8::truncate(x * 80),
+      UInt8::truncate(y * 100),
+      UInt8::truncate(7),
+      UInt8::truncate(255),
+    )
+  );
+  png = RUiPrint.toPNG(image);
+  sig = Array[137, 80, 78, 71, 13, 10, 26, 10];
+  for (i in Range(0, 8)) {
+    T.expectEq(png[i].toInt(), sig[i], `signature byte ${i}`)
+  };
+  // IHDR: length 13, then "IHDR", width 3, height 2, depth 8, RGBA.
+  T.expectEq(png[11].toInt(), 13, "IHDR length");
+  T.expectEq(png[19].toInt(), 3, "width");
+  T.expectEq(png[23].toInt(), 2, "height");
+  T.expectEq(png[24].toInt(), 8, "bit depth");
+  T.expectEq(png[25].toInt(), 6, "RGBA");
+  // IHDR CRC of this header, as computed by zlib.crc32.
+  crc =
+    png[29].toInt().shl(24) +
+    png[30].toInt().shl(16) +
+    png[31].toInt().shl(8) +
+    png[32].toInt();
+  T.expectEq(crc, 0x9d74661a, "IHDR CRC");
+  // Ends with an empty IEND chunk and its fixed CRC.
+  n = png.size();
+  tail = Array[0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+  for (i in Range(0, 12)) {
+    T.expectEq(png[n - 12 + i].toInt(), tail[i], `IEND byte ${i}`)
+  }
+}
+
+module end;

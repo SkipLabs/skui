@@ -1,0 +1,173 @@
+module RUiDemo;
+
+// `ruidemo print`: prints a sample report on an A4 page with `RUiPrint`
+// (offscreen, no window) and writes it as PNG. The same tree shows other
+// views on screen: `MediaComponent` and `Adaptive` pick the print ones.
+
+private fun pdText(
+  text: String,
+  size: Float,
+  family: String = "sans",
+  color: ?.Color = None(),
+): RUi.Node {
+  RUi.Text{
+    text => RUi.Const(text),
+    font => RUi.Const(Some(RUi.FontSpec{family, size, msdfSize => 32.0})),
+    color => RUi.Const(color),
+  }
+}
+
+private fun pdStat(label: String, value: String): RUi.Node {
+  RUi.Decorated{
+    parentData => Some(RUi.FlexData{flex => 1}),
+    decoration => RUi.Const(
+      RUi.NestedDec(
+        Array[
+          RUi.BackgroundDec{
+            color => .Color::rgbaInt(241, 245, 249),
+            optRadius => Some(RUi.Px(8.0)),
+          },
+          RUi.PaddingDec(Geometry.Insets::fromLTRB(16.0, 12.0, 16.0, 12.0)),
+        ],
+      ),
+    ),
+    child => RUi.Const(
+      RUi.Flex{
+        direction => RUi.Const(Ui.VerticalAxis()),
+        gap => RUi.Const(4.0),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              pdText(value, 24.0, "bold", Some(.Color::rgbaInt(37, 99, 235))),
+              pdText(label, 12.0, "sans", Some(.Color::rgbaInt(100, 116, 139))),
+            ],
+          ),
+        ),
+      },
+    ),
+  }
+}
+
+fun buildPrintReport(): RUi.Node {
+  muted = Some(.Color::rgbaInt(100, 116, 139));
+  RUi.Padding{
+    insets => RUi.Const(Geometry.Insets::fromLTRB(56.0, 56.0, 56.0, 56.0)),
+    child => RUi.Const(
+      RUi.Flex{
+        direction => RUi.Const(Ui.VerticalAxis()),
+        crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+        gap => RUi.Const(14.0),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              pdText("Rapport skui", 32.0, "bold"),
+              RUi.MediaComponent{
+                render => (_ctx, media) ~> {
+                  where = media.output match {
+                  | RUi.PrintOutput() ->
+                    "Version imprimée — A4, rendu hors écran"
+                  | RUi.TerminalOutput() -> "Version terminal"
+                  | RUi.ScreenOutput() -> "Version écran"
+                  };
+                  pdText(where, 13.0, "sans", muted)
+                },
+              },
+              RUi.Shape{
+                color => RUi.Const(.Color::rgbaInt(226, 232, 240)),
+                preferredSize => RUi.Const(Geometry.Size(682.0, 2.0)),
+              },
+              pdText(
+                "Cette page est produite par RUiPrint : le même arbre RUi est",
+                14.0,
+              ),
+              pdText(
+                "mis en page à la taille de la page avec le média « print ».",
+                14.0,
+              ),
+              RUi.Flex{
+                direction => RUi.Const(Ui.HorizontalAxis()),
+                gap => RUi.Const(12.0),
+                items => RUi.Const(
+                  RUi.NodeList::fromArray(
+                    Array[
+                      pdStat("tests rui", "108"),
+                      pdStat("paquets", "8"),
+                      pdStat("niveaux casse-briques", "5"),
+                    ],
+                  ),
+                ),
+              },
+              RUi.Adaptive{
+                cases => Array[
+                  RUi.AdaptiveCase{
+                    when => RUi.MediaQuery{output => Some(RUi.PrintOutput())},
+                    child => RUi.Const(
+                      RUi.Flex{
+                        direction => RUi.Const(Ui.HorizontalAxis()),
+                        gap => RUi.Const(16.0),
+                        crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+                        items => RUi.Const(
+                          RUi.NodeList::fromArray(
+                            Array[
+                              RUi.qrCode{
+                                text => RUi.Const("skui print demo"),
+                                preferredSize => RUi.Const(
+                                  Geometry.Size(120.0, 120.0),
+                                ),
+                              },
+                              pdText(
+                                "Sur papier, un QR code remplace le bouton.",
+                                13.0,
+                                "sans",
+                                muted,
+                              ),
+                            ],
+                          ),
+                        ),
+                      },
+                    ),
+                  },
+                ],
+                fallback => Some(
+                  RUi.Const(
+                    RUi.Button{
+                      text => RUi.Const("Imprimer"),
+                      kind => RUi.Const(RUi.PrimaryButton()),
+                    },
+                  ),
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  }
+}
+
+fun runPrintDemo(out: String, dpi: Int, landscape: Bool): void {
+  context = SKStore.Context::create{}.mclone();
+  page = if (landscape) {
+    RUiPrint.PageSize::a4.landscape()
+  } else {
+    RUiPrint.PageSize::a4
+  };
+  printer = RUiPrint.Printer::create(
+    context,
+    buildPrintReport(),
+    RUiPrint.PrintOptions{
+      page,
+      dpi => dpi.toFloat(),
+      fonts => Some(makeFonts(context, "print")),
+      prefix => "ruidemo-print",
+    },
+  );
+  if (printer.renderToPng(context, out)) {
+    print_string(`${page}, ${dpi} dpi -> ${out}`)
+  } else {
+    print_error("ruidemo print: no OpenGL implementation available");
+    skipExit(1)
+  }
+}
+
+module end;
