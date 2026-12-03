@@ -1,0 +1,145 @@
+module GLProgram;
+
+// GPU-batched textured sprite shader (`SpriteBatch`): renders thousands of
+// textured quads from one atlas in a single draw call with per-quad UV region,
+// rotation, flip, and RGBA tint, auto-instrumented with ClipPrelude.
+
+const spriteBatchVertexShader: String = source(
+  Array[
+    "attribute vec2 a_position;",
+    "attribute vec2 a_uv;",
+    "attribute vec4 a_color;",
+    "uniform mat4 u_matrix;",
+    "varying vec2 v_uv;",
+    "varying vec4 v_color;",
+    "void main() {",
+    "  v_uv = a_uv;",
+    "  v_color = a_color;",
+    "  gl_Position = u_matrix * vec4(a_position, 0.0, 1.0);",
+    "}",
+    "",
+  ],
+);
+
+const spriteBatchFragmentShader: String = source(
+  Array[
+    "precision highp float;",
+    "uniform sampler2D u_texture;",
+    "varying vec2 v_uv;",
+    "varying vec4 v_color;",
+    "void main() {",
+    "  gl_FragColor = texture2D(u_texture, v_uv) * v_color;",
+    "}",
+    "",
+  ],
+);
+
+class SpriteBatchVertexParams(
+  origin: Geometry.Offset,
+  vertexCount: Int,
+  positions: Buffer,
+  uvs: Buffer,
+  colors: Buffer,
+) extends VertexShaderParams
+
+class SpriteBatchFragmentBuilder() extends FragmentShaderBuilder {
+  fun source(): String {
+    spriteBatchFragmentShader
+  }
+
+  fun build(program: GL.Prepared): FragmentShader {
+    texLoc = program.getUniformLocation("u_texture");
+    LambdaFragmentShader((params, _) ~> {
+      tp = TextureParameters::fromParams(params);
+      activateTexture(program.context(), 0, tp.texture, texLoc)
+    })
+  }
+}
+
+private class SpriteBatchVertexShader(
+  program: GL.Prepared,
+  positionLocation: GL.AttributeLocation,
+  uvLocation: GL.AttributeLocation,
+  colorLocation: GL.AttributeLocation,
+  matrixLocation: GL.UniformLocation,
+) extends VertexShader {
+  fun apply(
+    params: VertexShaderParams,
+    window: Geometry.Size,
+    _applied: mutable Set<String>,
+  ): Int {
+    sp = params as SpriteBatchVertexParams _;
+    ctx = this.program.context();
+
+    ctx.bindArrayBuffer(sp.positions.value.ref);
+    ctx.enableVertexAttributeArray(this.positionLocation);
+    ctx.vertexFloatAttributePointer(
+      this.positionLocation,
+      UInt32::truncate(2),
+      false,
+      UInt32::truncate(0),
+    );
+    sp.positions.value.unbind();
+
+    if (this.uvLocation.toInt() >= 0) {
+      ctx.bindArrayBuffer(sp.uvs.value.ref);
+      ctx.enableVertexAttributeArray(this.uvLocation);
+      ctx.vertexFloatAttributePointer(
+        this.uvLocation,
+        UInt32::truncate(2),
+        false,
+        UInt32::truncate(0),
+      );
+      sp.uvs.value.unbind()
+    };
+
+    if (this.colorLocation.toInt() >= 0) {
+      ctx.bindArrayBuffer(sp.colors.value.ref);
+      ctx.enableVertexAttributeArray(this.colorLocation);
+      ctx.vertexFloatAttributePointer(
+        this.colorLocation,
+        UInt32::truncate(4),
+        false,
+        UInt32::truncate(0),
+      );
+      sp.colors.value.unbind()
+    };
+
+    matrix = GL.Matrix4::orthographic(
+      0.0,
+      window.width,
+      window.height,
+      0.0,
+      -1.0,
+      1.0,
+    ).translate(sp.origin.dx, sp.origin.dy, 0.0);
+    ctx.uniformMatrix4(this.matrixLocation, false, matrix);
+    sp.vertexCount
+  }
+
+  fun clean(_params: VertexShaderParams): void {
+    ctx = this.program.context();
+    if (this.uvLocation.toInt() >= 0) {
+      ctx.disableVertexAttributeArray(this.uvLocation)
+    };
+    if (this.colorLocation.toInt() >= 0) {
+      ctx.disableVertexAttributeArray(this.colorLocation)
+    }
+  }
+}
+
+class SpriteBatchVertexBuilder() extends VertexShaderBuilder {
+  fun source(): String {
+    spriteBatchVertexShader
+  }
+
+  fun build(program: GL.Prepared): VertexShader {
+    posLoc = program.getAttributeLocation("a_position");
+    uvLoc = program.getAttributeLocation("a_uv");
+    colLoc = program.getAttributeLocation("a_color");
+    matLoc = program.getUniformLocation("u_matrix");
+    SpriteBatchVertexShader(program, posLoc, uvLoc, colLoc, matLoc)
+  }
+}
+
+module end;

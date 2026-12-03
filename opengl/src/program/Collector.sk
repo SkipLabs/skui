@@ -119,6 +119,10 @@ class Supplier(programs: GetProgram, textures: GetTexture = _ ~> None()) {
   fun arc(): ?TriangleProgram {
     this.programs("FWK.ArcDrawer")
   }
+
+  fun spriteBatch(): ?TriangleProgram {
+    this.programs("FWK.SpriteBatchDrawer")
+  }
 }
 
 base class Used extends SKStore.File {
@@ -344,6 +348,46 @@ mutable class Initializer(
 
   mutable fun arc(): Used {
     this.rectangleBase("FWK.ArcDrawer", ArcShader())
+  }
+
+  mutable fun spriteBatch(quads: Array<Ui.SpriteQuad>): Used {
+    h = quads.hash();
+    posId = `FWK.SpriteBatch.Pos.${h}`;
+    uvId = `FWK.SpriteBatch.Uv.${h}`;
+    colId = `FWK.SpriteBatch.Col.${h}`;
+    if (
+      this.buffers.maybeGet(posId).isNone() ||
+      this.buffers.maybeGet(uvId).isNone() ||
+      this.buffers.maybeGet(colId).isNone()
+    ) {
+      (posData, uvData, colData) = Ui.triangulateSpriteQuads(quads);
+      this.buffers.set(posId, gl ~>
+        Buffer(GL.Buffer::createFromData(gl, posData))
+      );
+      this.buffers.set(uvId, gl ~>
+        Buffer(GL.Buffer::createFromData(gl, uvData))
+      );
+      this.buffers.set(colId, gl ~>
+        Buffer(GL.Buffer::createFromData(gl, colData))
+      )
+    };
+    id = "FWK.SpriteBatchDrawer";
+    if (this.programs.maybeGet(id).isNone()) {
+      this.programs.set(id, gl ~>
+        triangleProgram(
+          gl,
+          SpriteBatchFragmentBuilder(),
+          SpriteBatchVertexBuilder(),
+        )
+      )
+    };
+    UMany(
+      Array[
+        ("positions", UBuffer(posId)),
+        ("uvs", UBuffer(uvId)),
+        ("colors", UBuffer(colId)),
+      ],
+    )
   }
 
   private mutable fun rectangleBase(

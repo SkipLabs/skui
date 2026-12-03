@@ -600,6 +600,80 @@ fun triangulateArea(
   out.toArray()
 }
 
+// One textured quad in a GPU-batched sprite draw call (`SpriteBatch`).
+// - `dst`: destination rectangle in drawable-local logical coordinates.
+// - `uv`: normalized source region `[left, top, right, bottom]` in `[0, 1]^2`.
+// - `tint`: per-quad RGBA multiplier (`Colors.white()` = untinted).
+// - `rotationRad`: rotation around `(pivotX, pivotY)` normalized inside `dst`.
+// - `flipX` / `flipY`: mirrors source UV horizontally / vertically.
+class SpriteQuad{
+  dst: Geometry.Rect,
+  uv: Geometry.Rect = Geometry.Rect(0.0, 0.0, 1.0, 1.0),
+  tint: .Color = Colors.white(),
+  rotationRad: Float = 0.0,
+  pivotX: Float = 0.5,
+  pivotY: Float = 0.5,
+  flipX: Bool = false,
+  flipY: Bool = false,
+} uses Hashable, Equality
+
+// Triangulates a batch of `SpriteQuad`s into parallel flat buffers:
+// `(positions [2 floats/v], uvs [2 floats/v], colors [4 floats/v])` (6 verts/quad).
+fun triangulateSpriteQuads(
+  quads: Array<SpriteQuad>,
+): (Array<Float>, Array<Float>, Array<Float>) {
+  n = quads.size();
+  pos = Vector::mcreate(n * 12);
+  uvs = Vector::mcreate(n * 12);
+  cols = Vector::mcreate(n * 24);
+  for (q in quads) {
+    r = q.dst;
+    if (r.isEmpty()) continue;
+    u0 = if (q.flipX) q.uv.right else q.uv.left;
+    u1 = if (q.flipX) q.uv.left else q.uv.right;
+    v0 = if (q.flipY) q.uv.bottom else q.uv.top;
+    v1 = if (q.flipY) q.uv.top else q.uv.bottom;
+
+    (x0, y0, x1, y1, x2, y2, x3, y3) = if (Math.abs(q.rotationRad) <= 1e-6) {
+      (r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom)
+    } else {
+      px = r.left + r.width() * q.pivotX;
+      py = r.top + r.height() * q.pivotY;
+      c = Math.cos(q.rotationRad);
+      s = Math.sin(q.rotationRad);
+      rot = (x: Float, y: Float) -> {
+        dx = x - px;
+        dy = y - py;
+        (px + dx * c - dy * s, py + dx * s + dy * c)
+      };
+      (ax, ay) = rot(r.left, r.top);
+      (bx, by) = rot(r.right, r.top);
+      (cx, cy) = rot(r.right, r.bottom);
+      (dx, dy) = rot(r.left, r.bottom);
+      (ax, ay, bx, by, cx, cy, dx, dy)
+    };
+
+    col = q.tint;
+    pushV = (x: Float, y: Float, u: Float, v: Float) -> {
+      pos.push(x);
+      pos.push(y);
+      uvs.push(u);
+      uvs.push(v);
+      cols.push(col.red);
+      cols.push(col.green);
+      cols.push(col.blue);
+      cols.push(col.alpha)
+    };
+    pushV(x0, y0, u0, v0);
+    pushV(x1, y1, u1, v0);
+    pushV(x2, y2, u1, v1);
+    pushV(x2, y2, u1, v1);
+    pushV(x3, y3, u0, v1);
+    pushV(x0, y0, u0, v0)
+  };
+  (pos.toArray(), uvs.toArray(), cols.toArray())
+}
+
 base class DrawableSupport {
   //
   fun init(
@@ -792,6 +866,17 @@ base class DrawableSupport {
     _strikethrough: Bool = false,
   ): ?Ui.Drawable {
     None()
+  }
+
+  // GPU-batched textured sprite quads sharing one atlas texture (1 draw call).
+  overridable fun spriteBatch(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    picture: Picture,
+    _quads: Array<SpriteQuad>,
+    _nearest: Bool = false,
+  ): Ui.Drawable {
+    this.image(offset, size, picture)
   }
 }
 

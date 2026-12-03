@@ -1,0 +1,264 @@
+module R2D;
+
+// ============================================================================
+// Chunked Reactive TileMap on SKStore (`TileMap.sk`)
+//
+// Stores tiles in fixed `chunkSize x chunkSize` (default 16x16) SKStore chunks
+// keyed by `ChunkCoord(cx, cy)`:
+// - Editing any tile (`setTile`) invalidates ONLY its own chunk key (O(1)!).
+// - Rendering culls chunks outside `camera.visibleWorldRect` without reading
+//   off-screen chunk keys, emitting 1 `SpriteBatch` per visible chunk.
+// ============================================================================
+
+class ChunkCoord(cx: Int, cy: Int) extends SKStore.Key {
+  fun toString(): String {
+    `${this.cx},${this.cy}`
+  }
+}
+
+// Tile ID `-1` represents an empty (transparent) tile.
+class TileChunk(
+  size: Int,
+  tiles: Array<Int>,
+) extends SKStore.File uses Equality {
+  static fun empty(size: Int): TileChunk {
+    TileChunk(size, Array::fill(size * size, -1))
+  }
+
+  fun getLocal(lx: Int, ly: Int): Int {
+    if (lx < 0 || lx >= this.size || ly < 0 || ly >= this.size) return -1;
+    this.tiles[ly * this.size + lx]
+  }
+
+  fun withLocal(lx: Int, ly: Int, tileId: Int): TileChunk {
+    if (lx < 0 || lx >= this.size || ly < 0 || ly >= this.size) return this;
+    idx = ly * this.size + lx;
+    if (this.tiles[idx] == tileId) return this;
+    arr = this.tiles.clone();
+    arr.set(idx, tileId);
+    TileChunk(this.size, arr.chill())
+  }
+}
+
+// Floor-division helper for negative tile coordinates too.
+private fun floorDiv(a: Int, b: Int): Int {
+  q = a / b;
+  r = a % b;
+  if (r != 0 && ((r < 0) != (b < 0))) q - 1 else q
+}
+
+private fun floorMod(a: Int, b: Int): Int {
+  r = a % b;
+  if (r < 0) r + b else r
+}
+
+class TileMap private (
+  id: String,
+  atlas: SpriteAtlas,
+  tileWidth: Float,
+  tileHeight: Float,
+  chunkSize: Int,
+  zOrder: Int,
+  private chunksHdl: SKStore.EHandle<ChunkCoord, TileChunk>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    prefix: String,
+    id: String,
+    atlas: SpriteAtlas,
+    tileWidth: Float = 16.0,
+    tileHeight: Float = 16.0,
+    chunkSize: Int = 16,
+    zOrder: Int = 0,
+  ): TileMap {
+    cs = Math.max(4, chunkSize);
+    chunksHdl = RUi.makeInputDir(
+      ChunkCoord::keyType,
+      TileChunk::type,
+      context,
+      RUi.stageDir(`${prefix}-tilemap`, id),
+    );
+    TileMap(id, atlas, tileWidth, tileHeight, cs, zOrder, chunksHdl)
+  }
+
+  fun chunksHandle(): SKStore.EHandle<ChunkCoord, TileChunk> {
+    this.chunksHdl
+  }
+
+  // O(1) tile write: modifies ONLY chunk `(floorDiv(tx, cs), floorDiv(ty, cs))`!
+  fun setTile(
+    context: mutable SKStore.Context,
+    tx: Int,
+    ty: Int,
+    tileId: Int,
+  ): void {
+    RUi.assertOutsideComputation(context);
+    cc = ChunkCoord(floorDiv(tx, this.chunkSize), floorDiv(ty, this.chunkSize));
+    lx = floorMod(tx, this.chunkSize);
+    ly = floorMod(ty, this.chunkSize);
+    cur = this.chunksHdl.unsafeMaybeGet(context, cc).default(
+      TileChunk::empty(this.chunkSize),
+    );
+    next = cur.withLocal(lx, ly, tileId);
+    if (next != cur) {
+      RUi.writeValue(context, this.chunksHdl, cc, next)
+    }
+  }
+
+  // Batch fills a rectangular tile region, writing each touched chunk ONCE.
+  fun fillRect(
+    context: mutable SKStore.Context,
+    x0: Int,
+    y0: Int,
+    w: Int,
+    h: Int,
+    tileId: Int,
+  ): void {
+    RUi.assertOutsideComputation(context);
+    if (w <= 0 || h <= 0) return void;
+    x1 = x0 + w - 1;
+    y1 = y0 + h - 1;
+    cx0 = floorDiv(x0, this.chunkSize);
+    cx1 = floorDiv(x1, this.chunkSize);
+    cy0 = floorDiv(y0, this.chunkSize);
+    cy1 = floorDiv(y1, this.chunkSize);
+    for (cy in Range(cy0, cy1 + 1)) {
+      for (cx in Range(cx0, cx1 + 1)) {
+        cc = ChunkCoord(cx, cy);
+        cur = this.chunksHdl.unsafeMaybeGet(context, cc).default(
+          TileChunk::empty(this.chunkSize),
+        );
+        arr = cur.tiles.clone();
+        changed = false;
+        baseX = cx * this.chunkSize;
+        baseY = cy * this.chunkSize;
+        lx0 = Math.max(0, x0 - baseX);
+        lx1 = Math.min(this.chunkSize - 1, x1 - baseX);
+        ly0 = Math.max(0, y0 - baseY);
+        ly1 = Math.min(this.chunkSize - 1, y1 - baseY);
+        for (ly in Range(ly0, ly1 + 1)) {
+          rowOff = ly * this.chunkSize;
+          for (lx in Range(lx0, lx1 + 1)) {
+            if (arr[rowOff + lx] != tileId) {
+              arr.set(rowOff + lx, tileId);
+              !changed = true
+            }
+          }
+        };
+        if (changed) {
+          RUi.writeValue(
+            context,
+            this.chunksHdl,
+            cc,
+            TileChunk(this.chunkSize, arr.chill()),
+          )
+        }
+      }
+    }
+  }
+
+  fun getTile(context: mutable SKStore.Context, tx: Int, ty: Int): Int {
+    cc = ChunkCoord(floorDiv(tx, this.chunkSize), floorDiv(ty, this.chunkSize));
+    this.chunksHdl.maybeGet(context, cc)
+      .map(ch ->
+        ch.getLocal(floorMod(tx, this.chunkSize), floorMod(ty, this.chunkSize))
+      )
+      .default(-1)
+  }
+
+  fun unsafeGetTile(context: readonly SKStore.Context, tx: Int, ty: Int): Int {
+    cc = ChunkCoord(floorDiv(tx, this.chunkSize), floorDiv(ty, this.chunkSize));
+    this.chunksHdl.unsafeMaybeGet(context, cc)
+      .map(ch ->
+        ch.getLocal(floorMod(tx, this.chunkSize), floorMod(ty, this.chunkSize))
+      )
+      .default(-1)
+  }
+
+  // Converts a world-space point into integer tile coordinates `(tx, ty)`.
+  fun worldToTile(pt: Geometry.Offset): (Int, Int) {
+    (
+      Math.floor(pt.dx / this.tileWidth).toInt(),
+      Math.floor(pt.dy / this.tileHeight).toInt(),
+    )
+  }
+
+  // Emits 1 GPU `SpriteBatch` per visible chunk overlapping `camera.visibleWorldRect`.
+  // Never reads SKStore chunk keys outside the visible camera rectangle!
+  fun paintVisible(
+    pctx: mutable RUi.PaintContext,
+    camera: Camera2D,
+    viewSize: Geometry.Size,
+    out: mutable Vector<Ui.Drawable>,
+  ): void {
+    vis = camera.visibleWorldRect(viewSize);
+    tx0 = Math.floor(vis.left / this.tileWidth).toInt() - 1;
+    tx1 = Math.ceil(vis.right / this.tileWidth).toInt() + 1;
+    ty0 = Math.floor(vis.top / this.tileHeight).toInt() - 1;
+    ty1 = Math.ceil(vis.bottom / this.tileHeight).toInt() + 1;
+    cx0 = floorDiv(tx0, this.chunkSize);
+    cx1 = floorDiv(tx1, this.chunkSize);
+    cy0 = floorDiv(ty0, this.chunkSize);
+    cy1 = floorDiv(ty1, this.chunkSize);
+
+    z = camera.safeZoom();
+    sw = this.tileWidth * z;
+    sh = this.tileHeight * z;
+    // Slight 0.5px overlap prevents sub-pixel seam lines under fractional zoom.
+    seamPad = if (Math.abs(camera.rotationRad) <= 1e-6) 0.5 else 0.0;
+
+    for (cy in Range(cy0, cy1 + 1)) {
+      for (cx in Range(cx0, cx1 + 1)) {
+        this.chunksHdl.maybeGet(pctx.context, ChunkCoord(cx, cy)).each(chunk -> {
+          quads = mutable Vector<Ui.SpriteQuad>[];
+          baseX = cx * this.chunkSize;
+          baseY = cy * this.chunkSize;
+          for (ly in Range(0, this.chunkSize)) {
+            rowOff = ly * this.chunkSize;
+            wy = (baseY + ly).toFloat() * this.tileHeight;
+            for (lx in Range(0, this.chunkSize)) {
+              tid = chunk.tiles[rowOff + lx];
+              if (tid < 0) continue;
+              this.atlas.regionAt(tid).each(reg -> {
+                wx = (baseX + lx).toFloat() * this.tileWidth;
+                centerWorld = Geometry.Offset(
+                  wx + this.tileWidth * 0.5,
+                  wy + this.tileHeight * 0.5,
+                );
+                sc = camera.worldToScreen(centerWorld, viewSize);
+                dst = Geometry.Rect::fromLTWH(
+                  sc.dx - sw * 0.5,
+                  sc.dy - sh * 0.5,
+                  sw + seamPad,
+                  sh + seamPad,
+                );
+                quads.push(
+                  Ui.SpriteQuad{
+                    dst,
+                    uv => reg.uv,
+                    rotationRad => camera.rotationRad,
+                    pivotX => 0.5,
+                    pivotY => 0.5,
+                  },
+                )
+              })
+            }
+          };
+          if (!quads.isEmpty()) {
+            out.push(
+              pctx.support.spriteBatch(
+                Geometry.Offset::zero,
+                viewSize,
+                this.atlas.picture,
+                quads.toArray(),
+                this.atlas.nearest,
+              ),
+            )
+          }
+        })
+      }
+    }
+  }
+}
+
+module end;

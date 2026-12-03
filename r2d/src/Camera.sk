@@ -1,0 +1,122 @@
+module R2D;
+
+// ============================================================================
+// 2D World Camera (`Camera.sk`)
+//
+// Maps between world-space coordinates and viewport-local screen coordinates
+// with position `(x, y)` (world point at viewport center), `zoom` (pixels per
+// world unit), and optional `rotationRad`.
+// ============================================================================
+
+value class Camera2D{
+  x: Float = 0.0,
+  y: Float = 0.0,
+  zoom: Float = 1.0,
+  rotationRad: Float = 0.0,
+} uses Hashable, Equality, Show {
+  fun safeZoom(): Float {
+    Math.max(1e-4, this.zoom)
+  }
+
+  fun worldToScreen(
+    worldPt: Geometry.Offset,
+    viewSize: Geometry.Size,
+  ): Geometry.Offset {
+    dx = worldPt.dx - this.x;
+    dy = worldPt.dy - this.y;
+    (rx, ry) = if (Math.abs(this.rotationRad) <= 1e-6) {
+      (dx, dy)
+    } else {
+      c = Math.cos(this.rotationRad);
+      s = Math.sin(this.rotationRad);
+      (dx * c - dy * s, dx * s + dy * c)
+    };
+    z = this.safeZoom();
+    Geometry.Offset(
+      viewSize.width * 0.5 + rx * z,
+      viewSize.height * 0.5 + ry * z,
+    )
+  }
+
+  fun screenToWorld(
+    screenPt: Geometry.Offset,
+    viewSize: Geometry.Size,
+  ): Geometry.Offset {
+    z = this.safeZoom();
+    sx = (screenPt.dx - viewSize.width * 0.5) / z;
+    sy = (screenPt.dy - viewSize.height * 0.5) / z;
+    (wx, wy) = if (Math.abs(this.rotationRad) <= 1e-6) {
+      (sx, sy)
+    } else {
+      c = Math.cos(-this.rotationRad);
+      s = Math.sin(-this.rotationRad);
+      (sx * c - sy * s, sx * s + sy * c)
+    };
+    Geometry.Offset(this.x + wx, this.y + wy)
+  }
+
+  // Axis-aligned world bounding box covering the entire viewport (exact even
+  // when rotated, used for O(visible) chunk & sprite culling).
+  fun visibleWorldRect(viewSize: Geometry.Size): Geometry.Rect {
+    p0 = this.screenToWorld(Geometry.Offset(0.0, 0.0), viewSize);
+    p1 = this.screenToWorld(Geometry.Offset(viewSize.width, 0.0), viewSize);
+    p2 = this.screenToWorld(
+      Geometry.Offset(viewSize.width, viewSize.height),
+      viewSize,
+    );
+    p3 = this.screenToWorld(Geometry.Offset(0.0, viewSize.height), viewSize);
+    minX = Math.min(Math.min(p0.dx, p1.dx), Math.min(p2.dx, p3.dx));
+    maxX = Math.max(Math.max(p0.dx, p1.dx), Math.max(p2.dx, p3.dx));
+    minY = Math.min(Math.min(p0.dy, p1.dy), Math.min(p2.dy, p3.dy));
+    maxY = Math.max(Math.max(p0.dy, p1.dy), Math.max(p2.dy, p3.dy));
+    Geometry.Rect(minX, minY, maxX, maxY)
+  }
+
+  // Zooms by `factor` (> 1 zooms in, < 1 zooms out) while keeping the world
+  // point under `screenAnchor` pinned to the exact same screen pixel!
+  fun zoomAt(
+    screenAnchor: Geometry.Offset,
+    viewSize: Geometry.Size,
+    factor: Float,
+    minZoom: Float = 0.1,
+    maxZoom: Float = 32.0,
+  ): Camera2D {
+    before = this.screenToWorld(screenAnchor, viewSize);
+    nextZoom = Math.clamp(this.safeZoom() * factor, minZoom, maxZoom);
+    step = this with {zoom => nextZoom};
+    after = step.screenToWorld(screenAnchor, viewSize);
+    step with {
+      x => step.x + (before.dx - after.dx),
+      y => step.y + (before.dy - after.dy),
+    }
+  }
+
+  // Pans camera by a screen-space drag delta `(dx, dy)` (dragging right moves
+  // the world right -> camera center shifts left).
+  fun panByScreenDelta(delta: Geometry.Offset): Camera2D {
+    z = this.safeZoom();
+    sx = -delta.dx / z;
+    sy = -delta.dy / z;
+    (wx, wy) = if (Math.abs(this.rotationRad) <= 1e-6) {
+      (sx, sy)
+    } else {
+      c = Math.cos(-this.rotationRad);
+      s = Math.sin(-this.rotationRad);
+      (sx * c - sy * s, sx * s + sy * c)
+    };
+    this with {x => this.x + wx, y => this.y + wy}
+  }
+
+  fun clampToBounds(worldBounds: Geometry.Rect): Camera2D {
+    this with {
+      x => Math.clamp(this.x, worldBounds.left, worldBounds.right),
+      y => Math.clamp(this.y, worldBounds.top, worldBounds.bottom),
+    }
+  }
+
+  fun toString(): String {
+    `Camera2D(${this.x}, ${this.y}, zoom=${this.zoom})`
+  }
+}
+
+module end;
