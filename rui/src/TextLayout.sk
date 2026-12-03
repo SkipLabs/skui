@@ -285,6 +285,47 @@ fun splitHardLines(text: String): Array<String> {
 // Kerning-aware Wrapping & Overrun/Ellipsis Reduction
 // ============================================================================
 
+// Returns the terminal cell display width (0, 1, or 2 columns) of a Unicode
+// scalar value, used when `FontSpec.family` starts with `"tui"`.
+fun charCellWidth(c: Char): Int {
+  cp = c.code();
+  // Control characters & combining diacritical marks -> 0 cells.
+  if (
+    cp < 0x20 ||
+    (cp >= 0x7f && cp < 0xa0) ||
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp == 0x200d ||
+    (cp >= 0xfe00 && cp <= 0xfe0f)
+  ) {
+    return 0
+  };
+  // Wide CJK, Hangul, Fullwidth forms, and common emoji blocks -> 2 cells.
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x2fffd)
+  ) {
+    return 2
+  };
+  1
+}
+
+private fun isTuiFont(spec: FontSpec): Bool {
+  spec.family.startsWith("tui")
+}
+
 // Computes per-character incremental advances (including kerning from the
 // previous character) for `chars` using `fonts` and `spec`.
 private fun measureCharSteps(
@@ -298,8 +339,12 @@ private fun measureCharSteps(
   if (n == 0) return Array[];
   optFace match {
   | None() ->
-    step = spec.size * 0.6;
-    Array::fill(n, step)
+    if (isTuiFont(spec)) {
+      chars.map(c -> charCellWidth(c).toFloat())
+    } else {
+      step = spec.size * 0.6;
+      Array::fill(n, step)
+    }
   | Some(face) ->
     steps = Array::mfill(n, 0.0);
     prevOpt: ?Char = None();
@@ -710,6 +755,9 @@ fun computeLineMetrics(
   spec: FontSpec,
   lineSpacing: LineSpacing,
 ): (Float, Float, Float, Float) { // (lineH, lineGap, ascent, descent)
+  if (optFace.isNone() && isTuiFont(spec)) {
+    return (1.0, 0.0, 1.0, 0.0)
+  };
   (baseH, ascent, descent) = optFace match {
   | Some(face) ->
     asc = face.metrics.ascent.toFloat();
@@ -1037,7 +1085,21 @@ fun paintShapedText(
     };
 
     baselineY = lineTop + shaped.ascent;
-    optFace.each(face -> {
+    optFace match {
+    | None() ->
+      support
+        .textRun(
+          Geometry.Offset(lineX, lineTop),
+          Geometry.Size(line.width, shaped.lineHeight),
+          line.text,
+          color,
+          spec.family.contains("bold"),
+          spec.family.contains("italic"),
+          dec.line.hasUnderline(),
+          dec.line.hasLineThrough(),
+        )
+        .each(out.push)
+    | Some(face) ->
       pen = lineX;
       prevOpt: ?Char = None();
       for (c in line.text.chars()) {
@@ -1111,7 +1173,7 @@ fun paintShapedText(
         });
         !prevOpt = Some(c)
       }
-    });
+    };
 
     // Text decorations (underline, overline, lineThrough) even in headless mode.
     if (!dec.line.isNone() && lineDrawWidth > 0.0) {

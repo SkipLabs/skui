@@ -1,0 +1,308 @@
+module RTui;
+
+// ============================================================================
+// POSIX Terminal FFI & Zero-Idle-CPU Reactive Event Loop (`Host.sk`)
+// ============================================================================
+
+@no_alloc
+@cpp_extern("SKIP_RTui_init")
+private native fun termInit(): Int;
+
+@no_alloc
+@cpp_extern("SKIP_RTui_shutdown")
+private native fun termShutdown(): void;
+
+@no_alloc
+@cpp_extern("SKIP_RTui_termCols")
+private native fun termCols(): Int;
+
+@no_alloc
+@cpp_extern("SKIP_RTui_termRows")
+private native fun termRows(): Int;
+
+@no_alloc
+@cpp_extern("SKIP_RTui_nowMs")
+private native fun termNowMs(): Float;
+
+@no_alloc
+@cpp_extern("SKIP_RTui_write")
+private native fun termWrite(data: String): void;
+
+@no_alloc
+@cpp_extern("SKIP_RTui_copyOsc52")
+private native fun termCopyOsc52(b64: String): void;
+
+@may_alloc
+@cpp_extern("SKIP_RTui_pollEvent")
+private native fun termPollEvent(timeoutMs: Int): String;
+
+// Decodes a JSON event string returned by `SKIP_RTui_pollEvent` into an
+// actionable host action (`TermResize`, `TermQuit`, or `TermRUiEvent`).
+base class TermAction {
+  children =
+  | TermNone()
+  | TermQuit()
+  | TermResize(cols: Int, rows: Int)
+  | TermEvent(event: RUi.Event)
+}
+
+private fun decodeKeyName(name: String): RUi.KeyCode {
+  name match {
+  | "Enter" -> RUi.KeyEnter()
+  | "Space" | " " -> RUi.KeySpace()
+  | "Tab" -> RUi.KeyTab()
+  | "Escape" -> RUi.KeyEscape()
+  | "Backspace" -> RUi.KeyBackspace()
+  | "Delete" -> RUi.KeyDelete()
+  | "Insert" -> RUi.KeyInsert()
+  | "PageUp" -> RUi.KeyPageUp()
+  | "PageDown" -> RUi.KeyPageDown()
+  | "ArrowUp" -> RUi.KeyArrowUp()
+  | "ArrowDown" -> RUi.KeyArrowDown()
+  | "ArrowLeft" -> RUi.KeyArrowLeft()
+  | "ArrowRight" -> RUi.KeyArrowRight()
+  | "Home" -> RUi.KeyHome()
+  | "End" -> RUi.KeyEnd()
+  | "F2" -> RUi.KeyF2()
+  | "F4" -> RUi.KeyF4()
+  | _ ->
+    chars = name.chars().collect(Array);
+    if (chars.size() == 1) RUi.KeyChar(chars[0]) else RUi.KeyNamed(name)
+  }
+}
+
+private fun jStr(o: JSON.Object, key: String, fallback: String = ""): String {
+  o.maybeGet(key) match {
+  | Some(JSON.String(s)) -> s
+  | _ -> fallback
+  }
+}
+
+private fun jInt(o: JSON.Object, key: String, fallback: Int = 0): Int {
+  o.maybeGet(key) match {
+  | Some(JSON.IntNumber(n)) -> n
+  | Some(JSON.FloatNumber(f)) -> f.toInt()
+  | _ -> fallback
+  }
+}
+
+private fun jBool(o: JSON.Object, key: String, fallback: Bool = false): Bool {
+  o.maybeGet(key) match {
+  | Some(JSON.Bool(b)) -> b
+  | _ -> fallback
+  }
+}
+
+fun decodeTermEventJson(raw: String, nowMs: Int): TermAction {
+  if (raw.isEmpty()) return TermNone();
+  JSON.decode(raw) match {
+  | o @ JSON.Object _ ->
+    jStr(o, "t") match {
+    | "quit" -> TermQuit()
+    | "resize" ->
+      TermResize(Math.max(1, jInt(o, "w", 80)), Math.max(1, jInt(o, "h", 24)))
+    | "text" -> TermEvent(RUi.TextInput{text => jStr(o, "v"), timeMs => nowMs})
+    | "paste" ->
+      TermEvent(
+        RUi.PasteEvent{
+          content => RUi.ClipboardContent::plain(jStr(o, "v")),
+          timeMs => nowMs,
+        },
+      )
+    | "key" ->
+      k = jStr(o, "k");
+      sh = jBool(o, "s");
+      ct = jBool(o, "c");
+      al = jBool(o, "a");
+      if (ct && k == "c") {
+        TermQuit()
+      } else {
+        TermEvent(
+          RUi.KeyDown{
+            key => decodeKeyName(k),
+            modifiers => RUi.Modifiers{shift => sh, ctrl => ct, alt => al},
+            timeMs => nowMs,
+          },
+        )
+      }
+    | "mouse" ->
+      btnCode = jInt(o, "b");
+      x = jInt(o, "x").toFloat();
+      y = jInt(o, "y").toFloat();
+      isDown = jBool(o, "d");
+      pos = Geometry.Offset(x, y);
+      mods = RUi.Modifiers{
+        shift => btnCode.and(4) != 0,
+        alt => btnCode.and(8) != 0,
+        ctrl => btnCode.and(16) != 0,
+      };
+      if (btnCode.and(64) != 0) {
+        // SGR mouse wheel: 64 = up, 65 = down.
+        dy = if (btnCode.and(1) == 0) -3.0 else 3.0;
+        TermEvent(
+          RUi.PointerWheel{
+            position => pos,
+            deltaY => dy,
+            modifiers => mods,
+            timeMs => nowMs,
+          },
+        )
+      } else if (btnCode.and(32) != 0) {
+        TermEvent(
+          RUi.PointerMove{position => pos, modifiers => mods, timeMs => nowMs},
+        )
+      } else {
+        btn: RUi.PointerButton = btnCode.and(3) match {
+        | 1 -> RUi.PointerMiddle()
+        | 2 -> RUi.PointerSecondary()
+        | _ -> RUi.PointerPrimary()
+        };
+        if (isDown) {
+          TermEvent(
+            RUi.PointerDown{
+              position => pos,
+              button => btn,
+              modifiers => mods,
+              timeMs => nowMs,
+            },
+          )
+        } else {
+          TermEvent(
+            RUi.PointerUp{
+              position => pos,
+              button => btn,
+              modifiers => mods,
+              timeMs => nowMs,
+            },
+          )
+        }
+      }
+    | _ -> TermNone()
+    }
+  | _ -> TermNone()
+  }
+}
+
+// Runs any `RUi.Pipeline` interactively in the POSIX terminal with:
+// - Double-buffered minimal ANSI TrueColor diffing + Synchronized Output
+// - 0% idle CPU via `poll()` (ticks at ~60fps ONLY when animations run)
+// - Full keyboard, SGR mouse (hover/click/wheel), bracketed paste, SIGWINCH
+//   resize, ScheduleTimer, OSC 52 clipboard, and Ctrl+C clean exit.
+fun run(
+  buildPipeline: (mutable SKStore.Context, Int, Int) ~> RUi.Pipeline,
+  defaultBg: Rgb24 = Rgb24(15, 23, 42),
+  defaultFg: Rgb24 = Rgb24(226, 232, 240),
+): void {
+  if (termInit() == 0) {
+    print_string("RTui: stdout/stdin is not an interactive TTY.");
+    return void
+  };
+
+  cols = termCols();
+  rows = termRows();
+  context = SKStore.Context::create{}.mclone();
+  pipeline = buildPipeline(context, cols, rows);
+  context.update();
+
+  front = CellBuffer::create(cols, rows, defaultFg, defaultBg);
+  back = CellBuffer::create(cols, rows, defaultFg, defaultBg);
+  hasFront = false;
+  lastTick = -1;
+  timers = mutable Map<String, Float>[]; // timerId -> dueMs
+  running = true;
+
+  while (running) {
+    nowMs = termNowMs();
+
+    // 1. Fire any due timers.
+    dueTimers = mutable Vector<String>[];
+    for (tid => dueAt in timers) {
+      if (nowMs >= dueAt) dueTimers.push(tid)
+    };
+    for (tid in dueTimers) {
+      _ = timers.maybeRemove(tid);
+      effects = pipeline.dispatch(
+        context,
+        RUi.TimerEvent{id => tid, timeMs => nowMs.toInt()},
+      );
+      for (eff in effects) {
+        eff match {
+        | RUi.ScheduleTimer(id, delay) ->
+          timers.set(id, nowMs + delay.toFloat())
+        | RUi.RequestQuit() -> !running = false
+        | _ -> void
+        }
+      }
+    };
+
+    // 2. Advance active animations cleanly outside the reactive graph.
+    if (pipeline.hasActiveAnimations(context)) {
+      _ = pipeline.tickAnimations(context, nowMs)
+    };
+
+    // 3. Re-render ONLY when SKStore tick changed or terminal resized.
+    curTick = context.getTick().value;
+    if (!hasFront || curTick != lastTick) {
+      renderPipelineToBuffer(context, pipeline, back);
+      optPrev: ?readonly CellBuffer = if (hasFront) Some(front) else None();
+      ansi = encodeAnsiDiff(optPrev, back);
+      if (!ansi.isEmpty()) termWrite(ansi);
+      front.copyFrom(back);
+      !hasFront = true;
+      !lastTick = curTick
+    };
+
+    if (!running) break void;
+
+    // 4. Compute exact `poll()` timeout (16ms animating, next timer, or -1 idle).
+    timeoutMs = if (pipeline.hasActiveAnimations(context)) {
+      16
+    } else if (!timers.isEmpty()) {
+      soonest = Float::inf;
+      for (_ => dueAt in timers) {
+        if (dueAt < soonest) !soonest = dueAt
+      };
+      Math.max(1, Math.ceil(soonest - termNowMs()).toInt())
+    } else {
+      -1
+    };
+
+    raw = termPollEvent(timeoutMs);
+    if (raw.isEmpty()) continue;
+
+    evNow = termNowMs().toInt();
+    decodeTermEventJson(raw, evNow) match {
+    | TermNone() -> void
+    | TermQuit() -> !running = false
+    | TermResize(newCols, newRows) ->
+      !cols = newCols;
+      !rows = newRows;
+      !front = CellBuffer::create(cols, rows, defaultFg, defaultBg);
+      !back = CellBuffer::create(cols, rows, defaultFg, defaultBg);
+      !hasFront = false;
+      pipeline.setWindowSize(
+        context,
+        Geometry.Size(cols.toFloat(), rows.toFloat()),
+      );
+      context.update()
+    | TermEvent(ev) ->
+      effects = pipeline.dispatch(context, ev);
+      for (eff in effects) {
+        eff match {
+        | RUi.ScheduleTimer(id, delay) ->
+          timers.set(id, termNowMs() + delay.toFloat())
+        | RUi.CopyToClipboard(content) ->
+          content.getPlain().each(txt ->
+            termCopyOsc52(Base64.encodeString(txt))
+          )
+        | RUi.RequestQuit() -> !running = false
+        | _ -> void
+        }
+      }
+    }
+  };
+
+  termShutdown()
+}
+
+module end;

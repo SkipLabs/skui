@@ -1,0 +1,449 @@
+module RTui;
+
+// ============================================================================
+// Terminal Cell Buffer, Alpha Compositing, 2x4 Braille Sub-Pixel Rasterizer
+// & Minimal Synchronized ANSI TrueColor Diff Renderer (`CellBuffer.sk`)
+// ============================================================================
+
+value class Rgb24(r: Int, g: Int, b: Int) uses Hashable, Equality {
+  const black: Rgb24 = Rgb24(0, 0, 0);
+  const white: Rgb24 = Rgb24(255, 255, 255);
+
+  static fun fromColor(c: .Color): Rgb24 {
+    Rgb24(
+      Math.clamp(Math.round(c.red * 255.0).toInt(), 0, 255),
+      Math.clamp(Math.round(c.green * 255.0).toInt(), 0, 255),
+      Math.clamp(Math.round(c.blue * 255.0).toInt(), 0, 255),
+    )
+  }
+
+  // Alpha-blends `src` (with optional extra compositor `opacity`) over `this`.
+  fun blendOver(src: .Color, opacity: Float = 1.0): Rgb24 {
+    a = Math.clamp(src.alpha * opacity, 0.0, 1.0);
+    if (a <= 0.001) return this;
+    if (a >= 0.999) return static::fromColor(src);
+    sr = src.red * 255.0;
+    sg = src.green * 255.0;
+    sb = src.blue * 255.0;
+    inv = 1.0 - a;
+    Rgb24(
+      Math.clamp(Math.round(sr * a + this.r.toFloat() * inv).toInt(), 0, 255),
+      Math.clamp(Math.round(sg * a + this.g.toFloat() * inv).toInt(), 0, 255),
+      Math.clamp(Math.round(sb * a + this.b.toFloat() * inv).toInt(), 0, 255),
+    )
+  }
+}
+
+value class CellAttrs(bits: Int) uses Hashable, Equality {
+  const none: CellAttrs = CellAttrs(0);
+  const bold: Int = 1;
+  const dim: Int = 2;
+  const italic: Int = 4;
+  const underline: Int = 8;
+  const reverse: Int = 16;
+  const strikethrough: Int = 32;
+
+  static fun make{
+    isBold: Bool = false,
+    isDim: Bool = false,
+    isItalic: Bool = false,
+    isUnderline: Bool = false,
+    isReverse: Bool = false,
+    isStrikethrough: Bool = false,
+  }: CellAttrs {
+    b = 0;
+    if (isBold) !b = b.or(static::bold);
+    if (isDim) !b = b.or(static::dim);
+    if (isItalic) !b = b.or(static::italic);
+    if (isUnderline) !b = b.or(static::underline);
+    if (isReverse) !b = b.or(static::reverse);
+    if (isStrikethrough) !b = b.or(static::strikethrough);
+    CellAttrs(b)
+  }
+
+  fun has(flag: Int): Bool {
+    this.bits.and(flag) != 0
+  }
+}
+
+value class Cell(
+  ch: Char,
+  fg: Rgb24,
+  bg: Rgb24,
+  attrs: CellAttrs = CellAttrs::none,
+  // True for the trailing cell of a 2-column wide CJK/emoji character.
+  isContinuation: Bool = false,
+) uses Hashable, Equality {
+  static fun blank(fg: Rgb24, bg: Rgb24): Cell {
+    Cell(' ', fg, bg, CellAttrs::none, false)
+  }
+}
+
+// Integer cell-space clipping rectangle `[x0, x1) x [y0, y1)`.
+value class CellClip(x0: Int, y0: Int, x1: Int, y1: Int) uses Equality {
+  fun contains(x: Int, y: Int): Bool {
+    x >= this.x0 && x < this.x1 && y >= this.y0 && y < this.y1
+  }
+
+  fun intersect(other: CellClip): CellClip {
+    CellClip(
+      Math.max(this.x0, other.x0),
+      Math.max(this.y0, other.y0),
+      Math.min(this.x1, other.x1),
+      Math.min(this.y1, other.y1),
+    )
+  }
+
+  fun isEmpty(): Bool {
+    this.x1 <= this.x0 || this.y1 <= this.y0
+  }
+}
+
+base class BoxStyle uses Hashable, Equality {
+  children =
+  | SingleBox()
+  | RoundedBox()
+  | DoubleBox()
+
+  fun chars(): (Char, Char, Char, Char, Char, Char)
+  | SingleBox() -> ('┌', '┐', '└', '┘', '─', '│')
+  | RoundedBox() -> ('╭', '╮', '╰', '╯', '─', '│')
+  | DoubleBox() -> ('╔', '╗', '╚', '╝', '═', '║')
+}
+
+// Mutable 2D terminal cell framebuffer with clip rectangle, TrueColor alpha
+// blending, Unicode box borders, and 2x4 Braille sub-pixel drawing helpers.
+mutable class CellBuffer(
+  cols: Int,
+  rows: Int,
+  defaultFg: Rgb24,
+  defaultBg: Rgb24,
+  private cells: mutable Array<Cell>,
+  private mutable clip: CellClip,
+) {
+  static fun create(
+    cols: Int,
+    rows: Int,
+    defaultFg: Rgb24 = Rgb24(226, 232, 240),
+    defaultBg: Rgb24 = Rgb24(15, 23, 42),
+  ): mutable CellBuffer {
+    w = Math.max(1, cols);
+    h = Math.max(1, rows);
+    blank = Cell::blank(defaultFg, defaultBg);
+    mutable CellBuffer(
+      w,
+      h,
+      defaultFg,
+      defaultBg,
+      Array::mfill(w * h, blank),
+      CellClip(0, 0, w, h),
+    )
+  }
+
+  readonly fun get(x: Int, y: Int): Cell {
+    if (x < 0 || x >= this.cols || y < 0 || y >= this.rows) {
+      return Cell::blank(this.defaultFg, this.defaultBg)
+    };
+    this.cells[y * this.cols + x]
+  }
+
+  mutable fun clear(optBg: ?Rgb24 = None()): void {
+    bg = optBg.default(this.defaultBg);
+    blank = Cell::blank(this.defaultFg, bg);
+    for (i in Range(0, this.cells.size())) {
+      this.cells.set(i, blank)
+    };
+    this.!clip = CellClip(0, 0, this.cols, this.rows)
+  }
+
+  mutable fun setClip(c: CellClip): void {
+    full = CellClip(0, 0, this.cols, this.rows);
+    this.!clip = full.intersect(c)
+  }
+
+  mutable fun clearClip(): void {
+    this.!clip = CellClip(0, 0, this.cols, this.rows)
+  }
+
+  mutable fun setCell(x: Int, y: Int, cell: Cell): void {
+    if (!this.clip.contains(x, y)) return void;
+    this.cells.set(y * this.cols + x, cell)
+  }
+
+  // Blends a translucent background fill onto `[x0, x1) x [y0, y1)`.
+  mutable fun fillRect(
+    x0: Int,
+    y0: Int,
+    x1: Int,
+    y1: Int,
+    color: .Color,
+    opacity: Float = 1.0,
+    fillChar: Char = ' ',
+    optFg: ?.Color = None(),
+  ): void {
+    effA = Math.clamp(color.alpha * opacity, 0.0, 1.0);
+    if (effA <= 0.001) return void;
+    c = this.clip.intersect(CellClip(x0, y0, x1, y1));
+    if (c.isEmpty()) return void;
+    for (y in Range(c.y0, c.y1)) {
+      rowBase = y * this.cols;
+      for (x in Range(c.x0, c.x1)) {
+        cur = this.cells[rowBase + x];
+        nextBg = cur.bg.blendOver(color, opacity);
+        nextFg = optFg match {
+        | Some(fc) -> nextBg.blendOver(fc, opacity)
+        | None() ->
+          if (effA >= 0.999) this.defaultFg else {
+            cur.fg.blendOver(color, opacity)
+          }
+        };
+        nextCh = if (fillChar != ' ' || effA >= 0.999) fillChar else cur.ch;
+        this.cells.set(
+          rowBase + x,
+          Cell(nextCh, nextFg, nextBg, CellAttrs::none, false),
+        )
+      }
+    }
+  }
+
+  // Draws a Unicode box border around `[x0, x1) x [y0, y1)`.
+  mutable fun drawBox(
+    x0: Int,
+    y0: Int,
+    x1: Int,
+    y1: Int,
+    color: .Color,
+    opacity: Float = 1.0,
+    style: BoxStyle = RoundedBox(),
+  ): void {
+    if (x1 - x0 < 2 || y1 - y0 < 2) return void;
+    (tl, tr, bl, br, hz, vt) = style.chars();
+    put = (x: Int, y: Int, ch: Char) -> {
+      if (!this.clip.contains(x, y)) return void;
+      cur = this.cells[y * this.cols + x];
+      fg = cur.bg.blendOver(color, opacity);
+      this.cells.set(y * this.cols + x, Cell(ch, fg, cur.bg, CellAttrs::none))
+    };
+    put(x0, y0, tl);
+    put(x1 - 1, y0, tr);
+    put(x0, y1 - 1, bl);
+    put(x1 - 1, y1 - 1, br);
+    for (x in Range(x0 + 1, x1 - 1)) {
+      put(x, y0, hz);
+      put(x, y1 - 1, hz)
+    };
+    for (y in Range(y0 + 1, y1 - 1)) {
+      put(x0, y, vt);
+      put(x1 - 1, y, vt)
+    }
+  }
+
+  // Draws a single-line Unicode text string starting at `(x, y)` respecting
+  // `wcwidth` wide characters, alpha blending, and active clip bounds.
+  mutable fun drawText(
+    x: Int,
+    y: Int,
+    text: String,
+    color: .Color,
+    opacity: Float = 1.0,
+    attrs: CellAttrs = CellAttrs::none,
+  ): void {
+    if (y < this.clip.y0 || y >= this.clip.y1) return void;
+    if (color.alpha * opacity <= 0.001) return void;
+    col = x;
+    rowBase = y * this.cols;
+    for (ch in text.chars()) {
+      w = RUi.charCellWidth(ch);
+      if (w == 0) continue;
+      if (col >= this.clip.x1) break void;
+      if (col >= this.clip.x0) {
+        cur = this.cells[rowBase + col];
+        fg = cur.bg.blendOver(color, opacity);
+        this.cells.set(rowBase + col, Cell(ch, fg, cur.bg, attrs, false));
+        if (w == 2 && col + 1 < this.clip.x1) {
+          nxt = this.cells[rowBase + col + 1];
+          this.cells.set(rowBase + col + 1, Cell(' ', fg, nxt.bg, attrs, true))
+        }
+      };
+      !col = col + w
+    }
+  }
+
+  // Draws a single 2x4 Braille sub-pixel dot at `(subX, subY)` where
+  // `subX = col * 2 + [0..1]`, `subY = row * 4 + [0..3]`.
+  mutable fun setBrailleDot(
+    subX: Int,
+    subY: Int,
+    color: .Color,
+    opacity: Float = 1.0,
+  ): void {
+    if (subX < 0 || subY < 0) return void;
+    cx = subX / 2;
+    cy = subY / 4;
+    if (!this.clip.contains(cx, cy)) return void;
+    dx = subX % 2;
+    dy = subY % 4;
+    bit = if (dx == 0) {
+      dy match {
+      | 0 -> 0x01
+      | 1 -> 0x02
+      | 2 -> 0x04
+      | _ -> 0x40
+      }
+    } else {
+      dy match {
+      | 0 -> 0x08
+      | 1 -> 0x10
+      | 2 -> 0x20
+      | _ -> 0x80
+      }
+    };
+    idx = cy * this.cols + cx;
+    cur = this.cells[idx];
+    prevMask = {
+      code = cur.ch.code();
+      if (code >= 0x2800 && code <= 0x28ff) code - 0x2800 else 0
+    };
+    nextChar = Char::fromCode(0x2800 + prevMask.or(bit));
+    fg = cur.bg.blendOver(color, opacity);
+    this.cells.set(idx, Cell(nextChar, fg, cur.bg, CellAttrs::none, false))
+  }
+
+  // Bresenham line in 2x4 Braille sub-pixel coordinates.
+  mutable fun drawBrailleLine(
+    x0f: Float,
+    y0f: Float,
+    x1f: Float,
+    y1f: Float,
+    color: .Color,
+    opacity: Float = 1.0,
+  ): void {
+    x0 = Math.round(x0f * 2.0).toInt();
+    y0 = Math.round(y0f * 4.0).toInt();
+    x1 = Math.round(x1f * 2.0).toInt();
+    y1 = Math.round(y1f * 4.0).toInt();
+    dx = Math.abs(x1 - x0);
+    dy = Math.abs(y1 - y0);
+    sx = if (x0 < x1) 1 else -1;
+    sy = if (y0 < y1) 1 else -1;
+    err = dx - dy;
+    cx = x0;
+    cy = y0;
+    steps = 0;
+    maxSteps = dx + dy + 2;
+    while (steps < maxSteps) {
+      this.setBrailleDot(cx, cy, color, opacity);
+      if (cx == x1 && cy == y1) break void;
+      e2 = err * 2;
+      if (e2 > -dy) {
+        !err = err - dy;
+        !cx = cx + sx
+      };
+      if (e2 < dx) {
+        !err = err + dx;
+        !cy = cy + sy
+      };
+      !steps = steps + 1
+    }
+  }
+
+  // Renders the plain-text snapshot of the buffer (for headless unit tests).
+  readonly fun toPlainText(): String {
+    lines = mutable Vector<String>[];
+    for (y in Range(0, this.rows)) {
+      chars = mutable Vector<Char>[];
+      rowBase = y * this.cols;
+      for (x in Range(0, this.cols)) {
+        cell = this.cells[rowBase + x];
+        if (!cell.isContinuation) chars.push(cell.ch)
+      };
+      lines.push(String::fromChars(chars.toArray()))
+    };
+    lines.join("\n")
+  }
+
+  // Copies contents from `other` (same dimensions) for double-buffer swap.
+  mutable fun copyFrom(other: readonly CellBuffer): void {
+    n = Math.min(this.cells.size(), other.cells.size());
+    for (i in Range(0, n)) {
+      this.cells.set(i, other.cells[i])
+    }
+  }
+}
+
+// Encodes ONLY the changed cells between `optPrev` and `next` into a single
+// flicker-free ANSI TrueColor frame wrapped in Synchronized Output markers.
+fun encodeAnsiDiff(
+  optPrev: ?readonly CellBuffer,
+  next: readonly CellBuffer,
+): String {
+  out = mutable Vector<String>[];
+  sameDims = optPrev match {
+  | Some(p) -> p.cols == next.cols && p.rows == next.rows
+  | None() -> false
+  };
+
+  lastX = -2;
+  lastY = -2;
+  curFg: ?Rgb24 = None();
+  curBg: ?Rgb24 = None();
+  curAttrs: ?CellAttrs = None();
+  changedCount = 0;
+
+  for (y in Range(0, next.rows)) {
+    for (x in Range(0, next.cols)) {
+      cell = next.get(x, y);
+      if (cell.isContinuation) continue;
+      unchanged = if (sameDims) {
+        optPrev.fromSome().get(x, y) == cell
+      } else {
+        false
+      };
+      if (unchanged) continue;
+
+      if (changedCount == 0) {
+        // Begin Synchronized Update (DEC private mode 2026).
+        out.push("\x1b[?2026h")
+      };
+      !changedCount = changedCount + 1;
+
+      if (y != lastY || x != lastX + 1) {
+        out.push(`\x1b[${y + 1};${x + 1}H`)
+      };
+
+      if (curAttrs != Some(cell.attrs)) {
+        a = cell.attrs;
+        sgr = mutable Vector<String>["0"];
+        if (a.has(CellAttrs::bold)) sgr.push("1");
+        if (a.has(CellAttrs::dim)) sgr.push("2");
+        if (a.has(CellAttrs::italic)) sgr.push("3");
+        if (a.has(CellAttrs::underline)) sgr.push("4");
+        if (a.has(CellAttrs::reverse)) sgr.push("7");
+        if (a.has(CellAttrs::strikethrough)) sgr.push("9");
+        out.push(`\x1b[${sgr.join(";")}m`);
+        !curAttrs = Some(a);
+        // Resetting SGR clears fg/bg so force re-emit.
+        !curFg = None();
+        !curBg = None()
+      };
+      if (curFg != Some(cell.fg)) {
+        out.push(`\x1b[38;2;${cell.fg.r};${cell.fg.g};${cell.fg.b}m`);
+        !curFg = Some(cell.fg)
+      };
+      if (curBg != Some(cell.bg)) {
+        out.push(`\x1b[48;2;${cell.bg.r};${cell.bg.g};${cell.bg.b}m`);
+        !curBg = Some(cell.bg)
+      };
+      out.push(cell.ch.toString());
+      w = RUi.charCellWidth(cell.ch);
+      !lastX = x + Math.max(1, w) - 1;
+      !lastY = y
+    }
+  };
+
+  if (changedCount == 0) return "";
+  out.push("\x1b[0m\x1b[?2026l");
+  out.join("")
+}
+
+module end;

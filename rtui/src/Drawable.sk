@@ -1,0 +1,474 @@
+module RTui;
+
+// ============================================================================
+// TuiDrawable & TuiDrawableSupport (`Drawable.sk`)
+//
+// Translates ALL `Ui.DrawableSupport` primitives (rectangles, borders, textRun,
+// ellipses, progress, loading, batchedRects, polyline, area, arc) directly into
+// `CellBuffer` operations (Unicode box-drawing, block bars, and 2x4 Braille
+// sub-pixel graphics for `RUiCharts`!).
+// ============================================================================
+
+base class TuiDrawable(
+  offset: Geometry.Offset,
+  dims: Geometry.Size,
+) extends Ui.Drawable {
+  children =
+  | TuiRect(color: .Color, optBorder: ?Ui.Border, rounded: Bool)
+  | TuiText(text: String, color: .Color, attrs: CellAttrs)
+  | TuiEllipse(color: .Color, filled: Bool)
+  | TuiProgress(progress: Float, color1: .Color, color2: .Color)
+  | TuiLoading(step: Int, color: .Color)
+  | TuiBatchedRects(rects: Array<Ui.ColoredRect>)
+  | TuiPolyline(points: Array<Geometry.Offset>, color: .Color, closed: Bool)
+  | TuiArea(
+    topPoints: Array<Geometry.Offset>,
+    bottomPoints: Array<Geometry.Offset>,
+    color: .Color,
+  )
+  | TuiArc(
+    startAngle: Float,
+    sweepAngle: Float,
+    innerRadiusRatio: Float,
+    color: .Color,
+  )
+  | TuiNoop()
+
+  fun toOrigin(): this {
+    !this.offset = Geometry.Offset::zero;
+    this
+  }
+
+  fun translate(delta: Geometry.Offset): this {
+    !this.offset = this.offset + delta;
+    this
+  }
+
+  fun size(): Geometry.Size {
+    this.dims
+  }
+
+  // Paints this drawable onto `buf` at element origin `origin` with compositor `opacity`.
+  fun rasterize(
+    buf: mutable CellBuffer,
+    origin: Geometry.Offset,
+    opacity: Float,
+  ): void {
+    ox = origin.dx + this.offset.dx;
+    oy = origin.dy + this.offset.dy;
+    x0 = Math.round(ox).toInt();
+    y0 = Math.round(oy).toInt();
+    x1 = Math.round(ox + this.dims.width).toInt();
+    y1 = Math.round(oy + this.dims.height).toInt();
+
+    this match {
+    | TuiNoop _ -> void
+    | TuiRect(color, optBorder, rounded, _, _) ->
+      buf.fillRect(x0, y0, x1, y1, color, opacity);
+      optBorder.each(b -> {
+        if (b.thickness > 0.0) {
+          style: BoxStyle = if (rounded) RoundedBox() else SingleBox();
+          buf.drawBox(x0, y0, x1, y1, b.color, opacity, style)
+        }
+      })
+    | TuiText(text, color, attrs, _, _) ->
+      buf.drawText(x0, y0, text, color, opacity, attrs)
+    | TuiEllipse(color, filled, _, _) ->
+      if (x1 - x0 <= 2 && y1 - y0 <= 2) {
+        ch = if (filled) '●' else '○';
+        buf.drawText(x0, y0, ch.toString(), color, opacity)
+      } else {
+        // Draw crisp Braille ring/disc.
+        cx = ox + this.dims.width * 0.5;
+        cy = oy + this.dims.height * 0.5;
+        rx = Math.max(0.5, this.dims.width * 0.5);
+        ry = Math.max(0.5, this.dims.height * 0.5);
+        sx0 = Math.floor(ox * 2.0).toInt();
+        sx1 = Math.ceil((ox + this.dims.width) * 2.0).toInt();
+        sy0 = Math.floor(oy * 4.0).toInt();
+        sy1 = Math.ceil((oy + this.dims.height) * 4.0).toInt();
+        for (sy in Range(sy0, sy1)) {
+          for (sx in Range(sx0, sx1)) {
+            px = (sx.toFloat() + 0.5) * 0.5;
+            py = (sy.toFloat() + 0.5) * 0.25;
+            nx = (px - cx) / rx;
+            ny = (py - cy) / ry;
+            d2 = nx * nx + ny * ny;
+            hit = if (filled) d2 <= 1.0 else (d2 <= 1.0 && d2 >= 0.45);
+            if (hit) buf.setBrailleDot(sx, sy, color, opacity)
+          }
+        }
+      }
+    | TuiProgress(progress, c1, c2, _, _) ->
+      w = Math.max(1, x1 - x0);
+      filledW = Math.clamp(Math.round(w.toFloat() * progress).toInt(), 0, w);
+      for (x in Range(x0, x1)) {
+        if (x - x0 < filledW) {
+          buf.drawText(x, y0, "█", c1, opacity)
+        } else {
+          buf.drawText(x, y0, "░", c2, opacity)
+        }
+      }
+    | TuiLoading(step, color, _, _) ->
+      frames = Array['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+      ch = frames[Math.abs(step) % frames.size()];
+      buf.drawText(x0, y0, ch.toString(), color, opacity)
+    | TuiBatchedRects(rects, _, _) ->
+      for (cr in rects) {
+        r = cr.rect;
+        if (r.isEmpty()) continue;
+        rx0 = Math.round(ox + r.left).toInt();
+        ry0 = Math.round(oy + r.top).toInt();
+        rx1 = Math.round(ox + r.right).toInt();
+        ry1 = Math.round(oy + r.bottom).toInt();
+        if (r.height() <= 1.5 && r.width() > 1.5) {
+          // Thin horizontal gridline / axis rule.
+          for (x in Range(rx0, Math.max(rx0 + 1, rx1))) {
+            buf.drawText(x, ry0, "─", cr.color, opacity)
+          }
+        } else if (r.width() <= 1.5 && r.height() > 1.5) {
+          // Thin vertical gridline / crosshair rule.
+          for (y in Range(ry0, Math.max(ry0 + 1, ry1))) {
+            buf.drawText(rx0, y, "│", cr.color, opacity)
+          }
+        } else {
+          // Solid bar / heatmap cell / selection fill.
+          buf.fillRect(
+            rx0,
+            ry0,
+            Math.max(rx0 + 1, rx1),
+            Math.max(ry0 + 1, ry1),
+            cr.color,
+            opacity,
+          )
+        }
+      }
+    | TuiPolyline(points, color, closed, _, _) ->
+      n = points.size();
+      if (n < 2) return void;
+      segCount = if (closed) n else n - 1;
+      for (i in Range(0, segCount)) {
+        p0 = points[i];
+        p1 = points[(i + 1) % n];
+        buf.drawBrailleLine(
+          ox + p0.dx,
+          oy + p0.dy,
+          ox + p1.dx,
+          oy + p1.dy,
+          color,
+          opacity,
+        )
+      }
+    | TuiArea(topPoints, bottomPoints, color, _, _) ->
+      n = Math.min(topPoints.size(), bottomPoints.size());
+      if (n < 2) return void;
+      // Subtle Braille vertical stipple between top curve and baseline.
+      for (i in Range(0, n - 1)) {
+        t0 = topPoints[i];
+        t1 = topPoints[i + 1];
+        b0 = bottomPoints[i];
+        b1 = bottomPoints[i + 1];
+        sx0 = Math.round((ox + t0.dx) * 2.0).toInt();
+        sx1 = Math.round((ox + t1.dx) * 2.0).toInt();
+        span = Math.max(1, sx1 - sx0);
+        for (sx in Range(Math.min(sx0, sx1), Math.max(sx0, sx1) + 1)) {
+          u = Math.clamp((sx - sx0).toFloat() / span.toFloat(), 0.0, 1.0);
+          topY = Math.round((oy + t0.dy + (t1.dy - t0.dy) * u) * 4.0).toInt();
+          botY = Math.round((oy + b0.dy + (b1.dy - b0.dy) * u) * 4.0).toInt();
+          yLo = Math.min(topY, botY);
+          yHi = Math.max(topY, botY);
+          y = yLo;
+          while (y <= yHi) {
+            if ((sx + y) % 2 == 0) {
+              buf.setBrailleDot(sx, y, color, opacity * 0.65)
+            };
+            !y = y + 1
+          }
+        }
+      }
+    | TuiArc(startAngle, sweepAngle, innerRatio, color, _, _) ->
+      if (sweepAngle <= 0.001) return void;
+      cx = ox + this.dims.width * 0.5;
+      cy = oy + this.dims.height * 0.5;
+      // Compensate for ~2:1 terminal cell aspect ratio when rasterizing circles.
+      rx = Math.max(0.5, this.dims.width * 0.48);
+      ry = Math.max(0.5, this.dims.height * 0.48);
+      rMin = Math.clamp(innerRatio, 0.0, 0.95);
+      sx0 = Math.floor(ox * 2.0).toInt();
+      sx1 = Math.ceil((ox + this.dims.width) * 2.0).toInt();
+      sy0 = Math.floor(oy * 4.0).toInt();
+      sy1 = Math.ceil((oy + this.dims.height) * 4.0).toInt();
+      twoPi = Math.PI * 2.0;
+      for (sy in Range(sy0, sy1)) {
+        for (sx in Range(sx0, sx1)) {
+          px = (sx.toFloat() + 0.5) * 0.5;
+          py = (sy.toFloat() + 0.5) * 0.25;
+          nx = (px - cx) / rx;
+          ny = (py - cy) / ry;
+          r = Math.sqrt(nx * nx + ny * ny);
+          if (r >= rMin && r <= 1.0) {
+            if (sweepAngle >= twoPi - 0.001) {
+              buf.setBrailleDot(sx, sy, color, opacity)
+            } else {
+              ang = Math.atan2(ny, nx);
+              diff = ang - startAngle;
+              while (diff < 0.0) !diff = diff + twoPi;
+              while (diff >= twoPi) !diff = diff - twoPi;
+              if (diff <= sweepAngle) {
+                buf.setBrailleDot(sx, sy, color, opacity)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+private fun paintColor(paint: Ui.Paint): .Color {
+  paint match {
+  | c @ .Color _ -> c
+  | _ -> Colors.white()
+  }
+}
+
+// `Ui.DrawableSupport` implementation for terminal rendering (`RTui`).
+class TuiDrawableSupport() extends Ui.DrawableSupport {
+  fun init(
+    _context: mutable SKStore.Context,
+    _drawables: SKStore.EHandle<Ui.KLayer, Ui.Drawables>,
+  ): void {
+    void
+  }
+
+  fun msdf(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _picture: Ui.Picture,
+    _conv: Geometry.Rect ~> Geometry.Rect,
+    _pxRange: Int,
+    _thickness: Float,
+    _paint: Ui.Paint,
+    _effects: Ui.TextEffects = Ui.TextEffects::none,
+  ): Ui.Drawable {
+    TuiNoop(offset, size)
+  }
+
+  fun ellipse(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    paint: Ui.Paint,
+  ): Ui.Drawable {
+    TuiEllipse(paintColor(paint), true, offset, size)
+  }
+
+  fun disk(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    paint: Ui.Paint,
+    _thickness: Float,
+  ): Ui.Drawable {
+    TuiEllipse(paintColor(paint), false, offset, size)
+  }
+
+  fun roundedRectangle(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    color: .Color,
+    radius: Float,
+    _smooth: Float = 2.0,
+    optBorder: ?Ui.Border = None(),
+  ): Ui.Drawable {
+    TuiRect(color, optBorder, radius > 0.0, offset, size)
+  }
+
+  fun rectangle(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    paint: Ui.Paint,
+  ): Ui.Drawable {
+    TuiRect(paintColor(paint), None(), false, offset, size)
+  }
+
+  fun diagonal(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    fromTopLeft: Bool,
+    _thickness: Float,
+    color: .Color,
+  ): Ui.Drawable {
+    pts = if (fromTopLeft) {
+      Array[Geometry.Offset::zero, Geometry.Offset(size.width, size.height)]
+    } else {
+      Array[Geometry.Offset(0.0, size.height), Geometry.Offset(size.width, 0.0)]
+    };
+    TuiPolyline(pts, color, false, offset, size)
+  }
+
+  fun triangle(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    paint: Ui.Paint,
+    side: .UiSide,
+  ): Ui.Drawable {
+    ch = side match {
+    | UiSide.Left() -> "◀"
+    | UiSide.Right() -> "▶"
+    | UiSide.Top() -> "▲"
+    | UiSide.Bottom() -> "▼"
+    };
+    TuiText(ch, paintColor(paint), CellAttrs::none, offset, size)
+  }
+
+  fun progress(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    progress: Float,
+    color1: .Color,
+    color2: .Color,
+    _thickness: Float,
+  ): Ui.Drawable {
+    TuiProgress(progress, color1, color2, offset, size)
+  }
+
+  fun loading(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    color1: .Color,
+    _color2: .Color,
+    step: Int,
+  ): Ui.Drawable {
+    TuiLoading(step, color1, offset, size)
+  }
+
+  fun image(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _picture: Ui.Picture,
+  ): Ui.Drawable {
+    TuiRect(.Color::rgbaInt(71, 85, 105, 180), None(), false, offset, size)
+  }
+
+  fun boxShadow(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _sigma: Float,
+    _paint: Ui.Paint,
+    _radius: Float = 0.0,
+    _shadowOffset: Geometry.Offset = Geometry.Offset::zero,
+    _spread: Float = 0.0,
+    _clip: Bool = false,
+  ): Ui.Drawable {
+    TuiNoop(offset, size)
+  }
+
+  fun shape(path: Shape.Path, _paint: Ui.Paint): Ui.Drawable {
+    b = path.getBounds();
+    TuiNoop(b.topLeft(), b.size())
+  }
+
+  fun batchedRects(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    rects: Array<Ui.ColoredRect>,
+  ): Ui.Drawable {
+    TuiBatchedRects(rects, offset, size)
+  }
+
+  fun polyline(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    points: Array<Geometry.Offset>,
+    color: .Color,
+    _thickness: Float = 2.0,
+    closed: Bool = false,
+  ): Ui.Drawable {
+    TuiPolyline(points, color, closed, offset, size)
+  }
+
+  fun area(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    topPoints: Array<Geometry.Offset>,
+    bottomPoints: Array<Geometry.Offset>,
+    topColor: .Color,
+    _bottomColor: .Color,
+  ): Ui.Drawable {
+    TuiArea(topPoints, bottomPoints, topColor, offset, size)
+  }
+
+  fun arc(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    startAngle: Float,
+    sweepAngle: Float,
+    innerRadiusRatio: Float,
+    color: .Color,
+    _roundedCaps: Bool = false,
+  ): Ui.Drawable {
+    TuiArc(startAngle, sweepAngle, innerRadiusRatio, color, offset, size)
+  }
+
+  fun textRun(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    text: String,
+    color: .Color,
+    bold: Bool = false,
+    italic: Bool = false,
+    underline: Bool = false,
+    strikethrough: Bool = false,
+  ): ?Ui.Drawable {
+    attrs = CellAttrs::make{
+      isBold => bold,
+      isItalic => italic,
+      isUnderline => underline,
+      isStrikethrough => strikethrough,
+    };
+    Some(TuiText(text, color, attrs, offset, size))
+  }
+}
+
+// Renders a committed `RUi.Pipeline` into `buf` using depth-sorted `visibleSlots`,
+// honoring per-element clip bounds, compositor `opacity`, and 2D translation.
+fun renderPipelineToBuffer(
+  context: readonly SKStore.Context,
+  pipeline: RUi.Pipeline,
+  buf: mutable CellBuffer,
+): void {
+  buf.clear();
+  slots = pipeline.visibleSlots(context);
+  for (slot in slots) {
+    pipeline.paintHdl.unsafeMaybeGet(context, slot.id).each(ep -> {
+      if (ep.drawables.isEmpty()) return void;
+      slot.optClip match {
+      | Some(clip) ->
+        r = clip.rect;
+        buf.setClip(
+          CellClip(
+            Math.floor(r.left).toInt(),
+            Math.floor(r.top).toInt(),
+            Math.ceil(r.right).toInt(),
+            Math.ceil(r.bottom).toInt(),
+          ),
+        )
+      | None() -> buf.clearClip()
+      };
+      // Apply accumulated 2D transform origin translation if present.
+      origin = if (slot.transform.isIdentity()) {
+        slot.offset
+      } else {
+        slot.transform.mapPoint(slot.offset)
+      };
+      for (d in ep.drawables) {
+        d match {
+        | td @ TuiDrawable _ -> td.rasterize(buf, origin, slot.opacity)
+        | _ -> void
+        }
+      }
+    })
+  };
+  buf.clearClip()
+}
+
+module end;

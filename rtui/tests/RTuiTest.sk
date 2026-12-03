@@ -1,0 +1,196 @@
+module alias T = SKTest;
+
+module RTuiTest;
+
+@test
+fun cellBufferClippingBrailleAndMinimalAnsiDiff(): void {
+  buf = RTui.CellBuffer::create(20, 6);
+  buf.drawBox(
+    0,
+    0,
+    20,
+    6,
+    .Color::rgbaInt(148, 163, 184),
+    1.0,
+    RTui.RoundedBox(),
+  );
+  buf.setClip(RTui.CellClip(1, 1, 19, 5));
+  buf.drawText(2, 1, "Hello RTui Terminal!", Colors.white());
+  buf.drawBrailleLine(2.0, 3.0, 16.0, 4.0, .Color::rgbaInt(96, 165, 250));
+  buf.clearClip();
+
+  // Corners use rounded box-drawing glyphs; text clipped at right border col 19.
+  T.expectEq(buf.get(0, 0).ch, '╭');
+  T.expectEq(buf.get(19, 0).ch, '╮');
+  T.expectEq(buf.get(0, 5).ch, '╰');
+  T.expectEq(buf.get(19, 5).ch, '╯');
+  T.expectEq(buf.get(2, 1).ch, 'H');
+  // Right border must remain intact thanks to clip!
+  T.expectEq(buf.get(19, 1).ch, '│');
+
+  // Braille line drew Unicode Braille codepoints (U+2800..U+28FF) on row 3.
+  hasBraille = false;
+  for (x in Range(2, 17)) {
+    code = buf.get(x, 3).ch.code();
+    if (code >= 0x2801 && code <= 0x28ff) !hasBraille = true
+  };
+  T.expectTrue(hasBraille, "expected Braille dots on row 3");
+
+  // Minimal ANSI diff: identical buffer emits empty string ""; 1-cell change emits tiny diff.
+  prev = RTui.CellBuffer::create(20, 6);
+  prev.copyFrom(buf);
+  T.expectEq(RTui.encodeAnsiDiff(Some(prev), buf), "");
+
+  buf.drawText(2, 2, "X", Colors.red());
+  diff = RTui.encodeAnsiDiff(Some(prev), buf);
+  T.expectTrue(diff.startsWith("\x1b[?2026h"));
+  T.expectTrue(diff.endsWith("\x1b[?2026l"));
+  T.expectTrue(diff.contains("X"));
+  T.expectTrue(
+    diff.length() < 80,
+    `expected tiny diff, got len=${diff.length()}`,
+  )
+}
+
+@test
+fun tuiCellFontMetricsAndWcwidthWrapping(): void {
+  T.expectEq(RUi.charCellWidth('A'), 1);
+  T.expectEq(RUi.charCellWidth('╭'), 1);
+  T.expectEq(RUi.charCellWidth(Char::fromCode(0x4e2d)), 2); // CJK '中'
+  T.expectEq(RUi.charCellWidth(Char::fromCode(0x0301)), 0); // combining acute
+
+  context = SKStore.Context::create{}.mclone();
+  fonts = RUi.FontStore::create(context, "rtui-font-test");
+  shaped = RUi.shapeText(
+    context,
+    fonts,
+    "Hello world from RTui",
+    RTui.tuiFont,
+    RUi.TextLayoutStyle{wrapping => RUi.TextWordWrap()},
+    12.0,
+  );
+  T.expectEq(shaped.lineHeight, 1.0);
+  T.expectTrue(shaped.lines.size() >= 2);
+  T.expectEq(shaped.lines[0].text, "Hello world")
+}
+
+@test
+fun decodeTermEventJsonKeysMouseWheelAndPaste(): void {
+  // Ctrl+C -> TermQuit.
+  RTui.decodeTermEventJson(
+    `{"t":"key","k":"c","s":false,"c":true,"a":false}`,
+    10,
+  ) match {
+  | RTui.TermQuit() -> void
+  | _ -> T.fail("expected TermQuit for Ctrl+C")
+  };
+
+  // Resize event.
+  RTui.decodeTermEventJson(`{"t":"resize","w":120,"h":40}`, 20) match {
+  | RTui.TermResize(120, 40) -> void
+  | _ -> T.fail("expected TermResize(120, 40)")
+  };
+
+  // SGR mouse wheel up (btn=64 -> deltaY=-3.0).
+  RTui.decodeTermEventJson(
+    `{"t":"mouse","b":64,"x":15,"y":8,"d":true}`,
+    30,
+  ) match {
+  | RTui.TermEvent(RUi.PointerWheel{position, deltaY}) ->
+    T.expectEq(position.dx, 15.0);
+    T.expectEq(position.dy, 8.0);
+    T.expectTrue(deltaY < 0.0)
+  | _ -> T.fail("expected PointerWheel")
+  };
+
+  // Bracketed paste -> PasteEvent.
+  RTui.decodeTermEventJson(`{"t":"paste","v":"line1\\nline2"}`, 40) match {
+  | RTui.TermEvent(RUi.PasteEvent{content}) ->
+    T.expectEq(content.getPlain(), Some("line1\nline2"))
+  | _ -> T.fail("expected PasteEvent")
+  }
+}
+
+@test
+fun fullRuiControlsAndBrailleDashboardRenderToCellBuffer(): void {
+  // 1. Render Controls pipeline and click "+1 Increment" button via mouse coordinates!
+  ctx1 = SKStore.Context::create{}.mclone();
+  ctrlPipe = RTui.buildControlsTuiPipeline(ctx1, 80, 24);
+  ctx1.update();
+  buf1 = RTui.CellBuffer::create(80, 24);
+  RTui.renderPipelineToBuffer(ctx1, ctrlPipe, buf1);
+  txt1 = buf1.toPlainText();
+  T.expectTrue(txt1.contains("RTui Controls Demo"));
+  T.expectTrue(txt1.contains("+1 Increment"));
+  T.expectTrue(txt1.contains("[x] Enable Metrics"));
+  T.expectTrue(txt1.contains("Hello RTui!"));
+  T.expectTrue(txt1.contains("Clicks: 0"));
+
+  // Locate "+1 Increment" button geometry and click it!
+  incId = RUi.ElementId::root.child(RUi.NamedKey("pad"))
+    .child(RUi.NamedKey("col"))
+    .child(RUi.NamedKey("card"))
+    .child(RUi.NamedKey("inner"))
+    .child(RUi.NamedKey("btn-row"))
+    .child(RUi.NamedKey("inc"));
+  incCenter = ctrlPipe.geometryHdl.unsafeGet(ctx1, incId).rect().center();
+  _ = ctrlPipe.dispatch(
+    ctx1,
+    RUi.PointerDown{position => incCenter, timeMs => 100},
+  );
+  _ = ctrlPipe.dispatch(
+    ctx1,
+    RUi.PointerUp{position => incCenter, timeMs => 110},
+  );
+  RTui.renderPipelineToBuffer(ctx1, ctrlPipe, buf1);
+  T.expectTrue(buf1.toPlainText().contains("Clicks: 1"));
+
+  // Focus the 30-col Input and type past its width -> scrolls horizontally showing tail + `‹`!
+  inpId = RUi.ElementId::root.child(RUi.NamedKey("pad"))
+    .child(RUi.NamedKey("col"))
+    .child(RUi.NamedKey("card"))
+    .child(RUi.NamedKey("inner"))
+    .child(RUi.NamedKey("inp-row"))
+    .child(RUi.NamedKey("inp-box"))
+    .child(RUi.NamedKey("inp"));
+  ctrlPipe.setFocus(ctx1, Some(inpId));
+  ctx1.update();
+  _ = ctrlPipe.dispatch(
+    ctx1,
+    RUi.TextInput{
+      text => " 0123456789abcdefghijklmnopqrstuvwxyz_TAIL",
+      timeMs => 120,
+    },
+  );
+  RTui.renderPipelineToBuffer(ctx1, ctrlPipe, buf1);
+  scrolledTxt = buf1.toPlainText();
+  T.expectTrue(scrolledTxt.contains("_TAIL"));
+  T.expectTrue(scrolledTxt.contains("‹"));
+
+  // 2. Render full Braille RUiCharts Dashboard to 100x30 terminal buffer!
+  ctx2 = SKStore.Context::create{}.mclone();
+  dashPipe = RTui.buildDashboardTuiPipeline(ctx2, 100, 30);
+  ctx2.update();
+  buf2 = RTui.CellBuffer::create(100, 30);
+  RTui.renderPipelineToBuffer(ctx2, dashPipe, buf2);
+  txt2 = buf2.toPlainText();
+  T.expectTrue(txt2.contains("RTui Braille Dashboard"));
+  T.expectTrue(txt2.contains("Traffic (Req/s)"));
+  T.expectTrue(txt2.contains("Regions (Batched Bars)"));
+  T.expectTrue(txt2.contains("SLA"));
+
+  // Verify real Braille sub-pixel chart points were rasterized into the buffer!
+  brailleCells = 0;
+  for (y in Range(0, buf2.rows)) {
+    for (x in Range(0, buf2.cols)) {
+      code = buf2.get(x, y).ch.code();
+      if (code >= 0x2801 && code <= 0x28ff) !brailleCells = brailleCells + 1
+    }
+  };
+  T.expectTrue(
+    brailleCells > 40,
+    `expected rich Braille chart rendering, got ${brailleCells} cells`,
+  )
+}
+
+module end;

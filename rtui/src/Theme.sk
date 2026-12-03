@@ -1,0 +1,596 @@
+module RTui;
+
+// ============================================================================
+// Cell-Metric Terminal Theme & Native TUI Skins (`Theme.sk`)
+//
+// Uses `1.0 = 1 terminal column x 1 terminal row` so every `RUi` layout
+// container (`Flex`, `Grid`, `Wrap`, `Stack`, `Split`, `Scroll`, `LazyList`)
+// works natively in terminal cells with crisp Unicode controls:
+//   Button  -> `[ Label ]` (highlighted/bold on hover/focus/press)
+//   Toggle  -> `[x] Label` / `[ ] Label` / `(●) Label` / `[━●]`
+//   Slider  -> `━━━━●──────`
+//   Input   -> `Label: [text|    ]` (with inverted caret & focus accent)
+//   Split   -> `│` / `─` divider
+// ============================================================================
+
+const tuiFont: RUi.FontSpec = RUi.FontSpec{family => "tui", size => 1.0};
+const tuiBoldFont: RUi.FontSpec = RUi.FontSpec{
+  family => "tui-bold",
+  size => 1.0,
+};
+const tuiItalicFont: RUi.FontSpec = RUi.FontSpec{
+  family => "tui-italic",
+  size => 1.0,
+};
+
+// Default dark Slate terminal theme with cell-metric tokens & TUI skins.
+fun darkTheme(): RUi.Theme {
+  RUi.Theme::default()
+    .withColor(RUi.ThemeTokens::surfaceColor, .Color::rgbaInt(30, 41, 59))
+    .withColor(RUi.ThemeTokens::textColor, .Color::rgbaInt(226, 232, 240))
+    .withColor(RUi.ThemeTokens::mutedTextColor, .Color::rgbaInt(148, 163, 184))
+    .withColor(RUi.ThemeTokens::accentColor, .Color::rgbaInt(96, 165, 250))
+    .withColor(RUi.ThemeTokens::onAccentColor, .Color::rgbaInt(15, 23, 42))
+    .withColor(RUi.ThemeTokens::borderColor, .Color::rgbaInt(71, 85, 105))
+    .withColor(RUi.ThemeTokens::focusRingColor, .Color::rgbaInt(56, 189, 248))
+    .withColor(RUi.ThemeTokens::hoverOverlayColor, .Color::rgbaInt(51, 65, 85))
+    .withColor(
+      RUi.ThemeTokens::pressedOverlayColor,
+      .Color::rgbaInt(96, 165, 250, 120),
+    )
+    .withFont(RUi.ThemeTokens::bodyFont, tuiFont)
+    .withFont(RUi.ThemeTokens::labelFont, tuiFont)
+    .withFont(RUi.ThemeTokens::actionFont, tuiBoldFont)
+    .withFont(RUi.ThemeTokens::monospaceFont, tuiFont)
+    .withFloat(RUi.ThemeTokens::iconSize, 1.0)
+    .withFloat(RUi.ThemeTokens::labelGap, 1.0)
+    .withFloat(RUi.ThemeTokens::buttonMinWidth, 6.0)
+    .withFloat(RUi.ThemeTokens::buttonMinHeight, 1.0)
+    .withFloat(RUi.ThemeTokens::toggleBoxSize, 3.0)
+    .withFloat(RUi.ThemeTokens::trackThickness, 1.0)
+    .withFloat(RUi.ThemeTokens::splitThickness, 1.0)
+    .withFloat(RUi.ThemeTokens::scrollbarThickness, 1.0)
+    .withInsets(
+      RUi.ThemeTokens::buttonPadding,
+      Geometry.Insets::fromLTRB(1.0, 0.0, 1.0, 0.0),
+    )
+    .withSkin("button", TuiButtonSkin())
+    .withSkin("toggle", TuiToggleSkin())
+    .withSkin("slider", TuiSliderSkin())
+    .withSkin("input", TuiInputSkin())
+    .withSkin("split", TuiSplitSkin())
+    .withSkin("indicator", TuiIndicatorSkin())
+}
+
+// Crisp light terminal theme with cell-metric tokens & TUI skins.
+fun lightTheme(): RUi.Theme {
+  darkTheme()
+    .withColor(RUi.ThemeTokens::surfaceColor, .Color::rgbaInt(241, 245, 249))
+    .withColor(RUi.ThemeTokens::textColor, .Color::rgbaInt(15, 23, 42))
+    .withColor(RUi.ThemeTokens::mutedTextColor, .Color::rgbaInt(100, 116, 139))
+    .withColor(RUi.ThemeTokens::accentColor, .Color::rgbaInt(37, 99, 235))
+    .withColor(RUi.ThemeTokens::onAccentColor, .Color::rgbaInt(255, 255, 255))
+    .withColor(RUi.ThemeTokens::borderColor, .Color::rgbaInt(148, 163, 184))
+    .withColor(RUi.ThemeTokens::focusRingColor, .Color::rgbaInt(2, 132, 199))
+    .withColor(
+      RUi.ThemeTokens::hoverOverlayColor,
+      .Color::rgbaInt(226, 232, 240),
+    )
+    .withColor(
+      RUi.ThemeTokens::pressedOverlayColor,
+      .Color::rgbaInt(37, 99, 235, 90),
+    )
+}
+
+// Terminal chart theme tuned for 1-row cell margins & Braille readability.
+const tuiChartMargins: RUiCharts.ChartMargins = RUiCharts.ChartMargins{
+  left => 6.0,
+  top => 1.0,
+  right => 1.0,
+  bottom => 2.0,
+};
+
+fun tuiChartTheme(dark: Bool = true): RUiCharts.ChartTheme {
+  baseTh = if (dark) RUiCharts.ChartTheme::dark else {
+    RUiCharts.ChartTheme::light
+  };
+  baseTh with {labelFont => tuiFont, valueFont => tuiBoldFont}
+}
+
+// ---- Terminal Skins ----
+
+class TuiButtonSkin() extends RUi.Skin {
+  fun resolveStyle(
+    context: mutable SKStore.Context,
+    node: RUi.Node,
+    theme: RUi.Theme,
+  ): RUi.ResolvedStyle {
+    btn = node as RUi.Button _;
+    kind = btn.kind.get(context);
+    isPrimary = kind is RUi.PrimaryButton _ || kind is RUi.AccentButton _;
+    bg = if (isPrimary) {
+      theme.color(RUi.ThemeTokens::accentColor)
+    } else {
+      theme.color(RUi.ThemeTokens::surfaceColor)
+    };
+    fg = if (isPrimary) {
+      theme.color(RUi.ThemeTokens::onAccentColor)
+    } else {
+      theme.color(RUi.ThemeTokens::textColor)
+    };
+    RUi.ResolvedStyle{
+      color => fg,
+      background => Some(bg),
+      font => Some(tuiBoldFont),
+      padding => Geometry.Insets::fromLTRB(2.0, 0.0, 2.0, 0.0),
+      minSize => Geometry.Size(6.0, 1.0),
+    }
+  }
+
+  fun paint(
+    pctx: mutable RUi.PaintContext,
+    node: RUi.Node,
+    style: RUi.ResolvedStyle,
+    _state: RUi.ElementState,
+    interaction: RUi.InteractionState,
+    theme: RUi.Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    btn = node as RUi.Button _;
+    txt = btn.text.get(pctx.context);
+    bg = if (interaction.disabled) {
+      theme.color(RUi.ThemeTokens::surfaceColor)
+    } else if (interaction.pressed) {
+      theme.color(RUi.ThemeTokens::focusRingColor)
+    } else if (interaction.hovered || interaction.focused) {
+      theme.color(RUi.ThemeTokens::accentColor)
+    } else {
+      style.background.default(theme.color(RUi.ThemeTokens::surfaceColor))
+    };
+    fg = if (interaction.disabled) {
+      theme.color(RUi.ThemeTokens::mutedTextColor)
+    } else if (
+      interaction.hovered ||
+      interaction.focused ||
+      interaction.pressed
+    ) {
+      theme.color(RUi.ThemeTokens::onAccentColor)
+    } else {
+      style.color
+    };
+    label = if (interaction.focused) `[ ${txt} ]` else ` ${txt} `;
+    attrs = CellAttrs::make{isBold => true, isUnderline => interaction.focused};
+    out = mutable Vector<Ui.Drawable>[
+      pctx.support.rectangle(Geometry.Offset::zero, size, bg),
+    ];
+    y = Math.floor(Math.max(0.0, (size.height - 1.0) * 0.5));
+    x = Math.floor(
+      Math.max(0.0, (size.width - label.length().toFloat()) * 0.5),
+    );
+    out.push(
+      TuiText(
+        label,
+        fg,
+        attrs,
+        Geometry.Offset(x, y),
+        Geometry.Size(size.width, 1.0),
+      ),
+    );
+    out.toArray()
+  }
+}
+
+class TuiToggleSkin() extends RUi.Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: RUi.Node,
+    theme: RUi.Theme,
+  ): RUi.ResolvedStyle {
+    RUi.ResolvedStyle{
+      color => theme.color(RUi.ThemeTokens::textColor),
+      font => Some(tuiFont),
+      padding => Geometry.Insets::zero(),
+      minSize => Geometry.Size(4.0, 1.0),
+    }
+  }
+
+  fun paint(
+    pctx: mutable RUi.PaintContext,
+    node: RUi.Node,
+    style: RUi.ResolvedStyle,
+    state: RUi.ElementState,
+    interaction: RUi.InteractionState,
+    theme: RUi.Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    tgl = node as RUi.Toggle _;
+    checked = if (tgl.checkedProp.isSome()) {
+      tgl.checked.get(pctx.context)
+    } else {
+      state match {
+      | RUi.ToggleState(_, c, _) -> c
+      | _ -> tgl.checked.get(pctx.context)
+      }
+    };
+    indet = if (tgl.indeterminateProp.isSome()) {
+      tgl.indeterminate.get(pctx.context)
+    } else {
+      state match {
+      | RUi.ToggleState(_, _, ind) -> ind
+      | _ -> tgl.indeterminate.get(pctx.context)
+      }
+    };
+    glyph = tgl.kind.get(pctx.context) match {
+    | RUi.CheckboxToggle() ->
+      if (indet) "[-]" else if (checked) "[x]" else "[ ]"
+    | RUi.RadioToggle() -> if (checked) "(●)" else "( )"
+    | RUi.SwitchToggle() -> if (checked) "[━●]" else "[●─]"
+    };
+    lbl = tgl.label.get(pctx.context);
+    accent = if (checked || indet) {
+      theme.color(RUi.ThemeTokens::accentColor)
+    } else {
+      theme.color(RUi.ThemeTokens::mutedTextColor)
+    };
+    fg = if (interaction.disabled) {
+      theme.color(RUi.ThemeTokens::mutedTextColor)
+    } else if (interaction.focused || interaction.hovered) {
+      theme.color(RUi.ThemeTokens::focusRingColor)
+    } else {
+      style.color
+    };
+    out = mutable Vector<Ui.Drawable>[
+      TuiText(
+        glyph,
+        accent,
+        CellAttrs::make{isBold => checked || interaction.focused},
+        Geometry.Offset::zero,
+        Geometry.Size(4.0, 1.0),
+      ),
+    ];
+    if (!lbl.isEmpty()) {
+      out.push(
+        TuiText(
+          ` ${lbl}`,
+          fg,
+          CellAttrs::make{isUnderline => interaction.focused},
+          Geometry.Offset(glyph.length().toFloat(), 0.0),
+          Geometry.Size(Math.max(1.0, size.width - 4.0), 1.0),
+        ),
+      )
+    };
+    out.toArray()
+  }
+}
+
+class TuiSliderSkin() extends RUi.Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: RUi.Node,
+    theme: RUi.Theme,
+  ): RUi.ResolvedStyle {
+    RUi.ResolvedStyle{
+      color => theme.color(RUi.ThemeTokens::accentColor),
+      font => Some(tuiFont),
+      minSize => Geometry.Size(12.0, 1.0),
+    }
+  }
+
+  fun paint(
+    pctx: mutable RUi.PaintContext,
+    node: RUi.Node,
+    style: RUi.ResolvedStyle,
+    state: RUi.ElementState,
+    interaction: RUi.InteractionState,
+    theme: RUi.Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    sld = node as RUi.Slider _;
+    lo = sld.min.get(pctx.context);
+    hi = Math.max(lo + 1e-6, sld.max.get(pctx.context));
+    v = if (sld.valueProp.isSome()) {
+      sld.value.get(pctx.context)
+    } else {
+      state match {
+      | RUi.SliderState(_, sv, _, _, _) -> sv
+      | _ -> sld.value.get(pctx.context)
+      }
+    };
+    t = Math.clamp((v - lo) / (hi - lo), 0.0, 1.0);
+    w = Math.max(3, Math.floor(size.width).toInt());
+    thumbIdx = Math.clamp(Math.round(t * (w - 1).toFloat()).toInt(), 0, w - 1);
+    accent = if (interaction.focused || interaction.hovered) {
+      theme.color(RUi.ThemeTokens::focusRingColor)
+    } else {
+      style.color
+    };
+    muted = theme.color(RUi.ThemeTokens::borderColor);
+    out = mutable Vector<Ui.Drawable>[];
+    if (thumbIdx > 0) {
+      out.push(
+        TuiText(
+          String::fromChars(Array::fill(thumbIdx, '━')),
+          accent,
+          CellAttrs::none,
+          Geometry.Offset::zero,
+          Geometry.Size(thumbIdx.toFloat(), 1.0),
+        ),
+      )
+    };
+    out.push(
+      TuiText(
+        "●",
+        accent,
+        CellAttrs::make{isBold => true},
+        Geometry.Offset(thumbIdx.toFloat(), 0.0),
+        Geometry.Size(1.0, 1.0),
+      ),
+    );
+    rem = w - 1 - thumbIdx;
+    if (rem > 0) {
+      out.push(
+        TuiText(
+          String::fromChars(Array::fill(rem, '─')),
+          muted,
+          CellAttrs::none,
+          Geometry.Offset((thumbIdx + 1).toFloat(), 0.0),
+          Geometry.Size(rem.toFloat(), 1.0),
+        ),
+      )
+    };
+    out.toArray()
+  }
+}
+
+class TuiInputSkin() extends RUi.Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: RUi.Node,
+    theme: RUi.Theme,
+  ): RUi.ResolvedStyle {
+    RUi.ResolvedStyle{
+      color => theme.color(RUi.ThemeTokens::textColor),
+      background => Some(theme.color(RUi.ThemeTokens::surfaceColor)),
+      font => Some(tuiFont),
+      padding => Geometry.Insets::fromLTRB(1.0, 0.0, 1.0, 0.0),
+      minSize => Geometry.Size(16.0, 1.0),
+    }
+  }
+
+  fun paint(
+    pctx: mutable RUi.PaintContext,
+    node: RUi.Node,
+    style: RUi.ResolvedStyle,
+    state: RUi.ElementState,
+    interaction: RUi.InteractionState,
+    theme: RUi.Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    inp = node as RUi.Input _;
+    rawText = if (inp.textProp.isSome()) {
+      inp.text.get(pctx.context)
+    } else {
+      state match {
+      | RUi.InputState(t, _, _, _, _, _, _, _, _, _, _, _) -> t
+      | _ -> inp.text.get(pctx.context)
+      }
+    };
+    (caret, anchor, scrollChars, caretVis) = state match {
+    | RUi.InputState(_, c, a, sc, _, vis, _, _, _, _, _, _) -> (c, a, sc, vis)
+    | _ -> (rawText.length(), rawText.length(), 0, true)
+    };
+    placeholder = inp.placeholder.get(pctx.context);
+    bg = style.background.default(theme.color(RUi.ThemeTokens::surfaceColor));
+    borderCol = if (interaction.focused) {
+      theme.color(RUi.ThemeTokens::focusRingColor)
+    } else {
+      theme.color(RUi.ThemeTokens::borderColor)
+    };
+    w = Math.max(4, Math.floor(size.width).toInt());
+    innerW = Math.max(1, w - 2);
+    isEmpty = rawText.isEmpty();
+    disp = if (isEmpty) placeholder else rawText;
+    fg = if (isEmpty) {
+      theme.color(RUi.ThemeTokens::mutedTextColor)
+    } else {
+      style.color
+    };
+
+    chars = disp.chars().collect(Array);
+    nChars = chars.size();
+    // Compute horizontal scroll window `[winStart, winEnd)` keeping `caret`
+    // visible whenever the input is focused and text overflows `innerW`.
+    winStart = if (isEmpty) {
+      0
+    } else {
+      maxStart = Math.max(0, nChars - innerW + 1);
+      s = Math.clamp(scrollChars, 0, maxStart);
+      if (interaction.focused) {
+        c = Math.clamp(caret, 0, nChars);
+        if (c < s) !s = c;
+        if (c >= s + innerW) !s = c - innerW + 1
+      };
+      Math.clamp(s, 0, Math.max(0, nChars))
+    };
+    winEnd = Math.min(nChars, winStart + innerW);
+    hasLeftOverflow = !isEmpty && winStart > 0;
+    hasRightOverflow = !isEmpty && winEnd < nChars;
+    leftBracket = if (hasLeftOverflow) "‹" else "[";
+    rightBracket = if (hasRightOverflow) "›" else "]";
+
+    out = mutable Vector<Ui.Drawable>[
+      pctx.support.rectangle(Geometry.Offset::zero, size, bg),
+      TuiText(
+        leftBracket,
+        borderCol,
+        CellAttrs::make{isBold => interaction.focused || hasLeftOverflow},
+        Geometry.Offset::zero,
+        Geometry.Size(1.0, 1.0),
+      ),
+      TuiText(
+        rightBracket,
+        borderCol,
+        CellAttrs::make{isBold => interaction.focused || hasRightOverflow},
+        Geometry.Offset((w - 1).toFloat(), 0.0),
+        Geometry.Size(1.0, 1.0),
+      ),
+    ];
+    visSlice = if (winStart < winEnd) {
+      chars.slice(winStart, winEnd)
+    } else {
+      Array[]
+    };
+    if (!visSlice.isEmpty()) {
+      out.push(
+        TuiText(
+          String::fromChars(visSlice),
+          fg,
+          CellAttrs::none,
+          Geometry.Offset(1.0, 0.0),
+          Geometry.Size(innerW.toFloat(), 1.0),
+        ),
+      )
+    };
+    // Highlight active selection range inside the visible window.
+    if (interaction.focused && !isEmpty && caret != anchor) {
+      selLo = Math.max(winStart, Math.min(caret, anchor));
+      selHi = Math.min(winEnd, Math.max(caret, anchor));
+      if (selLo < selHi) {
+        selTxt = String::fromChars(chars.slice(selLo, selHi));
+        out.push(
+          TuiText(
+            selTxt,
+            theme.color(RUi.ThemeTokens::accentColor),
+            CellAttrs::make{isReverse => true},
+            Geometry.Offset((1 + selLo - winStart).toFloat(), 0.0),
+            Geometry.Size((selHi - selLo).toFloat(), 1.0),
+          ),
+        )
+      }
+    };
+    if (interaction.focused && caretVis) {
+      c = Math.clamp(caret, 0, nChars);
+      cx = Math.clamp(c - winStart, 0, innerW - 1);
+      chAt = if (!isEmpty && c < nChars) chars[c].toString() else " ";
+      out.push(
+        TuiText(
+          chAt,
+          theme.color(RUi.ThemeTokens::focusRingColor),
+          CellAttrs::make{isReverse => true},
+          Geometry.Offset((1 + cx).toFloat(), 0.0),
+          Geometry.Size(1.0, 1.0),
+        ),
+      )
+    };
+    out.toArray()
+  }
+}
+
+class TuiSplitSkin() extends RUi.Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: RUi.Node,
+    theme: RUi.Theme,
+  ): RUi.ResolvedStyle {
+    RUi.ResolvedStyle{color => theme.color(RUi.ThemeTokens::borderColor)}
+  }
+
+  fun paint(
+    pctx: mutable RUi.PaintContext,
+    node: RUi.Node,
+    style: RUi.ResolvedStyle,
+    _state: RUi.ElementState,
+    interaction: RUi.InteractionState,
+    theme: RUi.Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    spl = node as RUi.Split _;
+    col = if (interaction.hovered || interaction.pressed) {
+      theme.color(RUi.ThemeTokens::focusRingColor)
+    } else {
+      style.color
+    };
+    sep = spl.separation.get(pctx.context);
+    axis = spl.axis.get(pctx.context);
+    axis match {
+    | Ui.HorizontalAxis() ->
+      x = sep.toOffset(size.width);
+      Array[
+        pctx.support.batchedRects(
+          Geometry.Offset::zero,
+          size,
+          Array[
+            Ui.ColoredRect(
+              Geometry.Rect::fromLTWH(x, 0.0, 1.0, size.height),
+              col,
+            ),
+          ],
+        ),
+      ]
+    | Ui.VerticalAxis() ->
+      y = sep.toOffset(size.height);
+      Array[
+        pctx.support.batchedRects(
+          Geometry.Offset::zero,
+          size,
+          Array[
+            Ui.ColoredRect(
+              Geometry.Rect::fromLTWH(0.0, y, size.width, 1.0),
+              col,
+            ),
+          ],
+        ),
+      ]
+    }
+  }
+}
+
+class TuiIndicatorSkin() extends RUi.Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: RUi.Node,
+    theme: RUi.Theme,
+  ): RUi.ResolvedStyle {
+    RUi.ResolvedStyle{
+      color => theme.color(RUi.ThemeTokens::accentColor),
+      minSize => Geometry.Size(10.0, 1.0),
+    }
+  }
+
+  fun paint(
+    pctx: mutable RUi.PaintContext,
+    node: RUi.Node,
+    style: RUi.ResolvedStyle,
+    _state: RUi.ElementState,
+    _interaction: RUi.InteractionState,
+    theme: RUi.Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    ind = node as RUi.Indicator _;
+    ind.progress.get(pctx.context) match {
+    | Some(pct) ->
+      Array[
+        pctx.support.progress(
+          Geometry.Offset::zero,
+          size,
+          Math.clamp(pct / 100.0, 0.0, 1.0),
+          style.color,
+          theme.color(RUi.ThemeTokens::borderColor),
+          1.0,
+        ),
+      ]
+    | None() ->
+      Array[
+        pctx.support.loading(
+          Geometry.Offset::zero,
+          size,
+          style.color,
+          theme.color(RUi.ThemeTokens::borderColor),
+          ind.step.get(pctx.context),
+        ),
+      ]
+    }
+  }
+}
+
+module end;

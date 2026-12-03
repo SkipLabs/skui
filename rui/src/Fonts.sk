@@ -285,14 +285,24 @@ class FontStore private (
   ): Geometry.Size {
     this.face(context, spec) match {
     | None() ->
-      // Fallback when no font is registered (e.g. headless layout tests).
       lines = text.split("\n");
-      maxLen = lines.foldl((m, l) -> Math.max(m, l.length()), 0);
-      lineH = spec.size * lineHeightFactor;
-      Geometry.Size(
-        maxLen.toFloat() * spec.size * 0.6,
-        Math.max(1, lines.size()).toFloat() * lineH,
-      )
+      if (spec.family.startsWith("tui")) {
+        maxW = 0;
+        for (l in lines) {
+          w = 0;
+          for (c in l.chars()) !w = w + charCellWidth(c);
+          if (w > maxW) !maxW = w
+        };
+        Geometry.Size(maxW.toFloat(), Math.max(1, lines.size()).toFloat())
+      } else {
+        // Fallback when no font is registered (e.g. headless layout tests).
+        maxLen = lines.foldl((m, l) -> Math.max(m, l.length()), 0);
+        lineH = spec.size * lineHeightFactor;
+        Geometry.Size(
+          maxLen.toFloat() * spec.size * 0.6,
+          Math.max(1, lines.size()).toFloat() * lineH,
+        )
+      }
     | Some(face) ->
       lineH = Math.max(face.height(), spec.size * lineHeightFactor);
       lines = text.split("\n");
