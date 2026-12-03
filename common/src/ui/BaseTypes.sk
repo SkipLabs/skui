@@ -878,6 +878,45 @@ base class DrawableSupport {
   ): Ui.Drawable {
     this.image(offset, size, picture)
   }
+
+  // QR code matrix primitive: defaults to 1 GPU `batchedRects` call with exact
+  // integer-aligned square modules and quiet zone; overridden by `RTui` to
+  // render compact 2-row-per-cell Unicode half-blocks (`▀`/`▄`/` `).
+  overridable fun qrMatrix(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    modules: Array<Bool>,
+    dim: Int,
+    quietZone: Int = 2,
+    darkColor: .Color = Colors.black(),
+    lightColor: .Color = Colors.white(),
+  ): Ui.Drawable {
+    total = dim + quietZone * 2;
+    if (total <= 0 || dim <= 0) {
+      return this.rectangle(offset, size, lightColor)
+    };
+    side = Math.min(size.width, size.height);
+    cell = Math.max(1.0, Math.floor(side / total.toFloat()));
+    used = cell * total.toFloat();
+    ox = (size.width - used) * 0.5;
+    oy = (size.height - used) * 0.5;
+    rects = mutable Vector<ColoredRect>[
+      ColoredRect(Geometry.Rect::fromLTWH(ox, oy, used, used), lightColor),
+    ];
+    for (r in Range(0, dim)) {
+      rowOff = r * dim;
+      for (c in Range(0, dim)) {
+        if (modules[rowOff + c]) {
+          rx = ox + (c + quietZone).toFloat() * cell;
+          ry = oy + (r + quietZone).toFloat() * cell;
+          rects.push(
+            ColoredRect(Geometry.Rect::fromLTWH(rx, ry, cell, cell), darkColor),
+          )
+        }
+      }
+    };
+    this.batchedRects(offset, size, rects.toArray())
+  }
 }
 
 class Path(

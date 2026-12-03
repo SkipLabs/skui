@@ -1,0 +1,86 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+@test
+fun qrCodeReedSolomonAndIsoStructure(): void {
+  // 1. Verify Reed-Solomon remainder yields zero syndrome when appended to data!
+  data = Array[
+    0x40,
+    0xd2,
+    0x75,
+    0x47,
+    0x76,
+    0x17,
+    0x32,
+    0x06,
+    0x27,
+    0x26,
+    0x96,
+    0xc6,
+    0xc6,
+    0x96,
+    0x70,
+    0xec,
+  ];
+  div = RUi.qrRsDivisor(10);
+  ec = RUi.qrRsRemainder(data, div);
+  T.expectEq(ec.size(), 10);
+  // Appending EC bytes to data must divide evenly with remainder all zeros!
+  codeword = data.concat(ec);
+  syndrome = RUi.qrRsRemainder(codeword, div);
+  for (s in syndrome) {
+    T.expectEq(s, 0)
+  };
+
+  // 2. Encode short URL -> Version 1 (21x21) at EC L, verify finder & timing patterns.
+  q1 = RUi.encodeQrCode("Hello", RUi.QrEcL());
+  T.expectEq(q1.version, 1);
+  T.expectEq(q1.size, 21);
+  // Top-left finder 7x7 outer ring dark, inner 5x5 ring light, 3x3 center dark.
+  T.expectTrue(q1.get(0, 0));
+  T.expectTrue(q1.get(6, 0));
+  T.expectFalse(q1.get(1, 1));
+  T.expectTrue(q1.get(3, 3));
+  // Separators light.
+  T.expectFalse(q1.get(7, 0));
+  T.expectFalse(q1.get(0, 7));
+  // Dark module at (8, size - 8) = (8, 13).
+  T.expectTrue(q1.get(8, 13));
+  // Timing pattern alternates starting dark at (8, 6).
+  T.expectTrue(q1.get(8, 6));
+  T.expectFalse(q1.get(9, 6));
+  T.expectTrue(q1.get(10, 6));
+
+  // 3. Longer UTF-8 URL automatically selects higher version (V2..V10) with alignment pattern.
+  qUrl = RUi.encodeQrCode(
+    "https://github.com/skiplabsdaniel/skui",
+    RUi.QrEcM(),
+  );
+  T.expectTrue(qUrl.version >= 3 && qUrl.version <= 5);
+  T.expectEq(qUrl.size, 17 + 4 * qUrl.version);
+  // Alignment pattern center at (size - 7, size - 7) is always dark!
+  T.expectTrue(qUrl.get(qUrl.size - 7, qUrl.size - 7));
+
+  // 4. Version 7+ (version info blocks) encodes cleanly across EC levels.
+  longText = String::fromChars(Array::fill(140, 'A'));
+  q7 = RUi.encodeQrCode(longText, RUi.QrEcM());
+  T.expectTrue(q7.version >= 7);
+  T.expectEq(q7.modules.size(), q7.size * q7.size);
+
+  // 5. Reactive `RUi.qrCode` widget paints cleanly via Pipeline.
+  context = SKStore.Context::create{}.mclone();
+  urlProp = RUi.Prop::create(context, "qr-url", "https://skui.dev");
+  root = RUi.qrCode{key => Some("qr"), text => RUi.Bound(urlProp)};
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(200.0, 200.0),
+    MockSupport(),
+    "qr-test",
+  );
+  context.update();
+  T.expectTrue(!pipe.drawList(context).isEmpty())
+}
+
+module end;

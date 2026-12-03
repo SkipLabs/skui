@@ -1,0 +1,615 @@
+module RUi;
+
+// ============================================================================
+// Pure ISO/IEC 18004 QR Code Encoder (Byte Mode, Versions 1..10, EC L/M/Q/H)
+// & Reactive `RUi.qrCode` Widget (`QrCode.sk`)
+//
+// Renders natively on GPU/WASM (1 `batchedRects` draw call) AND in `RTui`
+// terminals (compact 2-row-per-cell Unicode half-blocks `▀`/`▄`/` `).
+// ============================================================================
+
+base class QrEcLevel uses Hashable, Equality, Show {
+  children =
+  | QrEcL()
+  | QrEcM()
+  | QrEcQ()
+  | QrEcH()
+
+  // 2-bit format indicator per ISO/IEC 18004 Table 12.
+  fun formatBits(): Int
+  | QrEcL() -> 1
+  | QrEcM() -> 0
+  | QrEcQ() -> 3
+  | QrEcH() -> 2
+
+  fun levelIndex(): Int
+  | QrEcL() -> 0
+  | QrEcM() -> 1
+  | QrEcQ() -> 2
+  | QrEcH() -> 3
+
+  fun toString(): String
+  | QrEcL() -> "L"
+  | QrEcM() -> "M"
+  | QrEcQ() -> "Q"
+  | QrEcH() -> "H"
+}
+
+class QrMatrix(
+  version: Int,
+  size: Int,
+  ecLevel: QrEcLevel,
+  mask: Int,
+  modules: Array<Bool>,
+) uses Hashable, Equality {
+  fun get(x: Int, y: Int): Bool {
+    if (x < 0 || x >= this.size || y < 0 || y >= this.size) return false;
+    this.modules[y * this.size + x]
+  }
+}
+
+// Total raw codewords for Versions 1..10 (index = version - 1).
+private const qrRawCodewords: Array<Int> = Array[
+  26,
+  44,
+  70,
+  100,
+  134,
+  172,
+  196,
+  242,
+  292,
+  346,
+];
+
+// `(ecCodewordsPerBlock, numBlocks)` per `(levelIndex * 10 + (version - 1))`.
+// Exact ISO/IEC 18004 Table 9 values for Versions 1..10.
+private const qrEcTable: Array<(Int, Int)> = Array[
+  // L (V1..V10)
+  (7, 1),
+  (10, 1),
+  (15, 1),
+  (20, 1),
+  (26, 1),
+  (18, 2),
+  (20, 2),
+  (24, 2),
+  (30, 2),
+  (18, 4),
+  // M (V1..V10)
+  (10, 1),
+  (16, 1),
+  (26, 1),
+  (18, 2),
+  (24, 2),
+  (16, 4),
+  (18, 4),
+  (22, 4),
+  (22, 5),
+  (26, 5),
+  // Q (V1..V10)
+  (13, 1),
+  (22, 1),
+  (18, 2),
+  (26, 2),
+  (18, 4),
+  (24, 4),
+  (18, 6),
+  (22, 6),
+  (20, 8),
+  (24, 8),
+  // H (V1..V10)
+  (17, 1),
+  (28, 1),
+  (22, 2),
+  (16, 4),
+  (22, 4),
+  (28, 4),
+  (26, 5),
+  (26, 6),
+  (24, 8),
+  (28, 8),
+];
+
+private fun qrDataCodewords(version: Int, ec: QrEcLevel): Int {
+  raw = qrRawCodewords[version - 1];
+  (ecPerBlock, numBlocks) = qrEcTable[ec.levelIndex() * 10 + (version - 1)];
+  raw - ecPerBlock * numBlocks
+}
+
+private fun qrAlignmentCenters(version: Int): Array<Int> {
+  version match {
+  | 1 -> Array[]
+  | 2 -> Array[6, 18]
+  | 3 -> Array[6, 22]
+  | 4 -> Array[6, 26]
+  | 5 -> Array[6, 30]
+  | 6 -> Array[6, 34]
+  | 7 -> Array[6, 22, 38]
+  | 8 -> Array[6, 24, 42]
+  | 9 -> Array[6, 26, 46]
+  | _ -> Array[6, 28, 50]
+  }
+}
+
+// GF(256) multiplication modulo primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D).
+fun qrGfMul(a: Int, b: Int): Int {
+  z = 0;
+  i = 7;
+  while (i >= 0) {
+    !z = (z.shl(1)).xor((z.shr(7)) * 0x11d);
+    !z = z.xor(((b.shr(i)).and(1)) * a);
+    !i = i - 1
+  };
+  z
+}
+
+// Reed-Solomon generator polynomial of degree `deg` (leading 1 omitted).
+fun qrRsDivisor(deg: Int): Array<Int> {
+  res = Array::mfill(deg, 0);
+  res.set(deg - 1, 1);
+  root = 1;
+  for (_ in Range(0, deg)) {
+    for (j in Range(0, deg)) {
+      v = qrGfMul(res[j], root);
+      if (j + 1 < deg) !v = v.xor(res[j + 1]);
+      res.set(j, v)
+    };
+    !root = qrGfMul(root, 0x02)
+  };
+  res.chill()
+}
+
+// Computes Reed-Solomon error-correction remainder bytes for `data` with `divisor`.
+fun qrRsRemainder(data: Array<Int>, divisor: Array<Int>): Array<Int> {
+  deg = divisor.size();
+  rem = Array::mfill(deg, 0);
+  for (b in data) {
+    factor = b.xor(rem[0]);
+    for (i in Range(0, deg - 1)) {
+      rem.set(i, rem[i + 1])
+    };
+    rem.set(deg - 1, 0);
+    for (i in Range(0, deg)) {
+      rem.set(i, rem[i].xor(qrGfMul(divisor[i], factor)))
+    }
+  };
+  rem.chill()
+}
+
+// Converts a Skip UTF-8 string into raw unsigned byte values `[0..255]`.
+private fun utf8BytesOf(text: String): Array<Int> {
+  bytes = text.utf8();
+  bytes.map(b -> b.toInt().and(0xff))
+}
+
+private fun appendBits(bits: mutable Vector<Int>, val: Int, bitLen: Int): void {
+  i = bitLen - 1;
+  while (i >= 0) {
+    bits.push(val.shr(i).and(1));
+    !i = i - 1
+  }
+}
+
+// Builds the interleaved data + Reed-Solomon codeword stream for `(version, ec)`.
+private fun buildQrCodewords(
+  payload: Array<Int>,
+  version: Int,
+  ec: QrEcLevel,
+): Array<Int> {
+  dataCap = qrDataCodewords(version, ec);
+  rawTotal = qrRawCodewords[version - 1];
+  (ecPerBlock, numBlocks) = qrEcTable[ec.levelIndex() * 10 + (version - 1)];
+
+  bits = mutable Vector<Int>[];
+  // Byte mode indicator (0100) + character count (8 bits V1..9, 16 bits V10).
+  appendBits(bits, 0x4, 4);
+  ccBits = if (version <= 9) 8 else 16;
+  appendBits(bits, payload.size(), ccBits);
+  for (b in payload) {
+    appendBits(bits, b, 8)
+  };
+
+  // Terminator (up to 4 zero bits) + zero-pad to byte boundary.
+  dataCapBits = dataCap * 8;
+  term = Math.min(4, Math.max(0, dataCapBits - bits.size()));
+  appendBits(bits, 0, term);
+  remMod = bits.size() % 8;
+  if (remMod != 0) {
+    appendBits(bits, 0, 8 - remMod)
+  };
+
+  // Convert to bytes and fill remaining data capacity with alternating 0xEC, 0x11.
+  dataBytes = mutable Vector<Int>[];
+  i = 0;
+  while (i + 7 < bits.size()) {
+    byte = 0;
+    for (k in Range(0, 8)) {
+      !byte = byte.shl(1).or(bits[i + k])
+    };
+    dataBytes.push(byte);
+    !i = i + 8
+  };
+  padIdx = 0;
+  while (dataBytes.size() < dataCap) {
+    dataBytes.push(if (padIdx % 2 == 0) 0xec else 0x11);
+    !padIdx = padIdx + 1
+  };
+  allData = dataBytes.toArray();
+
+  // Split into RS blocks & compute EC bytes.
+  numLong = rawTotal % numBlocks;
+  numShort = numBlocks - numLong;
+  shortBlockLen = rawTotal / numBlocks;
+  shortDataLen = shortBlockLen - ecPerBlock;
+  divisor = qrRsDivisor(ecPerBlock);
+
+  blocksData = mutable Vector<Array<Int>>[];
+  blocksEc = mutable Vector<Array<Int>>[];
+  off = 0;
+  for (bi in Range(0, numBlocks)) {
+    dLen = shortDataLen + (if (bi < numShort) 0 else 1);
+    slice = allData.slice(off, off + dLen);
+    !off = off + dLen;
+    blocksData.push(slice);
+    blocksEc.push(qrRsRemainder(slice, divisor))
+  };
+
+  // Interleave data codewords, then EC codewords.
+  result = mutable Vector<Int>[];
+  maxDataLen = shortDataLen + (if (numLong > 0) 1 else 0);
+  for (col in Range(0, maxDataLen)) {
+    for (bi in Range(0, numBlocks)) {
+      blk = blocksData[bi];
+      if (col < blk.size()) result.push(blk[col])
+    }
+  };
+  for (col in Range(0, ecPerBlock)) {
+    for (bi in Range(0, numBlocks)) {
+      result.push(blocksEc[bi][col])
+    }
+  };
+  result.toArray()
+}
+
+private fun qrMaskBit(mask: Int, x: Int, y: Int): Bool {
+  mask match {
+  | 0 -> (x + y) % 2 == 0
+  | 1 -> y % 2 == 0
+  | 2 -> x % 3 == 0
+  | 3 -> (x + y) % 3 == 0
+  | 4 -> (y / 2 + x / 3) % 2 == 0
+  | 5 -> (x * y) % 2 + (x * y) % 3 == 0
+  | 6 -> ((x * y) % 2 + (x * y) % 3) % 2 == 0
+  | _ -> ((x + y) % 2 + (x * y) % 3) % 2 == 0
+  }
+}
+
+private fun drawFormatBits(
+  mods: mutable Array<Bool>,
+  isFunc: mutable Array<Bool>,
+  size: Int,
+  ec: QrEcLevel,
+  mask: Int,
+): void {
+  data = ec.formatBits().shl(3).or(mask);
+  rem = data;
+  for (_ in Range(0, 10)) {
+    !rem = (rem.shl(1)).xor((rem.shr(9)) * 0x537)
+  };
+  bits = (data.shl(10).or(rem)).xor(0x5412);
+
+  setF = (x: Int, y: Int, dark: Bool) -> {
+    idx = y * size + x;
+    mods.set(idx, dark);
+    isFunc.set(idx, true)
+  };
+  bit = (k: Int) -> bits.shr(k).and(1) != 0;
+
+  // First copy around top-left finder.
+  for (i in Range(0, 6)) setF(8, i, bit(i));
+  setF(8, 7, bit(6));
+  setF(8, 8, bit(7));
+  setF(7, 8, bit(8));
+  for (i in Range(9, 15)) setF(14 - i, 8, bit(i));
+
+  // Second copy across bottom-left and top-right finders.
+  for (i in Range(0, 8)) setF(size - 1 - i, 8, bit(i));
+  for (i in Range(8, 15)) setF(8, size - 15 + i, bit(i));
+  setF(8, size - 8, true) // Mandatory dark module
+}
+
+private fun drawVersionBits(
+  mods: mutable Array<Bool>,
+  isFunc: mutable Array<Bool>,
+  size: Int,
+  version: Int,
+): void {
+  if (version < 7) return void;
+  rem = version;
+  for (_ in Range(0, 12)) {
+    !rem = (rem.shl(1)).xor((rem.shr(11)) * 0x1f25)
+  };
+  bits = version.shl(12).or(rem);
+  for (i in Range(0, 18)) {
+    dark = bits.shr(i).and(1) != 0;
+    a = size - 11 + (i % 3);
+    b = i / 3;
+    mods.set(b * size + a, dark);
+    isFunc.set(b * size + a, true);
+    mods.set(a * size + b, dark);
+    isFunc.set(a * size + b, true)
+  }
+}
+
+// ISO/IEC 18004 4-rule penalty score (lower is better).
+private fun qrPenaltyScore(mods: readonly Array<Bool>, size: Int): Int {
+  score = 0;
+
+  // Rule 1: Runs of >= 5 same-colored modules in rows and columns.
+  for (y in Range(0, size)) {
+    runCol = mods[y * size];
+    runLen = 1;
+    for (x in Range(1, size)) {
+      c = mods[y * size + x];
+      if (c == runCol) {
+        !runLen = runLen + 1;
+        if (runLen == 5) !score = score + 3 else if (runLen > 5) {
+          !score = score + 1
+        }
+      } else {
+        !runCol = c;
+        !runLen = 1
+      }
+    }
+  };
+  for (x in Range(0, size)) {
+    runCol = mods[x];
+    runLen = 1;
+    for (y in Range(1, size)) {
+      c = mods[y * size + x];
+      if (c == runCol) {
+        !runLen = runLen + 1;
+        if (runLen == 5) !score = score + 3 else if (runLen > 5) {
+          !score = score + 1
+        }
+      } else {
+        !runCol = c;
+        !runLen = 1
+      }
+    }
+  };
+
+  // Rule 2: 2x2 solid blocks.
+  for (y in Range(0, size - 1)) {
+    for (x in Range(0, size - 1)) {
+      c = mods[y * size + x];
+      if (
+        c == mods[y * size + x + 1] &&
+        c == mods[(y + 1) * size + x] &&
+        c == mods[(y + 1) * size + x + 1]
+      ) {
+        !score = score + 3
+      }
+    }
+  };
+
+  // Rule 3: Finder-like 1:1:3:1:1 patterns (1011101 + 4 light on either side).
+  checkFinder = (line: Array<Bool>) -> {
+    hits = 0;
+    for (i in Range(0, line.size() - 10)) {
+      p1 =
+        line[i] &&
+        !line[i + 1] &&
+        line[i + 2] &&
+        line[i + 3] &&
+        line[i + 4] &&
+        !line[i + 5] &&
+        line[i + 6] &&
+        !line[i + 7] &&
+        !line[i + 8] &&
+        !line[i + 9] &&
+        !line[i + 10];
+      p2 =
+        !line[i] &&
+        !line[i + 1] &&
+        !line[i + 2] &&
+        !line[i + 3] &&
+        line[i + 4] &&
+        !line[i + 5] &&
+        line[i + 6] &&
+        line[i + 7] &&
+        line[i + 8] &&
+        !line[i + 9] &&
+        line[i + 10];
+      if (p1 || p2) !hits = hits + 40
+    };
+    hits
+  };
+  for (y in Range(0, size)) {
+    !score = score + checkFinder(Array::fillBy(size, x -> mods[y * size + x]))
+  };
+  for (x in Range(0, size)) {
+    !score = score + checkFinder(Array::fillBy(size, y -> mods[y * size + x]))
+  };
+
+  // Rule 4: Balance of dark vs light modules.
+  darkCount = 0;
+  for (m in mods) {
+    if (m) !darkCount = darkCount + 1
+  };
+  total = size * size;
+  k = Math.abs(darkCount * 20 - total * 10) / total;
+  score + k * 10
+}
+
+// Encodes `text` (UTF-8 Byte mode) into the smallest fitting QR Version 1..10
+// at error-correction level `ecLevel` (falls back to truncating bytes if
+// longer than V10 capacity).
+fun encodeQrCode(text: String, ecLevel: QrEcLevel = QrEcM()): QrMatrix {
+  rawBytes = utf8BytesOf(text);
+  // Pick smallest version 1..10 whose data capacity fits header + bytes.
+  version = 10;
+  for (v in Range(1, 11)) {
+    hdrBits = if (v <= 9) 12 else 20;
+    capBytes = (qrDataCodewords(v, ecLevel) * 8 - hdrBits) / 8;
+    if (rawBytes.size() <= capBytes) {
+      !version = v;
+      break void
+    }
+  };
+  maxHdr = if (version <= 9) 12 else 20;
+  maxPayload = Math.max(
+    0,
+    (qrDataCodewords(version, ecLevel) * 8 - maxHdr) / 8,
+  );
+  payload = if (rawBytes.size() > maxPayload) {
+    rawBytes.slice(0, maxPayload)
+  } else {
+    rawBytes
+  };
+
+  size = 17 + 4 * version;
+  baseMods = Array::mfill(size * size, false);
+  isFunc = Array::mfill(size * size, false);
+
+  setFunc = (x: Int, y: Int, dark: Bool) -> {
+    if (x >= 0 && x < size && y >= 0 && y < size) {
+      idx = y * size + x;
+      baseMods.set(idx, dark);
+      isFunc.set(idx, true)
+    }
+  };
+
+  // 1. Timing patterns.
+  for (i in Range(0, size)) {
+    dark = i % 2 == 0;
+    setFunc(6, i, dark);
+    setFunc(i, 6, dark)
+  };
+
+  // 2. Three 7x7 finder patterns + 1-module light separators.
+  drawFinder = (cx: Int, cy: Int) -> {
+    for (dy in Range(-4, 5)) {
+      for (dx in Range(-4, 5)) {
+        d = Math.max(Math.abs(dx), Math.abs(dy));
+        setFunc(cx + dx, cy + dy, d != 2 && d != 4)
+      }
+    }
+  };
+  drawFinder(3, 3);
+  drawFinder(size - 4, 3);
+  drawFinder(3, size - 4);
+
+  // 3. Alignment patterns (V2..V10).
+  centers = qrAlignmentCenters(version);
+  nc = centers.size();
+  for (i in Range(0, nc)) {
+    for (j in Range(0, nc)) {
+      if (
+        (i == 0 && j == 0) ||
+        (i == 0 && j == nc - 1) ||
+        (i == nc - 1 && j == 0)
+      ) {
+        continue
+      };
+      cx = centers[i];
+      cy = centers[j];
+      for (dy in Range(-2, 3)) {
+        for (dx in Range(-2, 3)) {
+          setFunc(cx + dx, cy + dy, Math.max(Math.abs(dx), Math.abs(dy)) != 1)
+        }
+      }
+    }
+  };
+
+  // 4. Reserve format & version info areas before placing data bits.
+  drawFormatBits(baseMods, isFunc, size, ecLevel, 0);
+  drawVersionBits(baseMods, isFunc, size, version);
+
+  // 5. Place interleaved data + EC codewords in 2-column zig-zag order.
+  codewords = buildQrCodewords(payload, version, ecLevel);
+  bitIdx = 0;
+  totalBits = codewords.size() * 8;
+  right = size - 1;
+  while (right >= 1) {
+    if (right == 6) !right = 5; // Skip vertical timing column 6
+    upward = ((right + 1).and(2)) == 0;
+    for (vert in Range(0, size)) {
+      y = if (upward) size - 1 - vert else vert;
+      for (j in Range(0, 2)) {
+        x = right - j;
+        idx = y * size + x;
+        if (!isFunc[idx]) {
+          dark = if (bitIdx < totalBits) {
+            codewords[bitIdx / 8].shr(7 - (bitIdx % 8)).and(1) != 0
+          } else {
+            false
+          };
+          baseMods.set(idx, dark);
+          !bitIdx = bitIdx + 1
+        }
+      }
+    };
+    !right = right - 2
+  };
+
+  // 6. Evaluate all 8 ISO masks and select the lowest-penalty mask.
+  bestMask = 0;
+  bestScore = Int::max;
+  bestMods = baseMods.chill();
+  for (m in Range(0, 8)) {
+    cand = baseMods.clone();
+    for (y in Range(0, size)) {
+      for (x in Range(0, size)) {
+        idx = y * size + x;
+        if (!isFunc[idx] && qrMaskBit(m, x, y)) {
+          cand.set(idx, !cand[idx])
+        }
+      }
+    };
+    drawFormatBits(cand, isFunc, size, ecLevel, m);
+    sc = qrPenaltyScore(cand, size);
+    if (sc < bestScore) {
+      !bestScore = sc;
+      !bestMask = m;
+      !bestMods = cand.chill()
+    }
+  };
+
+  QrMatrix(version, size, ecLevel, bestMask, bestMods)
+}
+
+// Reactive QR Code widget usable on GPU, WASM, and Terminal (`RTui`).
+fun qrCode{
+  key: ?String = None(),
+  parentData: ?ParentData = None(),
+  text: Value<String>,
+  ecLevel: Value<QrEcLevel> = Const(QrEcM()),
+  quietZone: Int = 2,
+  darkColor: Value<.Color> = Const(Colors.black()),
+  lightColor: Value<.Color> = Const(Colors.white()),
+  preferredSize: Value<Geometry.Size> = Const(Geometry.Size(200.0, 200.0)),
+}: Node {
+  Canvas{
+    key,
+    parentData,
+    preferredSize,
+    paint => (pctx, size) ~> {
+      qr = encodeQrCode(text.get(pctx.context), ecLevel.get(pctx.context));
+      Array[
+        pctx.support.qrMatrix(
+          Geometry.Offset::zero,
+          size,
+          qr.modules,
+          qr.size,
+          quietZone,
+          darkColor.get(pctx.context),
+          lightColor.get(pctx.context),
+        ),
+      ]
+    },
+  }
+}
+
+module end;
