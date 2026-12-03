@@ -290,6 +290,12 @@ at the same key path in the case now shown, else to its first focusable
 element. Views that should keep focus across a switch reuse the same keys.
 `rtui` pipelines declare `TerminalOutput` media (`tuiMedia`).
 
+Skins read the media of the element they style: the pipeline resolves
+styles through `Skin.resolveStyleFor(context, node, theme, media)` (default:
+`resolveStyle`, media ignored) and `paint` gets it as `PaintContext.media`.
+Both come from the per-element `elementMediaHdl` (nearest `MediaScope`
+ancestor, else the root media).
+
 ## 6. Skins and themes
 
 ### 6.1 Skin
