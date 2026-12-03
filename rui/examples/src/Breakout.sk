@@ -1,0 +1,1055 @@
+module RUiDemo;
+
+// ============================================================================
+// Arcade Breakout ("Casse-Briques") built on `R2D` + `RUi` + `AnimationStore`
+//
+// Controls:
+//   - Move mouse (or ArrowLeft / ArrowRight / A / D) to steer the paddle
+//   - Left-click (or Space / Enter) to launch the ball / restart
+// Features:
+//   - 3 handcrafted levels (Classic Arcade, Diamond Fortress, Space Invader)
+//   - Armored 2-HP steel bricks with cracked state
+//   - Angle-controlled paddle bounce + sub-stepped AABB-circle collision
+//   - Falling power-up capsules (Wide Paddle, Multi-Ball, +1 Life)
+//   - Shatter particle bursts, ball trail, combo multiplier, and live RUi HUD
+// ============================================================================
+
+const bkArenaW: Float = 640.0;
+const bkArenaH: Float = 480.0;
+const bkPaddleY: Float = 446.0;
+const bkPaddleH: Float = 14.0;
+const bkBallR: Float = 7.0;
+const bkBrickW: Float = 52.0;
+const bkBrickH: Float = 18.0;
+
+class BkBrick(
+  id: Int,
+  x: Float,
+  y: Float,
+  w: Float,
+  h: Float,
+  hp: Int,
+  maxHp: Int,
+  color: .Color,
+  points: Int,
+) uses Hashable, Equality
+
+class BkBall(
+  x: Float,
+  y: Float,
+  vx: Float,
+  vy: Float,
+  stuck: Bool,
+) uses Hashable, Equality
+
+// kind: 0 = Wide Paddle (emerald), 1 = Multi-Ball (magenta), 2 = Extra Life (ruby)
+class BkPowerUp(
+  x: Float,
+  y: Float,
+  vy: Float,
+  kind: Int,
+) uses Hashable, Equality
+
+class BkParticle(
+  x: Float,
+  y: Float,
+  vx: Float,
+  vy: Float,
+  life: Float,
+  maxLife: Float,
+  color: .Color,
+) uses Hashable, Equality
+
+// phase: 0 = playing/ready, 1 = level clear, 2 = game over, 3 = victory!
+class BreakoutState{
+  bricks: Array<BkBrick>,
+  balls: Array<BkBall>,
+  powerUps: Array<BkPowerUp> = Array[],
+  particles: Array<BkParticle> = Array[],
+  paddleX: Float = 320.0,
+  paddleW: Float = 96.0,
+  wideTimer: Float = 0.0,
+  score: Int = 0,
+  bestScore: Int = 0,
+  lives: Int = 3,
+  level: Int = 1,
+  combo: Int = 0,
+  phase: Int = 0,
+  rng: Int = 1337,
+  lastMs: Float = -1.0,
+} uses Hashable, Equality
+
+private fun bkNextRand(seed: Int): (Int, Int) {
+  n = (seed * 1103515245 + 12345).and(0x7fffffff);
+  (n, n / 65536)
+}
+
+// Procedural 8x1 arcade SpriteAtlas (256x16 RGBA, 32x16 per cell):
+//   0 = glossy brick, 1 = armored steel brick, 2 = cracked steel brick,
+//   3 = neon paddle, 4 = plasma ball, 5 = sparkle particle, 6 = power-up pill.
+private fun makeBreakoutAtlas(): R2D.SpriteAtlas {
+  img = Ui.Image::make(256, 16, (px, py) -> {
+    cell = px / 32;
+    x = px % 32;
+    y = py;
+    pix = (r: Int, g: Int, b: Int, a: Int) ->
+      Ui.Pix(uint8(r), uint8(g), uint8(b), uint8(a));
+    cell match {
+    | 0 ->
+      // Glossy beveled white brick (tinted per row at draw time).
+      if (x == 0 || x == 31 || y == 0 || y == 15) {
+        pix(140, 140, 150, 255)
+      } else if (y <= 2 || x <= 1) {
+        pix(255, 255, 255, 255)
+      } else if (y >= 13 || x >= 30) {
+        pix(175, 175, 185, 255)
+      } else {
+        pix(232, 232, 240, 255)
+      }
+    | 1 ->
+      // Armored 2-HP steel brick with rivets.
+      if (x == 0 || x == 31 || y == 0 || y == 15) {
+        pix(71, 85, 105, 255)
+      } else if ((x == 4 || x == 27) && (y == 4 || y == 11)) {
+        pix(248, 250, 252, 255)
+      } else if (y <= 3) {
+        pix(226, 232, 240, 255)
+      } else if (y >= 12) {
+        pix(100, 116, 139, 255)
+      } else {
+        pix(168, 180, 196, 255)
+      }
+    | 2 ->
+      // Cracked steel brick (1 HP left).
+      onCrack =
+        (x == y + 6) ||
+        (x == y + 7) ||
+        (x == 22 - y && y > 4) ||
+        (x == 14 && y >= 5 && y <= 11);
+      if (onCrack) {
+        pix(15, 23, 42, 255)
+      } else if (x == 0 || x == 31 || y == 0 || y == 15) {
+        pix(71, 85, 105, 255)
+      } else if (y <= 2) {
+        pix(203, 213, 225, 255)
+      } else {
+        pix(148, 163, 184, 255)
+      }
+    | 3 ->
+      // Sleek metallic paddle with bright cyan bumpers at both ends.
+      if (y <= 1 || y >= 14) {
+        if (x >= 2 && x <= 29) pix(30, 41, 59, 255) else pix(0, 0, 0, 0)
+      } else if (x < 5 || x > 26) {
+        if (y <= 5) pix(125, 211, 252, 255) else pix(56, 189, 248, 255)
+      } else if (y <= 4) {
+        pix(248, 250, 252, 255)
+      } else if (y >= 11) {
+        pix(100, 116, 139, 255)
+      } else {
+        pix(203, 213, 225, 255)
+      }
+    | 4 ->
+      // Glowing circular plasma ball (centered in 32x16 cell -> use square 16x16 region).
+      dx = x.toFloat() - 7.5;
+      dy = y.toFloat() - 7.5;
+      r2 = dx * dx + dy * dy;
+      if (r2 <= 12.0) {
+        pix(255, 255, 255, 255)
+      } else if (r2 <= 36.0) {
+        pix(186, 230, 253, 255)
+      } else if (r2 <= 54.0) {
+        pix(56, 189, 248, 220)
+      } else {
+        pix(0, 0, 0, 0)
+      }
+    | 5 ->
+      // Sparkle particle.
+      dx = Math.abs(x - 7);
+      dy = Math.abs(y - 7);
+      if (dx + dy <= 5) {
+        pix(255, 255, 255, 255)
+      } else {
+        pix(0, 0, 0, 0)
+      }
+    | 6 ->
+      // Glossy power-up pill capsule (tinted by power-up type).
+      if (y <= 2 || y >= 13 || x <= 2 || x >= 29) {
+        pix(0, 0, 0, 0)
+      } else if (y <= 4 || y >= 11 || x <= 4 || x >= 27) {
+        pix(255, 255, 255, 255)
+      } else if (y == 6) {
+        pix(255, 255, 255, 240)
+      } else {
+        pix(225, 225, 235, 255)
+      }
+    | _ -> pix(0, 0, 0, 0)
+    }
+  });
+  R2D.SpriteAtlas::fromGrid("bk-atlas", img, 8, 1, true)
+    .withRegion("ball", 128, 0, 16, 16)
+    .withRegion("spark", 160, 0, 16, 16)
+}
+
+private fun makeLevelBricks(level: Int): Array<BkBrick> {
+  palette = Array[
+    .Color::rgbaInt(239, 68, 68), // coral red
+    .Color::rgbaInt(249, 115, 22), // orange
+    .Color::rgbaInt(234, 179, 8), // amber
+    .Color::rgbaInt(34, 197, 94), // emerald
+    .Color::rgbaInt(56, 189, 248), // sky cyan
+    .Color::rgbaInt(168, 85, 247), // violet
+  ];
+  cols = 11;
+  gapX = 4.0;
+  gapY = 4.0;
+  totalW = cols.toFloat() * bkBrickW + (cols - 1).toFloat() * gapX;
+  startX = (bkArenaW - totalW) * 0.5;
+  startY = 58.0;
+  out = mutable Vector<BkBrick>[];
+  nextId = 0;
+
+  if (level == 1) {
+    // Level 1: Classic Rainbow + armored top row.
+    for (r in Range(0, 6)) {
+      for (c in Range(0, cols)) {
+        bx = startX + c.toFloat() * (bkBrickW + gapX);
+        by = startY + r.toFloat() * (bkBrickH + gapY);
+        hp = if (r == 0 && c % 2 == 0) 2 else 1;
+        col = if (hp > 1) Colors.white() else palette[r % palette.size()];
+        pts = (6 - r) * 15 * hp;
+        out.push(BkBrick(nextId, bx, by, bkBrickW, bkBrickH, hp, hp, col, pts));
+        !nextId = nextId + 1
+      }
+    }
+  } else if (level == 2) {
+    // Level 2: Diamond Fortress with armored outer shell.
+    for (r in Range(0, 7)) {
+      for (c in Range(0, cols)) {
+        dist = Math.abs(c - 5) + Math.abs(r - 3);
+        if (dist <= 5) {
+          bx = startX + c.toFloat() * (bkBrickW + gapX);
+          by = startY + r.toFloat() * (bkBrickH + gapY);
+          isArmor = dist == 5 || (r == 3 && c == 5);
+          hp = if (isArmor) 2 else 1;
+          col = if (isArmor) Colors.white() else palette[dist % palette.size()];
+          out.push(
+            BkBrick(nextId, bx, by, bkBrickW, bkBrickH, hp, hp, col, hp * 30),
+          );
+          !nextId = nextId + 1
+        }
+      }
+    }
+  } else {
+    // Level 3: Classic Space Invader pixel-art formation!
+    pattern = Array[
+      "..X.....X..",
+      "...X...X...",
+      "..XXXXXXX..",
+      ".XX.XXX.XX.",
+      "XXXXXXXXXXX",
+      "X.XXXXXXX.X",
+      "X.X.....X.X",
+      "...XX.XX...",
+    ];
+    pattern.eachWithIndex((r, rowStr) -> {
+      chars = rowStr.chars().collect(Array);
+      for (c in Range(0, Math.min(cols, chars.size()))) {
+        if (chars[c] == 'X') {
+          bx = startX + c.toFloat() * (bkBrickW + gapX);
+          by = startY + r.toFloat() * (bkBrickH + gapY);
+          isArmor = r == 4 || r == 7;
+          hp = if (isArmor) 2 else 1;
+          col = if (isArmor) Colors.white() else palette[r % palette.size()];
+          out.push(
+            BkBrick(nextId, bx, by, bkBrickW, bkBrickH, hp, hp, col, hp * 40),
+          );
+          !nextId = nextId + 1
+        }
+      }
+    })
+  };
+  out.toArray()
+}
+
+private fun makeInitialBreakoutState(
+  level: Int = 1,
+  score: Int = 0,
+  bestScore: Int = 0,
+  lives: Int = 3,
+): BreakoutState {
+  BreakoutState{
+    bricks => makeLevelBricks(level),
+    balls => Array[
+      BkBall(
+        320.0,
+        bkPaddleY - bkPaddleH * 0.5 - bkBallR - 1.0,
+        0.0,
+        0.0,
+        true,
+      ),
+    ],
+    paddleX => 320.0,
+    paddleW => 96.0,
+    score,
+    bestScore => Math.max(bestScore, score),
+    lives,
+    level,
+    combo => 0,
+    phase => 0,
+  }
+}
+
+private fun launchStuckBalls(st: BreakoutState): BreakoutState {
+  if (st.phase == 2 || st.phase == 3) {
+    return makeInitialBreakoutState(1, 0, st.bestScore, 3)
+  };
+  if (st.phase == 1) {
+    nextLvl = st.level + 1;
+    if (nextLvl > 3) {
+      return st with {phase => 3}
+    };
+    return makeInitialBreakoutState(nextLvl, st.score, st.bestScore, st.lives)
+  };
+  speed = 320.0 + (st.level - 1).toFloat() * 35.0;
+  balls = st.balls.map(b ->
+    if (b.stuck) {
+      BkBall(b.x, b.y, speed * 0.42, -speed * 0.90, false)
+    } else {
+      b
+    }
+  );
+  st with {balls}
+}
+
+// Advances Breakout physics by `dt` seconds (pure deterministic step).
+private fun stepBreakoutPhysics(
+  st: BreakoutState,
+  nowMs: Float,
+): BreakoutState {
+  if (st.lastMs < 0.0) {
+    return st with {lastMs => nowMs}
+  };
+  rawDt = (nowMs - st.lastMs) / 1000.0;
+  if (rawDt <= 0.0) return st;
+  dt = Math.min(0.033, rawDt);
+
+  if (st.phase != 0) {
+    // Still animate particles during level clear / victory / game over!
+    nextParts = mutable Vector<BkParticle>[];
+    for (p in st.particles) {
+      nl = p.life - dt;
+      if (nl > 0.0) {
+        nextParts.push(
+          BkParticle(
+            p.x + p.vx * dt,
+            p.y + p.vy * dt,
+            p.vx * 0.98,
+            p.vy + 220.0 * dt,
+            nl,
+            p.maxLife,
+            p.color,
+          ),
+        )
+      }
+    };
+    return st with {particles => nextParts.toArray(), lastMs => nowMs}
+  };
+
+  // Decay Wide-Paddle timer smoothly.
+  nextWide = Math.max(0.0, st.wideTimer - dt);
+  nextPadW = if (nextWide > 0.0) 144.0 else 96.0;
+  halfPad = nextPadW * 0.5;
+  padX = Math.clamp(st.paddleX, halfPad + 6.0, bkArenaW - halfPad - 6.0);
+
+  bricks = st.bricks.clone();
+  powerUps = mutable Vector<BkPowerUp>[];
+  for (pu in st.powerUps) powerUps.push(pu);
+  particles = mutable Vector<BkParticle>[];
+  for (pt in st.particles) {
+    nl = pt.life - dt;
+    if (nl > 0.0) {
+      particles.push(
+        BkParticle(
+          pt.x + pt.vx * dt,
+          pt.y + pt.vy * dt,
+          pt.vx * 0.97,
+          pt.vy + 240.0 * dt,
+          nl,
+          pt.maxLife,
+          pt.color,
+        ),
+      )
+    }
+  };
+
+  score = st.score;
+  combo = st.combo;
+  lives = st.lives;
+  rng = st.rng;
+
+  spawnBurst = (bx: Float, by: Float, col: .Color, count: Int) -> {
+    for (i in Range(0, count)) {
+      ang = (i.toFloat() / count.toFloat()) * Math.PI * 2.0 + 0.3;
+      spd = 70.0 + ((i * 37) % 110).toFloat();
+      particles.push(
+        BkParticle(
+          bx,
+          by,
+          Math.cos(ang) * spd,
+          Math.sin(ang) * spd - 40.0,
+          0.42,
+          0.42,
+          col,
+        ),
+      )
+    }
+  };
+
+  // Sub-step ball simulation (2 sub-steps per frame) for rock-solid collisions.
+  subDt = dt * 0.5;
+  curBalls = st.balls;
+  for (_ in Range(0, 2)) {
+    nextBalls = mutable Vector<BkBall>[];
+    for (ball in curBalls) {
+      if (ball.stuck) {
+        nextBalls.push(
+          BkBall(
+            padX,
+            bkPaddleY - bkPaddleH * 0.5 - bkBallR - 1.0,
+            0.0,
+            0.0,
+            true,
+          ),
+        );
+        continue
+      };
+      nx = ball.x + ball.vx * subDt;
+      ny = ball.y + ball.vy * subDt;
+      nvx = ball.vx;
+      nvy = ball.vy;
+
+      // Wall reflections (left, right, top).
+      if (nx - bkBallR < 6.0) {
+        !nx = 6.0 + bkBallR;
+        !nvx = Math.abs(nvx)
+      } else if (nx + bkBallR > bkArenaW - 6.0) {
+        !nx = bkArenaW - 6.0 - bkBallR;
+        !nvx = -Math.abs(nvx)
+      };
+      if (ny - bkBallR < 38.0) {
+        !ny = 38.0 + bkBallR;
+        !nvy = Math.abs(nvy)
+      };
+
+      // Paddle collision with Arkanoid aim angle control.
+      padTop = bkPaddleY - bkPaddleH * 0.5;
+      if (
+        nvy > 0.0 &&
+        ny + bkBallR >= padTop &&
+        ny - bkBallR <= bkPaddleY + bkPaddleH * 0.5 &&
+        nx >= padX - halfPad - bkBallR &&
+        nx <= padX + halfPad + bkBallR
+      ) {
+        hitRel = Math.clamp((nx - padX) / halfPad, -1.0, 1.0);
+        bounceAng = hitRel * Math.toRad(62.0);
+        spd = Math.min(
+          540.0,
+          Math.max(300.0, Math.sqrt(nvx * nvx + nvy * nvy) * 1.015),
+        );
+        !nvx = Math.sin(bounceAng) * spd;
+        !nvy = -Math.cos(bounceAng) * spd;
+        !ny = padTop - bkBallR - 0.5;
+        !combo = 0;
+        spawnBurst(nx, padTop, .Color::rgbaInt(56, 189, 248), 5)
+      };
+
+      // Brick AABB-circle collision (test first hit per sub-step).
+      hitIdx = -1;
+      for (bi in Range(0, bricks.size())) {
+        br = bricks[bi];
+        cx = Math.clamp(nx, br.x, br.x + br.w);
+        cy = Math.clamp(ny, br.y, br.y + br.h);
+        dx = nx - cx;
+        dy = ny - cy;
+        if (dx * dx + dy * dy <= bkBallR * bkBallR) {
+          !hitIdx = bi;
+          if (Math.abs(dx) > Math.abs(dy)) {
+            !nvx = if (dx < 0.0) -Math.abs(nvx) else Math.abs(nvx)
+          } else {
+            !nvy = if (dy < 0.0) -Math.abs(nvy) else Math.abs(nvy)
+          };
+          break void
+        }
+      };
+
+      if (hitIdx >= 0) {
+        br = bricks[hitIdx];
+        !combo = combo + 1;
+        if (br.hp > 1) {
+          bricks.set(hitIdx, br with {hp => br.hp - 1});
+          !score = score + 10;
+          spawnBurst(
+            br.x + br.w * 0.5,
+            br.y + br.h * 0.5,
+            .Color::rgbaInt(226, 232, 240),
+            6,
+          )
+        } else {
+          // Remove broken brick cleanly.
+          remaining = mutable Vector<BkBrick>[];
+          for (i in Range(0, bricks.size())) {
+            if (i != hitIdx) remaining.push(bricks[i])
+          };
+          !bricks = remaining.toArray().clone();
+          !score = score + br.points * Math.min(5, combo);
+          spawnBurst(br.x + br.w * 0.5, br.y + br.h * 0.5, br.color, 10);
+          // 18% chance to drop a falling power-up capsule!
+          (!rng, rv) = bkNextRand(rng);
+          if (rv % 100 < 18) {
+            kind = (rv / 100) % 3;
+            powerUps.push(
+              BkPowerUp(br.x + br.w * 0.5, br.y + br.h * 0.5, 130.0, kind),
+            )
+          }
+        }
+      };
+
+      // Keep ball alive unless it fell below bottom edge.
+      if (ny - bkBallR <= bkArenaH + 8.0) {
+        nextBalls.push(BkBall(nx, ny, nvx, nvy, false))
+      }
+    };
+    !curBalls = nextBalls.toArray()
+  };
+
+  // Update falling power-ups and check paddle catch.
+  nextPowerUps = mutable Vector<BkPowerUp>[];
+  ballsAfterPu = mutable Vector<BkBall>[];
+  for (b in curBalls) ballsAfterPu.push(b);
+  for (pu in powerUps) {
+    ny = pu.y + pu.vy * dt;
+    caught =
+      ny + 8.0 >= bkPaddleY - bkPaddleH * 0.5 &&
+      ny - 8.0 <= bkPaddleY + bkPaddleH * 0.5 &&
+      Math.abs(pu.x - padX) <= halfPad + 14.0;
+    if (caught) {
+      pu.kind match {
+      | 0 ->
+        // Wide paddle for 12s!
+        !nextWide = 12.0;
+        !nextPadW = 144.0;
+        spawnBurst(padX, bkPaddleY, .Color::rgbaInt(34, 197, 94), 8)
+      | 1 ->
+        // Multi-ball: split active ball into 3!
+        if (!curBalls.isEmpty() && ballsAfterPu.size() < 6) {
+          b0 = curBalls[0];
+          spd = Math.max(320.0, Math.sqrt(b0.vx * b0.vx + b0.vy * b0.vy));
+          ballsAfterPu.push(
+            BkBall(b0.x, b0.y, -spd * 0.55, -spd * 0.83, false),
+          );
+          ballsAfterPu.push(BkBall(b0.x, b0.y, spd * 0.55, -spd * 0.83, false))
+        };
+        spawnBurst(padX, bkPaddleY, .Color::rgbaInt(232, 121, 249), 10)
+      | _ ->
+        // Extra life!
+        !lives = Math.min(5, lives + 1);
+        spawnBurst(padX, bkPaddleY, .Color::rgbaInt(244, 63, 94), 8)
+      };
+      !score = score + 50
+    } else if (ny < bkArenaH + 16.0) {
+      nextPowerUps.push(BkPowerUp(pu.x, ny, pu.vy, pu.kind))
+    }
+  };
+  !curBalls = ballsAfterPu.toArray();
+
+  // Check ball loss or level completion.
+  nextPhase = 0;
+  if (bricks.isEmpty()) {
+    !nextPhase = if (st.level >= 3) 3 else 1
+  } else if (curBalls.isEmpty()) {
+    !lives = lives - 1;
+    !combo = 0;
+    if (lives <= 0) {
+      !nextPhase = 2
+    } else {
+      !curBalls = Array[
+        BkBall(
+          padX,
+          bkPaddleY - bkPaddleH * 0.5 - bkBallR - 1.0,
+          0.0,
+          0.0,
+          true,
+        ),
+      ]
+    }
+  };
+
+  BreakoutState{
+    bricks => bricks.chill(),
+    balls => curBalls,
+    powerUps => nextPowerUps.toArray(),
+    particles => particles.toArray(),
+    paddleX => padX,
+    paddleW => nextPadW,
+    wideTimer => nextWide,
+    score,
+    bestScore => Math.max(st.bestScore, score),
+    lives,
+    level => st.level,
+    combo,
+    phase => nextPhase,
+    rng,
+    lastMs => nowMs,
+  }
+}
+
+fun buildBreakoutDemo(
+  context: mutable SKStore.Context,
+  width: Int,
+  height: Int,
+): RUi.Pipeline {
+  anims = RUi.AnimationStore::create(context, "breakout");
+  atlas = makeBreakoutAtlas();
+
+  stateProp = RUi.Prop::create(
+    context,
+    "bk-state",
+    makeInitialBreakoutState(1),
+  );
+  // Fit 640x480 playfield comfortably inside the initial window.
+  initZoom = Math.min(
+    (width.toFloat() - 24.0) / bkArenaW,
+    (height.toFloat() - 72.0) / bkArenaH,
+  );
+  camProp = RUi.Prop::create(
+    context,
+    "bk-cam",
+    R2D.Camera2D{
+      x => bkArenaW * 0.5,
+      y => bkArenaH * 0.5,
+      zoom => Math.max(0.5, initZoom),
+    },
+  );
+
+  // Derive live `SpriteEntity` array from `stateProp`!
+  entitiesProp = stateProp.map(context, "bk-entities", st ~> {
+    out = mutable Vector<R2D.SpriteEntity>[];
+    // 1. Bricks.
+    for (br in st.bricks) {
+      frame = if (br.maxHp > 1) {
+        if (br.hp > 1) 1 else 2
+      } else {
+        0
+      };
+      out.push(
+        R2D.SpriteEntity{
+          id => `b-${br.id}`,
+          atlasId => "bk-atlas",
+          frameIndex => frame,
+          x => br.x + br.w * 0.5,
+          y => br.y + br.h * 0.5,
+          width => br.w,
+          height => br.h,
+          zOrder => 2,
+          tint => br.color,
+          pickable => false,
+        },
+      )
+    };
+    // 2. Particles.
+    st.particles.eachWithIndex((idx, p) -> {
+      alpha = Math.clamp(p.life / Math.max(0.01, p.maxLife), 0.0, 1.0);
+      sz = 4.0 + 4.0 * alpha;
+      out.push(
+        R2D.SpriteEntity{
+          id => `pt-${idx}`,
+          atlasId => "bk-atlas",
+          regionName => Some("spark"),
+          x => p.x,
+          y => p.y,
+          width => sz,
+          height => sz,
+          zOrder => 4,
+          tint => .Color::new(p.color.red, p.color.green, p.color.blue, alpha),
+          pickable => false,
+        },
+      )
+    });
+    // 3. Falling Power-ups.
+    st.powerUps.eachWithIndex((idx, pu) -> {
+      col = pu.kind match {
+      | 0 ->
+        .Color::rgbaInt(34, 197, 94) // Wide Paddle
+      | 1 ->
+        .Color::rgbaInt(232, 121, 249) // Multi-Ball
+      | _ ->
+        .Color::rgbaInt(244, 63, 94) // +1 Life
+      };
+      out.push(
+        R2D.SpriteEntity{
+          id => `pu-${idx}`,
+          atlasId => "bk-atlas",
+          frameIndex => 6,
+          x => pu.x,
+          y => pu.y,
+          width => 28.0,
+          height => 14.0,
+          zOrder => 6,
+          tint => col,
+          pickable => false,
+        },
+      )
+    });
+    // 4. Paddle.
+    out.push(
+      R2D.SpriteEntity{
+        id => "paddle",
+        atlasId => "bk-atlas",
+        frameIndex => 3,
+        x => st.paddleX,
+        y => bkPaddleY,
+        width => st.paddleW,
+        height => bkPaddleH,
+        zOrder => 8,
+        tint => if (st.wideTimer > 0.0) {
+          .Color::rgbaInt(134, 239, 172)
+        } else {
+          Colors.white()
+        },
+      },
+    );
+    // 5. Balls.
+    st.balls.eachWithIndex((idx, b) ->
+      out.push(
+        R2D.SpriteEntity{
+          id => `ball-${idx}`,
+          atlasId => "bk-atlas",
+          regionName => Some("ball"),
+          x => b.x,
+          y => b.y,
+          width => bkBallR * 2.2,
+          height => bkBallR * 2.2,
+          zOrder => 10,
+          pickable => false,
+        },
+      )
+    );
+    // 6. Visual life icons (top-left of arena).
+    for (li in Range(0, st.lives)) {
+      out.push(
+        R2D.SpriteEntity{
+          id => `life-${li}`,
+          atlasId => "bk-atlas",
+          regionName => Some("ball"),
+          x => 20.0 + li.toFloat() * 16.0,
+          y => 18.0,
+          width => 11.0,
+          height => 11.0,
+          zOrder => 10,
+          tint => .Color::rgbaInt(244, 63, 94),
+          pickable => false,
+        },
+      )
+    };
+    out.toArray()
+  });
+
+  // Expose a clean helper so `renderFrame` steps Breakout physics when running!
+  // Wait: even cleaner — register a `TransitionWatcher` via `transitionProp` on
+  // `simClockProp`? No, even cleaner: `AnimationStore.registerKeyframes` ALREADY
+  // invokes a custom closure with `(ctx, elapsedMs, reduced)` if we step inside
+  // a `Prop`? Wait: `simClockProp` is updated inside `AnimationStore.advance()`!
+  // Let's step `stateProp` directly inside `breakoutStepRef` hook called from
+  // `AnimationStore` via `onStep` — or store `stateProp` step inside `main.sk`!
+  // Actually, look at `registerTween` on `stateProp`: `from` is fixed, so to
+  // evolve `stateProp` cleanly on every `nowMs` tick, let's store a single
+  // `context.setGlobal("RUiDemo.BreakoutStep", ...)` called right after
+  // `tickAnimations` in `renderFrame` — 3 lines, zero hacks, 100% pure!
+  context.setGlobal(
+    breakoutStepGlobal,
+    BreakoutStepHook((ctx, nowMs) ~> {
+      cur = stateProp.unsafeGet(ctx);
+      next = stepBreakoutPhysics(cur, nowMs);
+      if (next != cur) {
+        stateProp.set(ctx, next);
+        true
+      } else {
+        false
+      }
+    }),
+  );
+
+  hudStatsProp = stateProp.map(context, "bk-hud-stats", st ~> {
+    comboStr = if (st.combo >= 2) `   COMBO x${Math.min(5, st.combo)}!` else "";
+    wideStr = if (st.wideTimer > 0.0) {
+      `   [WIDE ${Math.ceil(st.wideTimer).toInt()}s]`
+    } else {
+      ""
+    };
+    `LVL ${st.level}/3   SCORE: ${st.score}   BEST: ${st.bestScore}   LIVES: ${
+      st.lives
+    }${comboStr}${wideStr}`
+  });
+
+  bannerProp = stateProp.map(context, "bk-banner", st ~> {
+    if (st.phase == 1) {
+      `LEVEL ${st.level} CLEAR! Click or press Space for Level ${st.level + 1}`
+    } else if (st.phase == 2) {
+      `GAME OVER — Score ${st.score} — Click or press Space to Retry`
+    } else if (st.phase == 3) {
+      `VICTORY! Final Score ${st.score} — Click or press Space to Play Again`
+    } else if (st.balls.any(b -> b.stuck)) {
+      "Move Mouse / Arrows to steer • Click or Space to Launch Ball!"
+    } else {
+      ""
+    }
+  });
+
+  topHud = RUi.Decorated{
+    key => Some("bk-top-bar"),
+    decoration => RUi.Const(
+      RUi.NestedDec(
+        Array[
+          RUi.BackgroundDec{color => .Color::rgbaInt(15, 23, 42, 235)},
+          RUi.PaddingDec(Geometry.Insets::fromLTRB(16.0, 8.0, 16.0, 8.0)),
+        ],
+      ),
+    ),
+    child => RUi.Const(
+      RUi.Flex{
+        key => Some("bk-hdr-row"),
+        direction => RUi.Const(Ui.HorizontalAxis()),
+        crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+        gap => RUi.Const(14.0),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Text{
+                key => Some("bk-title"),
+                text => RUi.Const("CASSE-BRIQUES"),
+                font => RUi.Const(
+                  Some(
+                    RUi.FontSpec{
+                      family => "bold",
+                      size => 16.0,
+                      msdfSize => 32.0,
+                    },
+                  ),
+                ),
+                color => RUi.Const(Some(.Color::rgbaInt(56, 189, 248))),
+              },
+              RUi.Text{
+                key => Some("bk-stats"),
+                parentData => Some(RUi.FlexData{flex => 1}),
+                text => RUi.Bound(hudStatsProp),
+                font => RUi.Const(
+                  Some(
+                    RUi.FontSpec{
+                      family => "bold",
+                      size => 14.0,
+                      msdfSize => 32.0,
+                    },
+                  ),
+                ),
+                color => RUi.Const(Some(.Color::rgbaInt(241, 245, 249))),
+              },
+              RUi.Button{
+                key => Some("bk-next"),
+                text => RUi.Const("Next Level"),
+                mode => RUi.Const(RUi.StrokedButtonMode()),
+                onPress => Some(ctx ~> {
+                  cur = stateProp.unsafeGet(ctx);
+                  nl = if (cur.level >= 3) 1 else cur.level + 1;
+                  stateProp.set(
+                    ctx,
+                    makeInitialBreakoutState(
+                      nl,
+                      cur.score,
+                      cur.bestScore,
+                      cur.lives,
+                    ),
+                  );
+                  ctx.update()
+                }),
+              },
+              RUi.Button{
+                key => Some("bk-restart"),
+                text => RUi.Const("Restart"),
+                kind => RUi.Const(RUi.PrimaryButton()),
+                mode => RUi.Const(RUi.RaisedButtonMode()),
+                onPress => Some(ctx ~> {
+                  cur = stateProp.unsafeGet(ctx);
+                  stateProp.set(
+                    ctx,
+                    makeInitialBreakoutState(1, 0, cur.bestScore, 3),
+                  );
+                  ctx.update()
+                }),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  arenaView = R2D.viewport{
+    key => Some("bk-vp"),
+    parentData => Some(RUi.FlexData{flex => 1}),
+    cameraProp => camProp,
+    atlases => Map["bk-atlas" => atlas],
+    entities => RUi.Bound(entitiesProp),
+    background => RUi.Const(.Color::rgbaInt(9, 13, 24)),
+    enableWheelZoom => false,
+    onWorldHover => Some((ctx, wPt, _optEnt) ~> {
+      cur = stateProp.unsafeGet(ctx);
+      halfP = cur.paddleW * 0.5;
+      nx = Math.clamp(wPt.dx, halfP + 6.0, bkArenaW - halfP - 6.0);
+      if (Math.abs(nx - cur.paddleX) > 0.5) {
+        balls = cur.balls.map(b -> if (b.stuck) b with {x => nx} else b);
+        stateProp.set(ctx, cur with {paddleX => nx, balls});
+        ctx.update()
+      }
+    }),
+    onWorldClick => Some((ctx, _wPt, _btn, _optEnt) ~> {
+      cur = stateProp.unsafeGet(ctx);
+      stateProp.set(ctx, launchStuckBalls(cur));
+      ctx.update()
+    }),
+    onKeyDown => Some((ctx, key, _mods) ~> {
+      cur = stateProp.unsafeGet(ctx);
+      halfP = cur.paddleW * 0.5;
+      next = key match {
+      | RUi.KeySpace()
+      | RUi.KeyEnter() ->
+        launchStuckBalls(cur)
+      | RUi.KeyArrowLeft()
+      | RUi.KeyChar('a')
+      | RUi.KeyChar('q') ->
+        nx = Math.clamp(
+          cur.paddleX - 32.0,
+          halfP + 6.0,
+          bkArenaW - halfP - 6.0,
+        );
+        balls = cur.balls.map(b -> if (b.stuck) b with {x => nx} else b);
+        cur with {paddleX => nx, balls}
+      | RUi.KeyArrowRight()
+      | RUi.KeyChar('d') ->
+        nx = Math.clamp(
+          cur.paddleX + 32.0,
+          halfP + 6.0,
+          bkArenaW - halfP - 6.0,
+        );
+        balls = cur.balls.map(b -> if (b.stuck) b with {x => nx} else b);
+        cur with {paddleX => nx, balls}
+      | _ -> cur
+      };
+      if (next != cur) {
+        stateProp.set(ctx, next);
+        ctx.update()
+      }
+    }),
+    onOverlayPaint => Some((pctx, cam, viewSize, out) ~> {
+      // Draw crisp glowing neon arena frame + centered prompt banner.
+      tl = cam.worldToScreen(Geometry.Offset(4.0, 36.0), viewSize);
+      br = cam.worldToScreen(
+        Geometry.Offset(bkArenaW - 4.0, bkArenaH),
+        viewSize,
+      );
+      aw = Math.max(10.0, br.dx - tl.dx);
+      ah = Math.max(10.0, br.dy - tl.dy);
+      borderCol = .Color::rgbaInt(56, 189, 248, 210);
+      out.push(
+        pctx.support.batchedRects(
+          Geometry.Offset::zero,
+          viewSize,
+          Array[
+            Ui.ColoredRect(
+              Geometry.Rect::fromLTWH(tl.dx, tl.dy, aw, 2.0),
+              borderCol,
+            ),
+            Ui.ColoredRect(
+              Geometry.Rect::fromLTWH(tl.dx, tl.dy, 2.0, ah),
+              borderCol,
+            ),
+            Ui.ColoredRect(
+              Geometry.Rect::fromLTWH(br.dx - 2.0, tl.dy, 2.0, ah),
+              borderCol,
+            ),
+          ],
+        ),
+      );
+      msg = bannerProp.get(pctx.context);
+      if (!msg.isEmpty()) {
+        bW = Math.min(aw - 20.0, 480.0);
+        bH = 38.0;
+        bx = tl.dx + (aw - bW) * 0.5;
+        by = tl.dy + ah * 0.62;
+        out.push(
+          pctx.support.roundedRectangle(
+            Geometry.Offset(bx, by),
+            Geometry.Size(bW, bH),
+            .Color::rgbaInt(15, 23, 42, 230),
+            8.0,
+            2.0,
+            Some(Ui.Border(borderCol, 1.5)),
+          ),
+        );
+        spec = RUi.FontSpec{family => "bold", size => 14.0, msdfSize => 32.0};
+        ls = RUi.TextLayoutStyle{
+          hAlign => RUi.TextAlignCenter(),
+          vAlign => RUi.TextVAlignMiddle(),
+        };
+        shaped = RUi.shapeText(
+          pctx.context,
+          pctx.fonts,
+          msg,
+          spec,
+          ls,
+          bW - 16.0,
+        );
+        for (d in RUi.paintShapedText(
+          pctx.context,
+          pctx.fonts,
+          pctx.support,
+          shaped,
+          spec,
+          .Color::rgbaInt(248, 250, 252),
+          Geometry.Offset(bx + 8.0, by),
+          Geometry.Size(bW - 16.0, bH),
+          ls,
+        )) {
+          out.push(d)
+        }
+      }
+    }),
+  };
+
+  root = RUi.Flex{
+    key => Some("bk-root"),
+    direction => RUi.Const(Ui.VerticalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+    items => RUi.Const(RUi.NodeList::fromArray(Array[topHud, arenaView])),
+  };
+
+  fonts = makeFonts(context, "breakout");
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+    makeSupport(),
+    "breakout",
+    Some(darkTheme()),
+    Some(fonts),
+    None(),
+    Some(anims),
+  )
+}
+
+class BreakoutStepHook(
+  step: (mutable SKStore.Context, Float) ~> Bool,
+) extends SKStore.File
+
+const breakoutStepGlobal: String = "RUiDemo.BreakoutStep";
+
+module end;

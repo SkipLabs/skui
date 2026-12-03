@@ -74,6 +74,7 @@ const demoEditor: Int = 4;
 const demoAnimations: Int = 5;
 const demoDashboard: Int = 6;
 const demoR2D: Int = 7;
+const demoBreakout: Int = 8;
 
 fun main(): void {
   command = Cli.Command("ruidemo")
@@ -132,6 +133,11 @@ fun main(): void {
         "Generic 2D Sprite Engine: chunked TileMap editor, pixel-art SpriteAtlas, Camera2D & HUD",
       ),
     )
+    .subcommand(
+      Cli.Command("breakout").about(
+        "Arcade Casse-Briques built on R2D SpriteBatch + RUi HUD + 60fps physics",
+      ),
+    )
     .help();
   args = command.parseArgs();
   w = args.getInt("width");
@@ -145,6 +151,7 @@ fun main(): void {
   | Some("animations") -> run(demoAnimations, w, h, "RUi — Animations")
   | Some("dashboard") -> run(demoDashboard, w, h, "RUi — Reactive Dashboard")
   | Some("r2d") -> run(demoR2D, w, h, "RUi — R2D Sprite Engine")
+  | Some("breakout") -> run(demoBreakout, w, h, "RUi — Casse-Briques")
   | _ -> print_string(Cli.usage(args.cmd, true))
   }
 }
@@ -2813,6 +2820,8 @@ fun initApp(demoId: Int, width: Int, height: Int): void {
       buildDashboardDemo(context, width, height)
     } else if (demoId == demoR2D) {
       buildR2DDemo(context, width, height)
+    } else if (demoId == demoBreakout) {
+      buildBreakoutDemo(context, width, height)
     } else {
       buildShowcase(context, width, height)
     };
@@ -2862,6 +2871,21 @@ fun renderFrame(
       st = demoState(context);
       if (st.pipeline.tickAnimations(context, nowMs)) {
         refreshSlots(context, st)
+      }
+    });
+    !current = SKStore.gUnsafeContextsGet()
+  };
+  // Advance interactive Breakout physics when active.
+  if (current.main.getGlobal(breakoutStepGlobal).isSome()) {
+    SKStore.gUnsafeFree(current);
+    SKStore.Context::withoutGc(context ~> {
+      context.getGlobal(breakoutStepGlobal) match {
+      | Some(hook @ BreakoutStepHook _) ->
+        if (hook.step(context, nowMs)) {
+          context.update();
+          refreshSlots(context, demoState(context))
+        }
+      | _ -> void
       }
     });
     !current = SKStore.gUnsafeContextsGet()
