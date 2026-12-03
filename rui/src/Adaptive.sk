@@ -1,0 +1,214 @@
+module RUi;
+
+// ============================================================================
+// Adaptive views: switch a subtree on the display media (screen, print,
+// terminal, color scheme, pointer) and on the space the parent offers to the
+// widget (container query), not only on the window size.
+//
+// Resolution happens in two stages, so the element tree never depends on
+// layout results (DESIGN.md section 5):
+//
+//   1. Element-tree expansion: media conditions (`output`, `colorScheme`,
+//      `pointer`) are evaluated against the `Media` inherited from the
+//      nearest `MediaScope` (or the pipeline's root media). Cases that cannot
+//      match are never expanded.
+//   2. Layout: size conditions (`minWidth`/`maxWidth`/`minHeight`/
+//      `maxHeight`) are evaluated against the constraints the parent passes
+//      down (the offered space, never the content size, so there is no cycle).
+//      Only the first matching case is measured and placed. Unplaced cases get
+//      no geometry, so they are neither painted, hit-tested nor exposed to
+//      accessibility.
+// ============================================================================
+
+base class MediaOutput uses Hashable, Orderable, Show {
+  children =
+  | ScreenOutput()
+  | PrintOutput()
+  | TerminalOutput()
+
+  fun toString(): String
+  | ScreenOutput() -> "screen"
+  | PrintOutput() -> "print"
+  | TerminalOutput() -> "terminal"
+}
+
+base class ColorScheme uses Hashable, Orderable, Show {
+  children =
+  | DarkScheme()
+  | LightScheme()
+
+  fun toString(): String
+  | DarkScheme() -> "dark"
+  | LightScheme() -> "light"
+}
+
+base class PointerKind uses Hashable, Orderable, Show {
+  children =
+  | FinePointer()
+  | CoarsePointer()
+  | NoPointer()
+
+  fun toString(): String
+  | FinePointer() -> "fine"
+  | CoarsePointer() -> "coarse"
+  | NoPointer() -> "none"
+}
+
+// Display media of a subtree. The pipeline holds the root media (set by the
+// host: screen for SDL, terminal for RTui, print for an export) and
+// `MediaScope` overrides it for a subtree.
+class Media{
+  output: MediaOutput = ScreenOutput(),
+  colorScheme: ColorScheme = DarkScheme(),
+  reducedMotion: Bool = false,
+  pointer: PointerKind = FinePointer(),
+  density: Float = 1.0,
+} extends SKStore.File uses Hashable, Equality, Show {
+  const screen: Media = Media{};
+  const print: Media = Media{
+    output => PrintOutput(),
+    colorScheme => LightScheme(),
+    reducedMotion => true,
+    pointer => NoPointer(),
+  };
+  const terminal: Media = Media{output => TerminalOutput()};
+
+  fun toString(): String {
+    `Media(${this.output}, ${this.colorScheme}, reducedMotion=${
+      this.reducedMotion
+    }, pointer=${this.pointer}, density=${this.density})`
+  }
+}
+
+// Condition of one `AdaptiveCase`. Unset fields always match; set fields must
+// all match. Mirrors `RCss.QueryCondition` (plus `output` and `pointer`) so
+// `@media` / `@container` rules can map onto it.
+class MediaQuery{
+  output: ?MediaOutput = None(),
+  colorScheme: ?ColorScheme = None(),
+  reducedMotion: ?Bool = None(),
+  pointer: ?PointerKind = None(),
+  minWidth: ?Float = None(),
+  maxWidth: ?Float = None(),
+  minHeight: ?Float = None(),
+  maxHeight: ?Float = None(),
+} uses Hashable, Equality, Show {
+  const always: MediaQuery = MediaQuery{};
+
+  // Stage 1 (element-tree expansion): media conditions only.
+  fun matchesMedia(media: Media): Bool {
+    this.output.map(o -> o == media.output).default(true) &&
+      this.colorScheme.map(c -> c == media.colorScheme).default(true) &&
+      this.reducedMotion.map(r -> r == media.reducedMotion).default(true) &&
+      this.pointer.map(p -> p == media.pointer).default(true)
+  }
+
+  // Stage 2 (layout): size conditions against the space offered by the
+  // parent. An unbounded axis counts as infinitely large.
+  fun matchesConstraints(constraints: BoxConstraints): Bool {
+    w = constraints.maxWidth;
+    h = constraints.maxHeight;
+    this.minWidth.map(v -> w >= v).default(true) &&
+      this.maxWidth.map(v -> w <= v).default(true) &&
+      this.minHeight.map(v -> h >= v).default(true) &&
+      this.maxHeight.map(v -> h <= v).default(true)
+  }
+
+  fun hasSizeCondition(): Bool {
+    this.minWidth.isSome() ||
+      this.maxWidth.isSome() ||
+      this.minHeight.isSome() ||
+      this.maxHeight.isSome()
+  }
+
+  fun toString(): String {
+    parts = mutable Vector<String>[];
+    this.output.each(o -> parts.push(`output: ${o}`));
+    this.colorScheme.each(c -> parts.push(`color-scheme: ${c}`));
+    this.reducedMotion.each(r -> parts.push(`reduced-motion: ${r}`));
+    this.pointer.each(p -> parts.push(`pointer: ${p}`));
+    this.minWidth.each(v -> parts.push(`min-width: ${v}px`));
+    this.maxWidth.each(v -> parts.push(`max-width: ${v}px`));
+    this.minHeight.each(v -> parts.push(`min-height: ${v}px`));
+    this.maxHeight.each(v -> parts.push(`max-height: ${v}px`));
+    if (parts.isEmpty()) "(all)" else `(${parts.join(" and ")})`
+  }
+}
+
+class AdaptiveCase{when: MediaQuery, child: Value<Node>}
+
+// Overrides the display media for a subtree.
+class MediaScope{media: Value<Media>, child: Value<Node>} extends Node
+
+// Shows the child of the first case whose `when` matches, or `fallback`.
+// Cases are tried in order, so list the most specific first.
+// Each case gets a stable child key (`case-<index>`, `fallback`): the element
+// state of a case (scroll offset, caret, ...) is kept while another case is
+// shown, as long as the media keeps it expanded.
+class Adaptive{
+  cases: Array<AdaptiveCase>,
+  fallback: ?Value<Node> = None(),
+} extends Node
+
+fun adaptiveCaseKey(index: Int): ChildKey {
+  NamedKey(`case-${index}`)
+}
+
+const adaptiveFallbackKey: ChildKey = NamedKey("fallback");
+
+// Stage 1: the cases kept for `media`, with their stable child keys.
+fun adaptiveExpandedChildren(
+  context: mutable SKStore.Context,
+  node: Adaptive,
+  optMedia: ?Media,
+): Array<(ChildKey, Node)> {
+  out = mutable Vector<(ChildKey, Node)>[];
+  for (i in Range(0, node.cases.size())) {
+    c = node.cases[i];
+    if (optMedia.map(m -> c.when.matchesMedia(m)).default(true)) {
+      out.push((adaptiveCaseKey(i), c.child.get(context)))
+    }
+  };
+  node.fallback.each(fb -> out.push((adaptiveFallbackKey, fb.get(context))));
+  out.toArray()
+}
+
+// Stage 2: the expanded child to lay out under `constraints`, if any.
+fun adaptiveSelectedChild(
+  element: Element,
+  node: Adaptive,
+  constraints: BoxConstraints,
+): ?ElementId {
+  expanded = element.childIds;
+  for (i in Range(0, node.cases.size())) {
+    cid = element.id.child(adaptiveCaseKey(i));
+    if (
+      expanded.contains(cid) &&
+      node.cases[i].when.matchesConstraints(constraints)
+    ) {
+      return Some(cid)
+    }
+  };
+  fbId = element.id.child(adaptiveFallbackKey);
+  if (expanded.contains(fbId)) Some(fbId) else None()
+}
+
+fun layoutAdaptive(
+  context: mutable SKStore.Context,
+  node: Adaptive,
+  element: Element,
+  constraints: BoxConstraints,
+  layouter: Layouter,
+): LayoutResult {
+  adaptiveSelectedChild(element, node, constraints) match {
+  | None() -> LayoutResult(constraints.smallest())
+  | Some(childId) ->
+    size = layouter.measure(context, childId, constraints);
+    LayoutResult(
+      constraints.constrain(size),
+      Array[ChildPlacement(childId, Geometry.Offset::zero, constraints)],
+    )
+  }
+}
+
+module end;

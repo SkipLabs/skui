@@ -704,6 +704,7 @@ class Pipeline private (
   rootNodeHdl: SKStore.EHandle<SKStore.UnitID, NodeFile>,
   windowSizeHdl: SKStore.EHandle<SKStore.UnitID, WindowSizeFile>,
   themeHdl: SKStore.EHandle<SKStore.UnitID, Theme>,
+  mediaHdl: SKStore.EHandle<SKStore.UnitID, Media>,
   pointerHdl: SKStore.EHandle<SKStore.UnitID, PointerFact>,
   focusHdl: SKStore.EHandle<SKStore.UnitID, FocusFact>,
   cursorHdl: SKStore.EHandle<SKStore.UnitID, CursorFact>,
@@ -734,6 +735,7 @@ class Pipeline private (
     optFonts: ?FontStore = None(),
     optLocale: ?LocaleStore = None(),
     optAnimations: ?AnimationStore = None(),
+    optMedia: ?Media = None(),
   ): Pipeline {
     baseDir = moduleDir(prefix);
     rootNodeHdl = makeInputDir(
@@ -756,6 +758,13 @@ class Pipeline private (
       context,
       baseDir.sub("theme"),
       Array[(SKStore.UnitID::singleton, optTheme.default(Theme::default()))],
+    );
+    mediaHdl = makeInputDir(
+      SKStore.UnitID::keyType,
+      Media::type,
+      context,
+      baseDir.sub("media"),
+      Array[(SKStore.UnitID::singleton, optMedia.default(Media::screen))],
     );
     pointerHdl = makeInputDir(
       SKStore.UnitID::keyType,
@@ -808,6 +817,7 @@ class Pipeline private (
       rootNodeHdl,
       windowSizeHdl,
       statesHdl,
+      mediaHdl,
       baseDir.sub("elements"),
     );
     elementThemesHdl = buildElementThemesDir(
@@ -988,6 +998,7 @@ class Pipeline private (
       rootNodeHdl,
       windowSizeHdl,
       themeHdl,
+      mediaHdl,
       pointerHdl,
       focusHdl,
       cursorHdl,
@@ -1078,6 +1089,11 @@ class Pipeline private (
       SKStore.UnitID::singleton,
       WindowSizeFile(size),
     )
+  }
+
+  // Updates the root display media (outside of reactive computations).
+  fun setMedia(context: mutable SKStore.Context, media: Media): void {
+    writeValue(context, this.mediaHdl, SKStore.UnitID::singleton, media)
   }
 
   // Updates the root theme (outside of reactive computations).
