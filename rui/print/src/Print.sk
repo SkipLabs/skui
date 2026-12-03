@@ -1,0 +1,162 @@
+module RUiPrint;
+
+// ============================================================================
+// Print rendering for RUi: lays out and paints a node tree on a page with the
+// `Media::print` display media, offscreen (EGL surfaceless + framebuffer, see
+// `GLOffscreen`), and returns the page as an image that can be saved as PNG.
+//
+// Print media reaches the whole tree: `Adaptive` cases with
+// `output => Some(PrintOutput())` are selected, `MediaComponent`s render
+// their print view, and skins get it in `resolveStyleFor` / `PaintContext`.
+// The page is one image (no pagination yet): content taller than the page is
+// clipped as it would be by a window.
+// ============================================================================
+
+// Page size in millimeters; laid out in CSS pixels (96 per inch).
+class PageSize(name: String, widthMm: Float, heightMm: Float) uses Show {
+  const a4: PageSize = PageSize("A4", 210.0, 297.0);
+  const a5: PageSize = PageSize("A5", 148.0, 210.0);
+  const a3: PageSize = PageSize("A3", 297.0, 420.0);
+  const letter: PageSize = PageSize("Letter", 215.9, 279.4);
+  const legal: PageSize = PageSize("Legal", 215.9, 355.6);
+
+  fun landscape(): PageSize {
+    PageSize(`${this.name} landscape`, this.heightMm, this.widthMm)
+  }
+
+  // Layout size of the page in CSS pixels.
+  fun widthPx(): Int {
+    Math.round(this.widthMm / 25.4 * 96.0).toInt()
+  }
+
+  fun heightPx(): Int {
+    Math.round(this.heightMm / 25.4 * 96.0).toInt()
+  }
+
+  fun toString(): String {
+    `${this.name} (${this.widthMm} x ${this.heightMm} mm)`
+  }
+}
+
+class PrintOptions{
+  page: PageSize = PageSize::a4,
+  // Resolution of the output image; layout stays in CSS pixels (96 dpi).
+  dpi: Float = 150.0,
+  media: RUi.Media = RUi.Media::print,
+  // Defaults to `RUi.Theme::default()` (dark text on a light surface).
+  theme: ?RUi.Theme = None(),
+  fonts: ?RUi.FontStore = None(),
+  // SKStore directory prefix: must be unique per Printer in a context.
+  prefix: String = "print",
+}
+
+// A print pipeline over `root`. Keep it to print again after changing props
+// or the root (`pipeline.setRoot`): only what changed is laid out and
+// painted again.
+class Printer private (
+  options: PrintOptions,
+  pipeline: RUi.Pipeline,
+  renderer: GLRender.ReactiveRenderer<RUi.ElementId>,
+) {
+  static fun create(
+    context: mutable SKStore.Context,
+    root: RUi.Node,
+    options: PrintOptions = PrintOptions{},
+  ): Printer {
+    page = options.page;
+    pipeline = RUi.Pipeline::create(
+      context,
+      root,
+      Geometry.Size(page.widthPx().toFloat(), page.heightPx().toFloat()),
+      SKUIGL.DrawableSupport(SKUI.pictureToTexturable),
+      options.prefix,
+      options.theme,
+      options.fonts,
+      None(),
+      None(),
+      Some(options.media),
+    );
+    renderer = GLRender.ReactiveRenderer::create(
+      RUi.ElementId::keyType,
+      context,
+      pipeline.paintHdl,
+      p ~> p.drawables,
+      RUi.stageDir(options.prefix, "print-gl"),
+    );
+    context.update();
+    Printer(options, pipeline, renderer)
+  }
+
+  // Device pixels per CSS pixel of the output image.
+  fun ratio(): Float {
+    this.options.dpi / 96.0
+  }
+
+  // Renders the page. Returns None() when no OpenGL implementation is
+  // available.
+  fun render(context: mutable SKStore.Context): ?Ui.Image {
+    w = this.options.page.widthPx();
+    h = this.options.page.heightPx();
+    ratio = this.ratio();
+    GLOffscreen.beginFrame(w, h, ratio) match {
+    | None() -> None()
+    | Some(ctx) ->
+      _ = this.renderer.ensureContext(context, ctx);
+      context.update();
+      slots = this.pipeline.visibleSlots(context).map(toRenderSlot);
+      this.renderer.drawSlots(context, ctx, slots, w, h, ratio);
+      Some(GLOffscreen.readFrame(ctx, w, h, ratio))
+    }
+  }
+
+  // Renders the page and writes it to `path` as PNG. Returns false when no
+  // OpenGL implementation is available.
+  fun renderToPng(context: mutable SKStore.Context, path: String): Bool {
+    this.render(context) match {
+    | Some(image) ->
+      writePNG(image, path);
+      true
+    | None() -> false
+    }
+  }
+}
+
+private fun toRenderSlot(
+  s: RUi.VisibleSlot,
+): GLRender.RenderSlot<RUi.ElementId> {
+  optXf = if (s.transform.isIdentity()) {
+    None()
+  } else {
+    Some(
+      GLRender.AffineTransform(
+        s.transform.scaleX,
+        s.transform.skewX,
+        s.transform.skewY,
+        s.transform.scaleY,
+        s.transform.translateX,
+        s.transform.translateY,
+      ),
+    )
+  };
+  GLRender.RenderSlot(
+    s.id,
+    s.offset,
+    s.depth.order,
+    s.depth.z,
+    s.optClip.map(c -> GLRender.Clip(c.rect, c.radius)),
+    s.opacity,
+    optXf,
+  )
+}
+
+// Prints `root` once on a page and returns the image (None() without
+// OpenGL).
+fun printToImage(
+  context: mutable SKStore.Context,
+  root: RUi.Node,
+  options: PrintOptions = PrintOptions{},
+): ?Ui.Image {
+  Printer::create(context, root, options).render(context)
+}
+
+module end;

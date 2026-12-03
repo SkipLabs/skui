@@ -300,6 +300,15 @@ Components read it through `MediaComponent{render: (Context, Media) ~> Node}`,
 expanded like `Component` (its own expansion boundary) with the media of its
 position in the tree, and rendered again when that media changes.
 
+Printing (`rui/print`, module `RUiPrint`) runs the same tree in its own
+pipeline with `Media::print`, laid out at the page size in CSS pixels (A4 is
+794 x 1123), and renders it offscreen (`GLOffscreen.beginFrame` /
+`readFrame`) at the requested dpi through the incremental
+`GLRender.ReactiveRenderer`. `Printer.render` returns the page as an image;
+`renderToPng` writes it as PNG. A page is a single image: there is no
+pagination yet. `ruidemo print --out page.png [--dpi 150] [--landscape]`
+prints a sample report.
+
 ## 6. Skins and themes
 
 ### 6.1 Skin
