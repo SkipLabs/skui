@@ -448,4 +448,62 @@ fun skinsReadTheElementMedia(): void {
   T.expectEq(colorOf(doc), Colors.black(), "root media switched to print");
 }
 
+private fun mediaLabel(key: String): RUi.Node {
+  RUi.MediaComponent{
+    key => Some(key),
+    render => (_ctx, media) ~> {
+      text = media.output match {
+      | RUi.PrintOutput() -> "Printed copy"
+      | RUi.TerminalOutput() -> "Terminal view"
+      | RUi.ScreenOutput() -> "Screen view"
+      };
+      RUi.Text{key => Some("txt"), text => RUi.Const(text)}
+    },
+  }
+}
+
+@test
+fun mediaComponentRendersForItsMedia(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.VerticalAxis()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          mediaLabel("mc"),
+          RUi.MediaScope{
+            key => Some("tui"),
+            media => RUi.Const(RUi.Media::terminal),
+            child => RUi.Const(mediaLabel("mc")),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 200.0),
+    MockSupport(),
+    "media-component",
+  );
+  context.update();
+
+  textAt = (id: RUi.ElementId) ->
+    pipe.elementsHdl.unsafeGet(context, id).node match {
+    | RUi.Text{text} -> text.get(context)
+    | _ -> "<not a Text>"
+    };
+  mc = RUi.ElementId::root.childNamed("mc");
+  scoped = RUi.ElementId::root.childNamed("tui").childNamed("mc");
+
+  T.expectEq(textAt(mc), "Screen view", "root media");
+  T.expectEq(textAt(scoped), "Terminal view", "MediaScope media");
+
+  pipe.setMedia(context, RUi.Media::print);
+  context.update();
+  T.expectEq(textAt(mc), "Printed copy", "re-rendered on media change");
+  T.expectEq(textAt(scoped), "Terminal view", "scope still wins");
+}
+
 module end;

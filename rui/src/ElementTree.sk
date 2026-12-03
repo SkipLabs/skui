@@ -147,7 +147,8 @@ fun nodeKeyedChildren(
     // Expanded dynamically in `collectSegment` using editor state & document
     // folding projection so each visible line has its own `CodeLine` SKStore key.
     Array[]
-  | Component _ ->
+  | Component _
+  | MediaComponent _ ->
     invariant_violation(
       "RUi: Component must be expanded before nodeKeyedChildren",
     )
@@ -171,6 +172,7 @@ private class BoundarySeed(
 private fun isExpansionBoundary(node: Node): Bool {
   node match {
   | Component _
+  | MediaComponent _
   | Scroll _
   | Split _
   | CodeEditor _
@@ -261,9 +263,12 @@ private fun collectSegment(
   | Some(_) -> inheritedParentData
   | None() -> rawNode.parentData
   };
-  while (node is Component _) {
-    comp = node as Component _;
-    !node = comp.render(context);
+  while (node is Component _ || node is MediaComponent _) {
+    !node = node match {
+    | Component{render} -> render(context)
+    | MediaComponent{render} -> render(context, media)
+    | other -> other
+    };
     if (parentData is None()) {
       !parentData = node.parentData
     }
