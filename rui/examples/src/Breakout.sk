@@ -7,7 +7,8 @@ module RUiDemo;
 //   - Move mouse (or ArrowLeft / ArrowRight / A / D) to steer the paddle
 //   - Left-click (or Space / Enter) to launch the ball / restart
 // Features:
-//   - 3 handcrafted levels (Classic Arcade, Diamond Fortress, Space Invader)
+//   - 5 handcrafted levels (Classic Arcade, Diamond Fortress, Space Invader,
+//     Skip logo, Mistral AI pixel logo)
 //   - Armored 2-HP steel bricks with cracked state
 //   - Angle-controlled paddle bounce + sub-stepped AABB-circle collision
 //   - Falling power-up capsules (Wide Paddle, Multi-Ball, +1 Life)
@@ -21,6 +22,7 @@ const bkPaddleH: Float = 14.0;
 const bkBallR: Float = 7.0;
 const bkBrickW: Float = 52.0;
 const bkBrickH: Float = 18.0;
+const bkLevelCount: Int = 5;
 
 class BkBrick(
   id: Int,
@@ -190,6 +192,60 @@ private fun makeBreakoutAtlas(): R2D.SpriteAtlas {
     .withRegion("spark", 160, 0, 16, 16)
 }
 
+// Builds a centered brick formation from ASCII art:
+//   '.' = empty, '#' = armored 2-HP brick, anything else = 1-HP brick.
+private fun bkPatternBricks(
+  pattern: Array<String>,
+  cellW: Float,
+  cellH: Float,
+  gap: Float,
+  startY: Float,
+  pointsPerHp: Int,
+  colorAt: (Int, Int) -> .Color,
+): Array<BkBrick> {
+  cols = pattern.foldl((acc, row) -> Math.max(acc, row.length()), 0);
+  totalW = cols.toFloat() * cellW + (cols - 1).toFloat() * gap;
+  startX = (bkArenaW - totalW) * 0.5;
+  out = mutable Vector<BkBrick>[];
+  for (r in Range(0, pattern.size())) {
+    chars = pattern[r].chars().collect(Array);
+    for (c in Range(0, chars.size())) {
+      ch = chars[c];
+      if (ch != '.') {
+        hp = if (ch == '#') 2 else 1;
+        out.push(
+          BkBrick(
+            out.size(),
+            startX + c.toFloat() * (cellW + gap),
+            startY + r.toFloat() * (cellH + gap),
+            cellW,
+            cellH,
+            hp,
+            hp,
+            colorAt(r, c),
+            hp * pointsPerHp,
+          ),
+        )
+      }
+    }
+  };
+  out.toArray()
+}
+
+// Scales ASCII art: each char becomes an `sx` x `sy` block.
+private fun bkScalePattern(
+  pattern: Array<String>,
+  sx: Int,
+  sy: Int,
+): Array<String> {
+  out = mutable Vector<String>[];
+  for (row in pattern) {
+    line = row.chars().map(ch -> ch.toString().repeat(sx)).collect(Array).join("");
+    for (_ in Range(0, sy)) out.push(line)
+  };
+  out.toArray()
+}
+
 private fun makeLevelBricks(level: Int): Array<BkBrick> {
   palette = Array[
     .Color::rgbaInt(239, 68, 68), // coral red
@@ -239,6 +295,53 @@ private fun makeLevelBricks(level: Int): Array<BkBrick> {
         }
       }
     }
+  } else if (level == 4) {
+    // Level 4: Skip logo ("SkiP" pixel wordmark, sampled at 26x10 bricks,
+    // armored dot on the "i").
+    skipRed = .Color::rgbaInt(214, 47, 13);
+    return bkPatternBricks(
+      Array[
+        "..XXXXXX.XX......##..XXXXX",
+        "..XXXXXX.XX......##..XXXXX",
+        "XX.......XX..XX.....XX..XX",
+        "XX.......XX.XXX.....XX..XX",
+        "XXXXXXXX.XXXXX...XX.XXXXXX",
+        "XXXXXXXX.XXXXXX..XX.XXXXXX",
+        "......XX.XXXXXX..XX.XX....",
+        "......XX.XXXXXX..XX.XX....",
+        "XXXXXXXX.XX..XX..XX.XX....",
+        "XXXXXXXX.XX..XX..XX.XX....",
+      ],
+      21.0,
+      20.0,
+      3.0,
+      64.0,
+      50,
+      (_r, _c) -> skipRed,
+    )
+  } else if (level == 5) {
+    // Level 5: Mistral AI pixel "M" (7x5 blocks, one gradient stripe per row,
+    // armored feet). Each logo block is 2x3 bricks.
+    stripes = Array[
+      .Color::rgbaInt(255, 216, 0),
+      .Color::rgbaInt(255, 175, 0),
+      .Color::rgbaInt(255, 130, 5),
+      .Color::rgbaInt(250, 80, 15),
+      .Color::rgbaInt(225, 5, 0),
+    ];
+    return bkPatternBricks(
+      bkScalePattern(
+        Array[".X...X.", ".XX.XX.", ".XXXXX.", ".X.X.X.", "###.###"],
+        2,
+        3,
+      ),
+      36.0,
+      18.0,
+      3.0,
+      52.0,
+      40,
+      (r, _c) -> stripes[r / 3],
+    )
   } else {
     // Level 3: Classic Space Invader pixel-art formation!
     pattern = Array[
@@ -305,7 +408,7 @@ private fun launchStuckBalls(st: BreakoutState): BreakoutState {
   };
   if (st.phase == 1) {
     nextLvl = st.level + 1;
-    if (nextLvl > 3) {
+    if (nextLvl > bkLevelCount) {
       return st with {phase => 3}
     };
     return makeInitialBreakoutState(nextLvl, st.score, st.bestScore, st.lives)
@@ -565,7 +668,7 @@ private fun stepBreakoutPhysics(
   // Check ball loss or level completion.
   nextPhase = 0;
   if (bricks.isEmpty()) {
-    !nextPhase = if (st.level >= 3) 3 else 1
+    !nextPhase = if (st.level >= bkLevelCount) 3 else 1
   } else if (curBalls.isEmpty()) {
     !lives = lives - 1;
     !combo = 0;
@@ -786,7 +889,7 @@ fun buildBreakoutDemo(
     } else {
       ""
     };
-    `LVL ${st.level}/3   SCORE: ${st.score}   BEST: ${st.bestScore}   LIVES: ${
+    `LVL ${st.level}/${bkLevelCount}   SCORE: ${st.score}   BEST: ${st.bestScore}   LIVES: ${
       st.lives
     }${comboStr}${wideStr}`
   });
@@ -859,7 +962,7 @@ fun buildBreakoutDemo(
                 mode => RUi.Const(RUi.StrokedButtonMode()),
                 onPress => Some(ctx ~> {
                   cur = stateProp.unsafeGet(ctx);
-                  nl = if (cur.level >= 3) 1 else cur.level + 1;
+                  nl = if (cur.level >= bkLevelCount) 1 else cur.level + 1;
                   stateProp.set(
                     ctx,
                     makeInitialBreakoutState(
