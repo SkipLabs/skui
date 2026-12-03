@@ -1859,7 +1859,70 @@ class Pipeline private (
     if (this.animations.syncWatchers(context)) {
       context.update()
     };
+    this.reconcileFocus(context);
     hostEffects.toArray()
+  }
+
+  // Keeps focus on a shown element when an `Adaptive` switches views (resize,
+  // media or prop change): when the focused element is no longer placed and
+  // sits in a case of a placed `Adaptive`, focus moves to the element at the
+  // same relative key path in the case now shown, else to the first focusable
+  // element of that case, else nowhere. Called by `dispatchBatch`; hosts call
+  // it after `setWindowSize` / `setMedia` + `context.update()`.
+  fun reconcileFocus(context: mutable SKStore.Context): void {
+    assertOutsideComputation(context);
+    focused = this.focusHdl.unsafeGet(
+      context,
+      SKStore.UnitID::singleton,
+    ).optFocused;
+    fid = focused match {
+    | Some(id) -> id
+    | None() -> return void
+    };
+    isPlaced = (id: ElementId) ->
+      this.geometryHdl.unsafeMaybeGet(context, id).isSome();
+    if (isPlaced(fid)) return void;
+    caseRoot = fid;
+    loop {
+      parentId = caseRoot.parent() match {
+      | Some(p) -> p
+      | None() -> return void
+      };
+      isAdaptive = this.elementsHdl.unsafeMaybeGet(context, parentId) match {
+      | Some(el) -> el.node is Adaptive _
+      | None() -> false
+      };
+      if (isAdaptive && isPlaced(parentId)) {
+        el = this.elementsHdl.unsafeGet(context, parentId);
+        relPath = fid.relativeTo(caseRoot).default(Array[]);
+        target: ?ElementId = el.childIds.find(isPlaced).flatMap(shown -> {
+          same = shown.descend(relPath);
+          sameFocusable = this.semanticsHdl.unsafeMaybeGet(
+            context,
+            same,
+          ) match {
+          | Some(sem) -> sem.focusable && !sem.disabled
+          | None() -> false
+          };
+          if (sameFocusable) {
+            Some(same)
+          } else {
+            candidates = mutable Vector<ElementId>[];
+            this.collectFocusable(context, shown, candidates);
+            if (candidates.isEmpty()) None() else Some(candidates[0])
+          }
+        });
+        writeValue(
+          context,
+          this.focusHdl,
+          SKStore.UnitID::singleton,
+          FocusFact(target),
+        );
+        context.update();
+        return void
+      };
+      !caseRoot = parentId
+    }
   }
 
   // Returns visible elements sorted back to front by depth order without

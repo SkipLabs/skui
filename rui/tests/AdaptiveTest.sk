@@ -237,4 +237,126 @@ fun mediaQueryMatching(): void {
   T.expectTrue(RUi.MediaQuery::always.matchesMedia(RUi.Media::terminal), "all")
 }
 
+private fun buttonRow(keys: Array<String>): RUi.Node {
+  RUi.Flex{
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        keys.map(k ->
+          (RUi.Button{key => Some(k), text => RUi.Const(k)} : RUi.Node)
+        ),
+      ),
+    ),
+  }
+}
+
+// Wide view: buttons a, b. Narrow view: buttons a, c.
+private fun focusPipeline(
+  context: mutable SKStore.Context,
+  prefix: String,
+): RUi.Pipeline {
+  root = RUi.Adaptive{
+    cases => Array[
+      RUi.AdaptiveCase{
+        when => RUi.MediaQuery{minWidth => Some(300.0)},
+        child => RUi.Const(buttonRow(Array["a", "b"])),
+      },
+    ],
+    fallback => Some(RUi.Const(buttonRow(Array["a", "c"]))),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(600.0, 200.0),
+    MockSupport(),
+    prefix,
+  );
+  context.update();
+  pipe
+}
+
+private fun focusedId(
+  context: mutable SKStore.Context,
+  pipe: RUi.Pipeline,
+): ?RUi.ElementId {
+  pipe.focusHdl.unsafeGet(context, SKStore.UnitID::singleton).optFocused
+}
+
+@test
+fun adaptiveSwitchKeepsFocusOnSameKey(): void {
+  context = SKStore.Context::create{}.mclone();
+  pipe = focusPipeline(context, "adaptive-focus-same");
+  rootId = RUi.ElementId::root;
+  pipe.setFocus(context, Some(rootId.childNamed("case-0").childNamed("a")));
+  context.update();
+
+  pipe.setWindowSize(context, Geometry.Size(200.0, 200.0));
+  context.update();
+  pipe.reconcileFocus(context);
+  T.expectEq(
+    focusedId(context, pipe),
+    Some(rootId.childNamed("fallback").childNamed("a")),
+    "focus follows key 'a' into the narrow view",
+  )
+}
+
+@test
+fun adaptiveSwitchMovesFocusToFirstFocusable(): void {
+  context = SKStore.Context::create{}.mclone();
+  pipe = focusPipeline(context, "adaptive-focus-first");
+  rootId = RUi.ElementId::root;
+  pipe.setFocus(context, Some(rootId.childNamed("case-0").childNamed("b")));
+  context.update();
+
+  pipe.setWindowSize(context, Geometry.Size(200.0, 200.0));
+  context.update();
+  pipe.reconcileFocus(context);
+  T.expectEq(
+    focusedId(context, pipe),
+    Some(rootId.childNamed("fallback").childNamed("a")),
+    "no 'b' in the narrow view: first focusable",
+  );
+
+  // A placed focus is left untouched.
+  pipe.reconcileFocus(context);
+  T.expectEq(
+    focusedId(context, pipe),
+    Some(rootId.childNamed("fallback").childNamed("a")),
+    "stable",
+  )
+}
+
+@test
+fun adaptiveTerminalMediaFromPipeline(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = RUi.Adaptive{
+    cases => Array[
+      RUi.AdaptiveCase{
+        when => RUi.MediaQuery{output => Some(RUi.TerminalOutput())},
+        child => RUi.Const(adaptiveText("tui", "Cells")),
+      },
+    ],
+    fallback => Some(RUi.Const(adaptiveText("gpu", "Pixels"))),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(80.0, 24.0),
+    MockSupport(),
+    "adaptive-terminal",
+    None(),
+    None(),
+    None(),
+    None(),
+    Some(RUi.Media::terminal),
+  );
+  context.update();
+  rootId = RUi.ElementId::root;
+  T.expectTrue(isPlaced(context, pipe, rootId.childNamed("case-0")), "tui");
+  T.expectFalse(
+    isPlaced(context, pipe, rootId.childNamed("fallback")),
+    "screen fallback not placed",
+  )
+}
+
 module end;

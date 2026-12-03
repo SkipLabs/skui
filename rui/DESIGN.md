@@ -284,6 +284,12 @@ Each case has a stable child key (`case-<index>`, `fallback`). Cases kept by
 the media stay expanded, so their element state (scroll offset, caret) is
 preserved while another case is shown. Application state belongs in props.
 
+When a switch unplaces the focused element, `Pipeline.reconcileFocus` (run
+by `dispatchBatch`, and by hosts after a resize) moves focus to the element
+at the same key path in the case now shown, else to its first focusable
+element. Views that should keep focus across a switch reuse the same keys.
+`rtui` pipelines declare `TerminalOutput` media (`tuiMedia`).
+
 ## 6. Skins and themes
 
 ### 6.1 Skin
