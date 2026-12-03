@@ -58,12 +58,13 @@ fun reduceElement(
     reduceTextEditor(context, element.id, ed, rect, state, event)
   | ce @ CodeEditor _ ->
     reduceCodeEditor(context, element.id, ce, rect, state, event)
-  | cv @ Canvas _ -> reduceCanvas(cv, rect, state, event)
+  | cv @ Canvas _ -> reduceCanvas(element.id, cv, rect, state, event)
   | _ -> Reduced::ignored(state)
   }
 }
 
 private fun reduceCanvas(
+  id: ElementId,
   cv: Canvas,
   rect: Geometry.Rect,
   state: ElementState,
@@ -99,7 +100,10 @@ private fun reduceCanvas(
         true,
         false,
         false,
-        Array[Notify(ctx ~> cb(ctx, local, sz, button))],
+        Array[
+          (SetFocus(Some(id)) : Effect),
+          Notify(ctx ~> cb(ctx, local, sz, button)),
+        ],
       )
     | None() -> Reduced::ignored(state)
     }
@@ -265,7 +269,15 @@ private fun reduceScroll(
         Array[(SetFocus(Some(id)) : Effect)],
       )
     };
-    Reduced::ignored(st)
+    // Clicking anywhere inside a scrollable area focuses it so keyboard
+    // navigation (Arrows / PageUp / PageDown / Home / End) scrolls smoothly,
+    // and notifies optional `onPointerDown` (e.g. Table row selection).
+    effs = mutable Vector<Effect>[(SetFocus(Some(id)) : Effect)];
+    scr.onPointerDown.each(cb -> {
+      local = position - rect.topLeft();
+      cb(context, local, st.offsetX, st.offsetY).each(e -> effs.push(e))
+    });
+    Reduced(st, true, false, false, effs.toArray())
   | PointerMove{position} if (st.draggingAxis != 0) ->
     if (st.draggingAxis == 1 && maxY > 0.0) {
       thumbLen = Math.max(
@@ -301,7 +313,29 @@ private fun reduceScroll(
     };
     (nextX, nextY) = clampXY(st.offsetX + dx, st.offsetY + dy);
     Reduced(ScrollState(nextX, nextY), true)
-  | KeyDown{key} ->
+  | KeyDown{key, modifiers} ->
+    scr.onKeyDown match {
+    | Some(cb) ->
+      (handled, optNextY, optEff) = cb(
+        context,
+        key,
+        modifiers,
+        st.offsetY,
+        rect.height(),
+      );
+      if (handled) {
+        nextSt = optNextY match {
+        | Some(ny) ->
+          (cx, cy) = clampXY(st.offsetX, ny);
+          ScrollState(cx, cy)
+        | None() -> st
+        };
+        effs = mutable Vector<Effect>[(SetFocus(Some(id)) : Effect)];
+        optEff.each(e -> effs.push(e));
+        return Reduced(nextSt, true, false, false, effs.toArray())
+      }
+    | None() -> void
+    };
     (dx, dy, matched) = key match {
     | KeyArrowUp() -> (0.0, -unit, true)
     | KeyArrowDown() -> (0.0, unit, true)

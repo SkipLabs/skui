@@ -1,0 +1,384 @@
+module RTui;
+
+// ============================================================================
+// Cell-Metric Incremental Markdown Viewer (`Markdown.sk`)
+//
+// Shares a live `RUi.TextDocument` with `RUi.CodeEditor`:
+// - Each visible line renders in its own SKStore `Component` keyed by stable
+//   line `IID`, so editing line k in the editor updates ONLY `md-line-<k>`!
+// - Uses exact 1-row cell metrics (`tuiFont` / `tuiBoldFont` / `tuiItalicFont`)
+//   and high-contrast palettes for both Dark and Light terminal themes.
+// ============================================================================
+
+fun isDarkSurface(bg: .Color): Bool {
+  (bg.red * 0.299 + bg.green * 0.587 + bg.blue * 0.114) < 0.5
+}
+
+// High-contrast syntax highlighting palette adapting automatically to dark or
+// light terminal surfaces.
+fun tuiSyntaxColor(kind: RUi.TokenKind, dark: Bool): .Color {
+  if (dark) {
+    kind match {
+    | RUi.TokKeyword() ->
+      .Color::rgbaInt(192, 132, 252) // violet
+    | RUi.TokType() ->
+      .Color::rgbaInt(56, 189, 248) // sky cyan
+    | RUi.TokNumber() ->
+      .Color::rgbaInt(251, 191, 36) // amber
+    | RUi.TokString() ->
+      .Color::rgbaInt(74, 222, 128) // emerald
+    | RUi.TokComment() ->
+      .Color::rgbaInt(148, 163, 184) // slate
+    | RUi.TokOperator() ->
+      .Color::rgbaInt(248, 113, 113) // soft coral
+    | RUi.TokBracket() ->
+      .Color::rgbaInt(253, 224, 71) // soft yellow
+    | RUi.TokHeading() ->
+      .Color::rgbaInt(125, 211, 252) // bright cyan
+    | RUi.TokStrong() ->
+      .Color::rgbaInt(248, 250, 252) // pure white
+    | RUi.TokEmphasis() ->
+      .Color::rgbaInt(253, 186, 116) // peach
+    | RUi.TokCode() ->
+      .Color::rgbaInt(244, 114, 182) // pink
+    | RUi.TokLink() ->
+      .Color::rgbaInt(96, 165, 250) // blue
+    | RUi.TokQuote() ->
+      .Color::rgbaInt(148, 163, 184) // slate
+    | RUi.TokListBullet() ->
+      .Color::rgbaInt(52, 211, 153) // mint
+    | RUi.TokWhitespace() -> .Color::rgbaInt(100, 116, 139)
+    | RUi.TokPlain() ->
+      .Color::rgbaInt(241, 245, 249) // crisp light
+    }
+  } else {
+    kind match {
+    | RUi.TokKeyword() ->
+      .Color::rgbaInt(124, 58, 237) // deep violet
+    | RUi.TokType() ->
+      .Color::rgbaInt(3, 105, 161) // deep cyan
+    | RUi.TokNumber() ->
+      .Color::rgbaInt(180, 83, 9) // dark amber
+    | RUi.TokString() ->
+      .Color::rgbaInt(21, 128, 61) // forest green
+    | RUi.TokComment() ->
+      .Color::rgbaInt(100, 116, 139) // slate
+    | RUi.TokOperator() ->
+      .Color::rgbaInt(185, 28, 28) // crimson
+    | RUi.TokBracket() ->
+      .Color::rgbaInt(161, 98, 7) // ochre
+    | RUi.TokHeading() ->
+      .Color::rgbaInt(29, 78, 216) // royal blue
+    | RUi.TokStrong() ->
+      .Color::rgbaInt(15, 23, 42) // ink
+    | RUi.TokEmphasis() ->
+      .Color::rgbaInt(154, 52, 18) // burnt orange
+    | RUi.TokCode() ->
+      .Color::rgbaInt(190, 24, 93) // magenta
+    | RUi.TokLink() ->
+      .Color::rgbaInt(37, 99, 235) // blue
+    | RUi.TokQuote() ->
+      .Color::rgbaInt(71, 85, 105) // slate
+    | RUi.TokListBullet() ->
+      .Color::rgbaInt(15, 118, 110) // teal
+    | RUi.TokWhitespace() -> .Color::rgbaInt(148, 163, 184)
+    | RUi.TokPlain() ->
+      .Color::rgbaInt(15, 23, 42) // crisp ink
+    }
+  }
+}
+
+private fun renderTuiMdInlines(
+  keyPrefix: String,
+  text: String,
+  dark: Bool,
+): RUi.Node {
+  spans = RUi.parseMarkdownInlines(text);
+  fg = if (dark) .Color::rgbaInt(241, 245, 249) else {
+    .Color::rgbaInt(15, 23, 42)
+  };
+  codeCol = if (dark) .Color::rgbaInt(244, 114, 182) else {
+    .Color::rgbaInt(190, 24, 93)
+  };
+  linkCol = if (dark) .Color::rgbaInt(96, 165, 250) else {
+    .Color::rgbaInt(37, 99, 235)
+  };
+  emCol = if (dark) .Color::rgbaInt(253, 186, 116) else {
+    .Color::rgbaInt(154, 52, 18)
+  };
+
+  if (spans.isEmpty()) {
+    return RUi.Text{
+      key => Some(`${keyPrefix}-empty`),
+      text => RUi.Const(text),
+      font => RUi.Const(Some(tuiFont)),
+      color => RUi.Const(Some(fg)),
+      wrapping => RUi.Const(RUi.TextWordWrap()),
+    }
+  };
+  if (spans.size() == 1) {
+    spans[0] match {
+    | RUi.MdPlainSpan(s) ->
+      return RUi.Text{
+        key => Some(`${keyPrefix}-p`),
+        text => RUi.Const(s),
+        font => RUi.Const(Some(tuiFont)),
+        color => RUi.Const(Some(fg)),
+        wrapping => RUi.Const(RUi.TextWordWrap()),
+      }
+    | _ -> void
+    }
+  };
+
+  items = mutable Vector<RUi.Node>[];
+  spans.eachWithIndex((idx, sp) -> {
+    sp match {
+    | RUi.MdPlainSpan(s) ->
+      items.push(
+        RUi.Text{
+          key => Some(`${keyPrefix}-${idx}`),
+          text => RUi.Const(s),
+          font => RUi.Const(Some(tuiFont)),
+          color => RUi.Const(Some(fg)),
+        },
+      )
+    | RUi.MdStrongSpan(s) ->
+      items.push(
+        RUi.Text{
+          key => Some(`${keyPrefix}-${idx}`),
+          text => RUi.Const(s),
+          font => RUi.Const(Some(tuiBoldFont)),
+          color => RUi.Const(
+            Some(if (dark) Colors.white() else .Color::rgbaInt(15, 23, 42)),
+          ),
+        },
+      )
+    | RUi.MdEmphasisSpan(s) ->
+      items.push(
+        RUi.Text{
+          key => Some(`${keyPrefix}-${idx}`),
+          text => RUi.Const(s),
+          font => RUi.Const(Some(tuiItalicFont)),
+          color => RUi.Const(Some(emCol)),
+        },
+      )
+    | RUi.MdCodeSpan(s) ->
+      items.push(
+        RUi.Text{
+          key => Some(`${keyPrefix}-${idx}`),
+          text => RUi.Const(`\`${s}\``),
+          font => RUi.Const(Some(tuiFont)),
+          color => RUi.Const(Some(codeCol)),
+        },
+      )
+    | RUi.MdLinkSpan(lbl, _url) ->
+      items.push(
+        RUi.Text{
+          key => Some(`${keyPrefix}-${idx}`),
+          text => RUi.Const(lbl),
+          font => RUi.Const(Some(tuiFont)),
+          color => RUi.Const(Some(linkCol)),
+          decoration => RUi.Const(
+            RUi.TextDecoration{
+              line => RUi.TextDecorationLine::underline,
+              color => Some(linkCol),
+            },
+          ),
+        },
+      )
+    }
+  });
+  RUi.Wrap{
+    key => Some(`${keyPrefix}-wrap`),
+    spacing => RUi.Const(0.0),
+    runSpacing => RUi.Const(0.0),
+    items => RUi.Const(RUi.NodeList::fromArray(items.toArray())),
+  }
+}
+
+// Live cell-metric Markdown preview bound incrementally to `RUi.TextDocument`.
+fun tuiMarkdownView{
+  key: ?String = None(),
+  parentData: ?RUi.ParentData = None(),
+  document: RUi.TextDocument,
+  dark: RUi.Value<Bool> = RUi.Const(true),
+}: RUi.Node {
+  RUi.Component{
+    key,
+    parentData,
+    render => context ~> {
+      ids = document.lineIds(context);
+      proj = document.foldingProjection(context);
+      isDark = dark.get(context);
+      visCount = proj.visibleCount();
+
+      lineNodes = mutable Vector<RUi.Node>[];
+      for (vRow in Range(0, visCount)) {
+        logIdx = proj.visibleLines[vRow];
+        lid = ids[logIdx];
+        isFoldable = proj.isFoldable(logIdx);
+        isCollapsed = proj.isCollapsed(logIdx);
+        hiddenCount = proj.collapsedHiddenCount(logIdx);
+
+        lineNodes.push(
+          RUi.Component{
+            key => Some(`tmd-line-${lid}`),
+            render => rctx ~> {
+              raw = document.lineById(rctx, lid);
+              trimmed = raw.trim();
+              if (trimmed.isEmpty()) {
+                return RUi.Constrained{
+                  constraints => RUi.Const(
+                    RUi.BoxConstraints::tightFor{height => Some(1.0)},
+                  ),
+                  child => RUi.Const(RUi.Text{text => RUi.Const(" ")}),
+                }
+              };
+              // Fence delimiter line (` ```lang `): render clean header bar.
+              if (trimmed.startsWith("```")) {
+                lang = trimmed.stripPrefix("```").trim();
+                lbl = if (lang.isEmpty()) "────────────" else `─── ${lang} ───`;
+                return RUi.Text{
+                  text => RUi.Const(lbl),
+                  font => RUi.Const(Some(tuiFont)),
+                  color => RUi.Const(
+                    Some(
+                      if (isDark) .Color::rgbaInt(100, 116, 139) else {
+                        .Color::rgbaInt(148, 163, 184)
+                      },
+                    ),
+                  ),
+                }
+              };
+              // Inside fenced code block (check syntax exit state!).
+              syn = document.syntaxForLineId(rctx, lid);
+              if (syn.entryState is RUi.LexFencedCode _) {
+                codeBg = if (isDark) .Color::rgbaInt(15, 23, 42) else {
+                  .Color::rgbaInt(226, 232, 240)
+                };
+                codeFg = tuiSyntaxColor(RUi.TokCode(), isDark);
+                return RUi.Decorated{
+                  decoration => RUi.Const(RUi.BackgroundDec{color => codeBg}),
+                  child => RUi.Const(
+                    RUi.Text{
+                      text => RUi.Const(`  ${raw}`),
+                      font => RUi.Const(Some(tuiFont)),
+                      color => RUi.Const(Some(codeFg)),
+                    },
+                  ),
+                }
+              };
+              // Headings (# .. ######) with clickable fold toggle.
+              if (trimmed.startsWith("#")) {
+                lvl = 0;
+                chars = trimmed.chars().collect(Array);
+                while (lvl < chars.size() && chars[lvl] == '#') !lvl = lvl + 1;
+                title = String::fromChars(
+                  chars.slice(lvl, chars.size()),
+                ).trim();
+                hCol = if (lvl == 1) {
+                  if (isDark) .Color::rgbaInt(56, 189, 248) else {
+                    .Color::rgbaInt(29, 78, 216)
+                  }
+                } else {
+                  if (isDark) .Color::rgbaInt(125, 211, 252) else {
+                    .Color::rgbaInt(3, 105, 161)
+                  }
+                };
+                prefix = if (isFoldable) {
+                  if (isCollapsed) "▸ " else "▾ "
+                } else {
+                  ""
+                };
+                suffix = if (isCollapsed && hiddenCount > 0) {
+                  ` [+${hiddenCount}]`
+                } else {
+                  ""
+                };
+                return RUi.Text{
+                  text => RUi.Const(`${prefix}${title}${suffix}`),
+                  font => RUi.Const(Some(tuiBoldFont)),
+                  color => RUi.Const(Some(hCol)),
+                  decoration => RUi.Const(
+                    if (lvl == 1) {
+                      RUi.TextDecoration{
+                        line => RUi.TextDecorationLine::underline,
+                        color => Some(hCol),
+                      }
+                    } else {
+                      RUi.TextDecoration::none
+                    },
+                  ),
+                }
+              };
+              // Blockquote.
+              if (trimmed.startsWith(">")) {
+                qBody = trimmed.stripPrefix(">").trim();
+                qCol = tuiSyntaxColor(RUi.TokQuote(), isDark);
+                return RUi.Flex{
+                  direction => RUi.Const(Ui.HorizontalAxis()),
+                  gap => RUi.Const(1.0),
+                  items => RUi.Const(
+                    RUi.NodeList::fromArray(
+                      Array[
+                        RUi.Text{
+                          text => RUi.Const("▎"),
+                          color => RUi.Const(Some(qCol)),
+                        },
+                        renderTuiMdInlines("qt", qBody, isDark),
+                      ],
+                    ),
+                  ),
+                }
+              };
+              // Bullet list item.
+              if (
+                trimmed.startsWith("- ") ||
+                trimmed.startsWith("* ") ||
+                trimmed.startsWith("+ ")
+              ) {
+                tChars = trimmed.chars().collect(Array);
+                body = String::fromChars(tChars.slice(2, tChars.size())).trim();
+                bulCol = tuiSyntaxColor(RUi.TokListBullet(), isDark);
+                return RUi.Flex{
+                  direction => RUi.Const(Ui.HorizontalAxis()),
+                  gap => RUi.Const(1.0),
+                  items => RUi.Const(
+                    RUi.NodeList::fromArray(
+                      Array[
+                        RUi.Text{
+                          text => RUi.Const(" •"),
+                          color => RUi.Const(Some(bulCol)),
+                        },
+                        renderTuiMdInlines("li", body, isDark),
+                      ],
+                    ),
+                  ),
+                }
+              };
+              // Paragraph with inline spans.
+              renderTuiMdInlines("p", trimmed, isDark)
+            },
+          },
+        )
+      };
+
+      RUi.Scroll{
+        key => Some("tmd-scroll"),
+        axis => RUi.Const(Ui.VerticalAxis()),
+        scrollUnit => RUi.Const(3.0),
+        child => RUi.Const(
+          RUi.Flex{
+            key => Some("tmd-col"),
+            direction => RUi.Const(Ui.VerticalAxis()),
+            crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+            gap => RUi.Const(0.0),
+            items => RUi.Const(RUi.NodeList::fromArray(lineNodes.toArray())),
+          },
+        ),
+      }
+    },
+  }
+}
+
+module end;

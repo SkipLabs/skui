@@ -127,7 +127,8 @@ fun fullRuiControlsAndBrailleDashboardRenderToCellBuffer(): void {
   T.expectTrue(txt1.contains("Clicks: 0"));
 
   // Locate "+1 Increment" button geometry and click it!
-  incId = RUi.ElementId::root.child(RUi.NamedKey("pad"))
+  incId = RUi.ElementId::root.child(RUi.NamedKey("rtui-ctrl-root"))
+    .child(RUi.NamedKey("pad"))
     .child(RUi.NamedKey("col"))
     .child(RUi.NamedKey("card"))
     .child(RUi.NamedKey("inner"))
@@ -146,7 +147,8 @@ fun fullRuiControlsAndBrailleDashboardRenderToCellBuffer(): void {
   T.expectTrue(buf1.toPlainText().contains("Clicks: 1"));
 
   // Focus the 30-col Input and type past its width -> scrolls horizontally showing tail + `‹`!
-  inpId = RUi.ElementId::root.child(RUi.NamedKey("pad"))
+  inpId = RUi.ElementId::root.child(RUi.NamedKey("rtui-ctrl-root"))
+    .child(RUi.NamedKey("pad"))
     .child(RUi.NamedKey("col"))
     .child(RUi.NamedKey("card"))
     .child(RUi.NamedKey("inner"))
@@ -195,19 +197,21 @@ fun fullRuiControlsAndBrailleDashboardRenderToCellBuffer(): void {
 
 @test
 fun editorAndExplorerTuiDemosRenderSyntaxTreeTableAndDialog(): void {
-  // 1. Live Split CodeEditor + MarkdownView demo.
+  // 1. Live Split CodeEditor + tuiMarkdownView demo (verify both panes + light theme!).
   ctx1 = SKStore.Context::create{}.mclone();
-  edPipe = RTui.buildEditorTuiPipeline(ctx1, 100, 26);
+  edPipe = RTui.buildEditorTuiPipeline(ctx1, 100, 26, false);
   ctx1.update();
   buf1 = RTui.CellBuffer::create(100, 26);
   RTui.renderPipelineToBuffer(ctx1, edPipe, buf1);
   txt1 = buf1.toPlainText();
   T.expectTrue(txt1.contains("RTui Live Markdown"), `md missing:\n${txt1}`);
+  T.expectTrue(txt1.contains("•"), `markdown bullets missing:\n${txt1}`);
   T.expectTrue(txt1.contains("README.md"), "README.md missing");
   T.expectTrue(txt1.contains("Demo.sk"), "Demo.sk missing");
 
   // Switch to Skip code editor tab -> renders syntax-highlighted Skip code & annotations!
-  skBtnId = RUi.ElementId::root.child(RUi.NamedKey("ed-col"))
+  skBtnId = RUi.ElementId::root.child(RUi.NamedKey("rtui-ed-root"))
+    .child(RUi.NamedKey("ed-col"))
     .child(RUi.NamedKey("ed-hdr"))
     .child(RUi.NamedKey("tab-sk"));
   skCenter = edPipe.geometryHdl.unsafeGet(ctx1, skBtnId).rect().center();
@@ -221,7 +225,7 @@ fun editorAndExplorerTuiDemosRenderSyntaxTreeTableAndDialog(): void {
   T.expectTrue(txtSkip.contains("computeScore"), `skip missing:\n${txtSkip}`);
   T.expectTrue(txtSkip.contains("module Demo;"), "module Demo missing");
 
-  // 2. Explorer demo: Tree + Virtualized Table + modal Dialog.
+  // 2. Explorer demo: Tree + Virtualized Table + wheel scroll!
   ctx2 = SKStore.Context::create{}.mclone();
   expPipe = RTui.buildExplorerTuiPipeline(ctx2, 100, 26);
   ctx2.update();
@@ -230,7 +234,36 @@ fun editorAndExplorerTuiDemosRenderSyntaxTreeTableAndDialog(): void {
   txt2 = buf2.toPlainText();
   T.expectTrue(txt2.contains("skui/"), `tree skui/ missing:\n${txt2}`);
   T.expectTrue(txt2.contains("CellBuffer.sk"), `tree leaf missing:\n${txt2}`);
-  T.expectTrue(txt2.contains("module_1.sk"), `table row missing:\n${txt2}`)
+  T.expectTrue(txt2.contains("module_1.sk"), `table row missing:\n${txt2}`);
+
+  // Click a table row to focus & select it, then scroll via keyboard PageDown / ArrowDown!
+  _ = expPipe.dispatch(
+    ctx2,
+    RUi.PointerDown{position => Geometry.Offset(60.0, 5.0), timeMs => 30},
+  );
+  _ = expPipe.dispatch(
+    ctx2,
+    RUi.PointerUp{position => Geometry.Offset(60.0, 5.0), timeMs => 35},
+  );
+  _ = expPipe.dispatch(
+    ctx2,
+    RUi.KeyDown{key => RUi.KeyPageDown(), timeMs => 40},
+  );
+  _ = expPipe.dispatch(
+    ctx2,
+    RUi.KeyDown{key => RUi.KeyArrowDown(), timeMs => 50},
+  );
+  RTui.renderPipelineToBuffer(ctx2, expPipe, buf2);
+  T.expectTrue(
+    buf2.toPlainText().contains("module_26.sk"),
+    `table keyboard scroll failed:\n${buf2.toPlainText()}`,
+  );
+  _ = expPipe.dispatch(ctx2, RUi.KeyDown{key => RUi.KeyEnd(), timeMs => 60});
+  RTui.renderPipelineToBuffer(ctx2, expPipe, buf2);
+  T.expectTrue(
+    buf2.toPlainText().contains("module_40.sk"),
+    `table KeyEnd failed:\n${buf2.toPlainText()}`,
+  )
 }
 
 module end;
