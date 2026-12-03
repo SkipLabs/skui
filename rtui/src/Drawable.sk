@@ -32,6 +32,13 @@ base class TuiDrawable(
     innerRadiusRatio: Float,
     color: .Color,
   )
+  | TuiQrCode(
+    modules: Array<Bool>,
+    dim: Int,
+    quietZone: Int,
+    darkColor: .Color,
+    lightColor: .Color,
+  )
   | TuiNoop()
 
   fun toOrigin(): this {
@@ -219,6 +226,44 @@ base class TuiDrawable(
               }
             }
           }
+        }
+      }
+    | TuiQrCode(modules, dim, quietZone, darkCol, lightCol, _, _) ->
+      // Pack 2 vertical QR modules into each terminal cell using crisp Unicode
+      // half-blocks (`▀`, `▄`, `' '`) so every module is visually square and
+      // immediately scannable by smartphone cameras even in dark terminals!
+      total = dim + quietZone * 2;
+      if (total <= 0 || dim <= 0) return void;
+      termRows = (total + 1) / 2;
+      startX = x0 + Math.max(0, (x1 - x0 - total) / 2);
+      startY = y0 + Math.max(0, (y1 - y0 - termRows) / 2);
+      darkRgb = Rgb24::fromColor(darkCol);
+      lightRgb = Rgb24::fromColor(lightCol);
+      isDark = (mx: Int, my: Int) -> {
+        qx = mx - quietZone;
+        qy = my - quietZone;
+        if (qx >= 0 && qx < dim && qy >= 0 && qy < dim) {
+          modules[qy * dim + qx]
+        } else {
+          false
+        }
+      };
+      for (ry in Range(0, termRows)) {
+        topMy = ry * 2;
+        botMy = topMy + 1;
+        for (mx in Range(0, total)) {
+          topDark = isDark(mx, topMy);
+          botDark = if (botMy < total) isDark(mx, botMy) else false;
+          cell = if (topDark && botDark) {
+            Cell(' ', darkRgb, darkRgb, CellAttrs::none, false)
+          } else if (!topDark && !botDark) {
+            Cell(' ', lightRgb, lightRgb, CellAttrs::none, false)
+          } else if (topDark && !botDark) {
+            Cell('▀', darkRgb, lightRgb, CellAttrs::none, false)
+          } else {
+            Cell('▄', darkRgb, lightRgb, CellAttrs::none, false)
+          };
+          buf.setCell(startX + mx, startY + ry, cell)
         }
       }
     }
@@ -426,6 +471,18 @@ class TuiDrawableSupport() extends Ui.DrawableSupport {
       isStrikethrough => strikethrough,
     };
     Some(TuiText(text, color, attrs, offset, size))
+  }
+
+  fun qrMatrix(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    modules: Array<Bool>,
+    dim: Int,
+    quietZone: Int = 2,
+    darkColor: .Color = Colors.black(),
+    lightColor: .Color = Colors.white(),
+  ): Ui.Drawable {
+    TuiQrCode(modules, dim, quietZone, darkColor, lightColor, offset, size)
   }
 }
 

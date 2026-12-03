@@ -266,4 +266,28 @@ fun editorAndExplorerTuiDemosRenderSyntaxTreeTableAndDialog(): void {
   )
 }
 
+@test
+fun qrCodeHalfBlockTerminalRendering(): void {
+  ctx = SKStore.Context::create{}.mclone();
+  pipe = RTui.buildQrCodeTuiPipeline(ctx, 80, 28);
+  ctx.update();
+  buf = RTui.CellBuffer::create(80, 28);
+  RTui.renderPipelineToBuffer(ctx, pipe, buf);
+  txt = buf.toPlainText();
+  T.expectTrue(txt.contains("RTui Live QR Code"));
+  T.expectTrue(txt.contains("Version "));
+  // Verify crisp half-block characters (`▀` / `▄`) were emitted for the QR code!
+  halfBlocks = 0;
+  for (y in Range(0, buf.rows)) {
+    for (x in Range(0, buf.cols)) {
+      ch = buf.get(x, y).ch;
+      if (ch == '▀' || ch == '▄') !halfBlocks = halfBlocks + 1
+    }
+  };
+  T.expectTrue(
+    halfBlocks > 80,
+    `expected half-block QR cells, got ${halfBlocks}`,
+  )
+}
+
 module end;

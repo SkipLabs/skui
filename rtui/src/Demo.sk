@@ -37,6 +37,11 @@ fun demoMain(): void {
         "Interactive Tree, virtualized sortable Table, Tabs & Dialog in terminal",
       ),
     )
+    .subcommand(
+      Cli.Command("qrcode").about(
+        "Live scannable half-block QR Code generator (ISO 18004, EC L/M/Q/H)",
+      ),
+    )
     .help();
   args = command.parseArgs();
   startLight = args.getBool("light");
@@ -61,6 +66,12 @@ fun demoMain(): void {
   | Some("explorer") ->
     run(
       (ctx, c, r) ~> buildExplorerTuiPipeline(ctx, c, r, !startLight),
+      defBg,
+      defFg,
+    )
+  | Some("qrcode") ->
+    run(
+      (ctx, c, r) ~> buildQrCodeTuiPipeline(ctx, c, r, !startLight),
       defBg,
       defFg,
     )
@@ -1226,6 +1237,173 @@ fun buildExplorerTuiPipeline(
     Geometry.Size(cols.toFloat(), rows.toFloat()),
     TuiDrawableSupport(),
     "rtui-exp",
+    Some(if (initialDark) darkTheme() else lightTheme()),
+  )
+}
+
+fun buildQrCodeTuiPipeline(
+  context: mutable SKStore.Context,
+  cols: Int,
+  rows: Int,
+  initialDark: Bool = true,
+): RUi.Pipeline {
+  darkProp = RUi.Prop::create(context, "rtui-qr-dark", initialDark);
+  themeProp = darkProp.map(context, "rtui-qr-th", d ~>
+    if (d) darkTheme() else lightTheme()
+  );
+  bgProp = darkProp.map(context, "rtui-qr-bg", demoBgFor);
+  titleColProp = darkProp.map(context, "rtui-qr-tcol", d ~>
+    Some(demoTitleFor(d))
+  );
+
+  textProp = RUi.Prop::create(
+    context,
+    "rtui-qr-text",
+    "https://github.com/skiplabsdaniel/skui",
+  );
+  ecProp = RUi.Prop::create(
+    context,
+    "rtui-qr-ec",
+    (RUi.QrEcM() : RUi.QrEcLevel),
+  );
+  infoProp = RUi.Prop::derived(context, "rtui-qr-info", ctx ~> {
+    txt = textProp.get(ctx);
+    ec = ecProp.get(ctx);
+    qr = RUi.encodeQrCode(txt, ec);
+    `Version ${qr.version} (${qr.size}x${qr.size}) • EC: ${ec} • Mask: ${
+      qr.mask
+    } • ${txt.utf8().size()} bytes`
+  });
+
+  makeEcBtn = (id: String, lbl: String, level: RUi.QrEcLevel) -> {
+    (RUi.Button{
+      key => Some(`qr-ec-${id}`),
+      text => RUi.Const(lbl),
+      onPress => Some(ctx ~> {
+        ecProp.set(ctx, level);
+        ctx.update()
+      }),
+    } : RUi.Node)
+  };
+
+  header = RUi.Flex{
+    key => Some("qr-hdr"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+    gap => RUi.Const(2.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Text{
+            key => Some("qr-t"),
+            text => RUi.Const(
+              "RTui Live QR Code (Half-Block ISO 18004 • Ctrl+C quit)",
+            ),
+            font => RUi.Const(Some(tuiBoldFont)),
+            color => RUi.Bound(titleColProp),
+          },
+          RUi.Toggle{
+            key => Some("qr-dark-tgl"),
+            label => RUi.Const("Dark"),
+            kind => RUi.Const(RUi.SwitchToggle()),
+            checked => RUi.Bound(darkProp),
+            checkedProp => Some(darkProp),
+          },
+        ],
+      ),
+    ),
+  };
+
+  controls = RUi.Flex{
+    key => Some("qr-ctrl"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+    gap => RUi.Const(1.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Text{key => Some("qr-lbl"), text => RUi.Const("Text:")},
+          RUi.Constrained{
+            key => Some("qr-inp-box"),
+            parentData => Some(RUi.FlexData{flex => 1}),
+            constraints => RUi.Const(
+              RUi.BoxConstraints::tightFor{height => Some(1.0)},
+            ),
+            child => RUi.Const(
+              RUi.Input{
+                key => Some("qr-inp"),
+                text => RUi.Bound(textProp),
+                textProp => Some(textProp),
+                placeholder => RUi.Const("Type URL or text..."),
+              },
+            ),
+          },
+          makeEcBtn("l", "L", RUi.QrEcL()),
+          makeEcBtn("m", "M", RUi.QrEcM()),
+          makeEcBtn("q", "Q", RUi.QrEcQ()),
+          makeEcBtn("h", "H", RUi.QrEcH()),
+        ],
+      ),
+    ),
+  };
+
+  root = RUi.ThemeScope{
+    theme => RUi.Bound(themeProp),
+    child => RUi.Const(
+      RUi.Stack{
+        key => Some("rtui-qr-root"),
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Shape{key => Some("qr-bg"), color => RUi.Bound(bgProp)},
+              RUi.Padding{
+                key => Some("qr-pad"),
+                insets => RUi.Const(Geometry.Insets::all(1.0)),
+                child => RUi.Const(
+                  RUi.Flex{
+                    key => Some("qr-col"),
+                    direction => RUi.Const(Ui.VerticalAxis()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+                    gap => RUi.Const(1.0),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[
+                          header,
+                          controls,
+                          RUi.Text{
+                            key => Some("qr-info"),
+                            text => RUi.Bound(infoProp),
+                          },
+                          RUi.qrCode{
+                            key => Some("qr-view"),
+                            parentData => Some(RUi.FlexData{flex => 1}),
+                            text => RUi.Bound(textProp),
+                            ecLevel => RUi.Bound(ecProp),
+                            quietZone => 2,
+                            preferredSize => RUi.Const(
+                              Geometry.Size(37.0, 19.0),
+                            ),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(cols.toFloat(), rows.toFloat()),
+    TuiDrawableSupport(),
+    "rtui-qr",
     Some(if (initialDark) darkTheme() else lightTheme()),
   )
 }
