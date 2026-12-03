@@ -731,16 +731,77 @@ fun tableView{
         } else {
           Geometry.Insets::fromLTRB(10.0, 4.0, 10.0, 4.0)
         };
+        rowGap = if (showSeparators && !isCell) 1.0 else 0.0;
+        rowStride = rowHeight + rowGap;
         Scroll{
           key => Some("body-scroll"),
           parentData => Some(FlexData{flex => 1}),
           axis => Const(Ui.VerticalAxis()),
+          scrollUnit => Const(if (isCell) 1.0 else rowHeight),
+          onKeyDown => Some((rctx, key, _mods, curOffY, viewH) ~> {
+            n = allRows.size();
+            if (n == 0) return (false, None(), None());
+            curSel = selectedRowProp.unsafeGet(rctx);
+            curIdx = curSel match {
+            | Some(sid) ->
+              found = -1;
+              for (i in Range(0, n)) {
+                if (allRows[i].id == sid) {
+                  !found = i;
+                  break void
+                }
+              };
+              found
+            | None() -> -1
+            };
+            pageRows = Math.max(1, Math.floor(viewH / rowStride).toInt());
+            (nextIdx, matched) = key match {
+            | KeyArrowDown() ->
+              (if (curIdx < 0) 0 else Math.min(n - 1, curIdx + 1), true)
+            | KeyArrowUp() ->
+              (if (curIdx < 0) 0 else Math.max(0, curIdx - 1), true)
+            | KeyPageDown() ->
+              (if (curIdx < 0) 0 else Math.min(n - 1, curIdx + pageRows), true)
+            | KeyPageUp() ->
+              (if (curIdx < 0) 0 else Math.max(0, curIdx - pageRows), true)
+            | KeyHome() -> (0, true)
+            | KeyEnd() -> (n - 1, true)
+            | _ -> (curIdx, false)
+            };
+            if (!matched) return (false, None(), None());
+            nextId = allRows[nextIdx].id;
+            rowTop = nextIdx.toFloat() * rowStride;
+            rowBot = rowTop + rowHeight;
+            optScrollY: ?Float = if (rowTop < curOffY) {
+              Some(rowTop)
+            } else if (rowBot > curOffY + viewH) {
+              Some(Math.max(0.0, rowBot - viewH))
+            } else {
+              None()
+            };
+            (
+              true,
+              optScrollY,
+              Some(WriteProp(wctx ~> selectedRowProp.set(wctx, Some(nextId)))),
+            )
+          }),
+          onPointerDown => Some((_rctx, localPos, _offX, offY) ~> {
+            n = allRows.size();
+            if (n == 0) return None();
+            idx = Math.floor((localPos.dy + offY) / rowStride).toInt();
+            if (idx >= 0 && idx < n) {
+              rowId = allRows[idx].id;
+              Some(WriteProp(wctx ~> selectedRowProp.set(wctx, Some(rowId))))
+            } else {
+              None()
+            }
+          }),
           child => Const(
             LazyList{
               key => Some("body-list"),
               itemCount => Const(allRows.size()),
               itemExtent => Const(rowHeight),
-              gap => Const(if (showSeparators && !isCell) 1.0 else 0.0),
+              gap => Const(rowGap),
               itemBuilder => (_ctx, ri) ~> {
                 row = allRows[ri];
                 Component{
