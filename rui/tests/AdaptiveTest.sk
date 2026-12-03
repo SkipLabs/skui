@@ -1,0 +1,240 @@
+module alias T = SKTest;
+
+module SKUIRUiTest;
+
+// Tests for `Adaptive` / `MediaScope`: views switched on the space offered to
+// the widget (container query) and on the display media, not on the window.
+
+private fun adaptiveText(key: String, text: String): RUi.Node {
+  RUi.Text{key => Some(key), text => RUi.Const(text)}
+}
+
+// "wide" when the parent offers at least 300px of width, "narrow" otherwise.
+private fun widthAdaptive(key: String): RUi.Node {
+  RUi.Adaptive{
+    key => Some(key),
+    cases => Array[
+      RUi.AdaptiveCase{
+        when => RUi.MediaQuery{minWidth => Some(300.0)},
+        child => RUi.Const(adaptiveText("wide", "Wide view")),
+      },
+    ],
+    fallback => Some(RUi.Const(adaptiveText("narrow", "Narrow view"))),
+  }
+}
+
+// "print" on print media, "screen" otherwise.
+private fun printAdaptive(key: String): RUi.Node {
+  RUi.Adaptive{
+    key => Some(key),
+    cases => Array[
+      RUi.AdaptiveCase{
+        when => RUi.MediaQuery{output => Some(RUi.PrintOutput())},
+        child => RUi.Const(adaptiveText("print", "Print view")),
+      },
+    ],
+    fallback => Some(RUi.Const(adaptiveText("screen", "Screen view"))),
+  }
+}
+
+private fun pane(key: String, width: Float, child: RUi.Node): RUi.Node {
+  RUi.Constrained{
+    key => Some(key),
+    constraints => RUi.Const(RUi.BoxConstraints::tight(width, 100.0)),
+    child => RUi.Const(child),
+  }
+}
+
+private fun isPlaced(
+  context: mutable SKStore.Context,
+  pipe: RUi.Pipeline,
+  id: RUi.ElementId,
+): Bool {
+  pipe.geometryHdl.maybeGet(context, id).isSome()
+}
+
+private fun isPainted(
+  context: mutable SKStore.Context,
+  pipe: RUi.Pipeline,
+  id: RUi.ElementId,
+): Bool {
+  pipe.paintHdl.maybeGet(context, id).isSome()
+}
+
+@test
+fun adaptiveSwitchesOnContainerWidthNotWindow(): void {
+  context = SKStore.Context::create{}.mclone();
+  // Same window, same Adaptive: each copy picks its view from its own pane.
+  root = RUi.Flex{
+    key => Some("row"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          pane("big", 450.0, widthAdaptive("ad")),
+          pane("small", 150.0, widthAdaptive("ad")),
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(600.0, 200.0),
+    MockSupport(),
+    "adaptive-container",
+  );
+  context.update();
+
+  bigAd = RUi.ElementId::root.childNamed("big").childNamed("ad");
+  smallAd = RUi.ElementId::root.childNamed("small").childNamed("ad");
+
+  T.expectTrue(
+    isPlaced(context, pipe, bigAd.childNamed("case-0")),
+    "big: wide",
+  );
+  T.expectFalse(
+    isPlaced(context, pipe, bigAd.childNamed("fallback")),
+    "big: narrow not placed",
+  );
+  T.expectTrue(
+    isPlaced(context, pipe, smallAd.childNamed("fallback")),
+    "small: narrow",
+  );
+  T.expectFalse(
+    isPlaced(context, pipe, smallAd.childNamed("case-0")),
+    "small: wide not placed",
+  );
+  // Both cases are expanded (state kept), but only the chosen one is painted.
+  T.expectTrue(
+    pipe.elementsHdl.maybeGet(context, smallAd.childNamed("case-0")).isSome(),
+    "small: wide case still expanded",
+  );
+  T.expectFalse(
+    isPainted(context, pipe, smallAd.childNamed("case-0")),
+    "small: wide case not painted",
+  );
+  T.expectTrue(
+    isPainted(context, pipe, smallAd.childNamed("fallback")),
+    "small: narrow case painted",
+  );
+  T.expectEq(
+    pipe.geometryHdl.unsafeGet(context, smallAd).rect().width(),
+    150.0,
+    "Adaptive takes its pane's width",
+  )
+}
+
+@test
+fun adaptiveFollowsResizeOfItsParent(): void {
+  context = SKStore.Context::create{}.mclone();
+  pipe = RUi.Pipeline::create(
+    context,
+    widthAdaptive("ad"),
+    Geometry.Size(600.0, 200.0),
+    MockSupport(),
+    "adaptive-resize",
+  );
+  context.update();
+  rootId = RUi.ElementId::root;
+  T.expectTrue(isPlaced(context, pipe, rootId.childNamed("case-0")), "wide");
+
+  pipe.setWindowSize(context, Geometry.Size(200.0, 200.0));
+  context.update();
+  T.expectTrue(
+    isPlaced(context, pipe, rootId.childNamed("fallback")),
+    "narrow",
+  );
+  T.expectFalse(
+    isPlaced(context, pipe, rootId.childNamed("case-0")),
+    "wide no longer placed",
+  );
+
+  pipe.setWindowSize(context, Geometry.Size(600.0, 200.0));
+  context.update();
+  T.expectTrue(
+    isPlaced(context, pipe, rootId.childNamed("case-0")),
+    "wide again",
+  );
+}
+
+@test
+fun adaptiveMediaCasesAreOnlyExpandedForMatchingMedia(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = RUi.Flex{
+    key => Some("col"),
+    direction => RUi.Const(Ui.VerticalAxis()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          printAdaptive("page"),
+          RUi.MediaScope{
+            key => Some("preview"),
+            media => RUi.Const(RUi.Media::print),
+            child => RUi.Const(printAdaptive("page")),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 300.0),
+    MockSupport(),
+    "adaptive-media",
+  );
+  context.update();
+
+  page = RUi.ElementId::root.childNamed("page");
+  preview = RUi.ElementId::root.childNamed("preview").childNamed("page");
+
+  // Screen media: the print case is not even expanded.
+  T.expectFalse(
+    pipe.elementsHdl.maybeGet(context, page.childNamed("case-0")).isSome(),
+    "screen: print case not expanded",
+  );
+  T.expectTrue(isPlaced(context, pipe, page.childNamed("fallback")), "screen");
+  // MediaScope overrides the media for its subtree only.
+  T.expectTrue(
+    isPlaced(context, pipe, preview.childNamed("case-0")),
+    "preview scope: print",
+  );
+
+  // Switching the root media to print re-expands the affected subtree.
+  pipe.setMedia(context, RUi.Media::print);
+  context.update();
+  T.expectTrue(isPlaced(context, pipe, page.childNamed("case-0")), "print");
+  T.expectFalse(
+    isPlaced(context, pipe, page.childNamed("fallback")),
+    "print: screen case not placed",
+  );
+}
+
+@test
+fun mediaQueryMatching(): void {
+  q = RUi.MediaQuery{
+    output => Some(RUi.ScreenOutput()),
+    pointer => Some(RUi.CoarsePointer()),
+    minWidth => Some(300.0),
+    maxWidth => Some(600.0),
+  };
+  T.expectTrue(q.matchesMedia(RUi.Media{pointer => RUi.CoarsePointer()}), "m1");
+  T.expectFalse(q.matchesMedia(RUi.Media{}), "fine pointer");
+  T.expectFalse(q.matchesMedia(RUi.Media::print), "print");
+  T.expectTrue(
+    q.matchesConstraints(RUi.BoxConstraints::loose(Geometry.Size(400.0, 10.0))),
+    "400 in range",
+  );
+  T.expectFalse(
+    q.matchesConstraints(RUi.BoxConstraints::loose(Geometry.Size(700.0, 10.0))),
+    "700 too wide",
+  );
+  T.expectFalse(
+    q.matchesConstraints(RUi.BoxConstraints::unbounded()),
+    "unbounded counts as infinite",
+  );
+  T.expectTrue(RUi.MediaQuery::always.matchesMedia(RUi.Media::terminal), "all")
+}
+
+module end;

@@ -77,6 +77,10 @@ fun nodeKeyedChildren(
   | ThemeScope{child} ->
     c = child.get(context);
     Array[(childKeyFor(c, 0), c)]
+  | MediaScope{child} ->
+    c = child.get(context);
+    Array[(childKeyFor(c, 0), c)]
+  | ad @ Adaptive _ -> adaptiveExpandedChildren(context, ad, None())
   | Semantics{child} ->
     c = child.get(context);
     Array[(childKeyFor(c, 0), c)]
@@ -158,6 +162,7 @@ private class BoundarySeed(
   rawNode: Node,
   inheritedParentData: ?ParentData,
   optVisible: ?VisibleWindow,
+  media: Media,
 ) extends SKStore.File
 
 // Whether `node` starts its own element-tree expansion boundary so reactive
@@ -215,6 +220,7 @@ private fun expandSegmentInto(
     seed.rawNode,
     seed.inheritedParentData,
     seed.optVisible,
+    seed.media,
     true,
     deferNested,
   );
@@ -237,12 +243,16 @@ private fun collectSegment(
   rawNode: Node,
   inheritedParentData: ?ParentData,
   optVisible: ?VisibleWindow,
+  media: Media,
   isSegmentRoot: Bool,
   deferNested: Bool,
 ): void {
   if (!isSegmentRoot && deferNested && isExpansionBoundary(rawNode)) {
     seeds.push(
-      (id, BoundarySeed(parent, rawNode, inheritedParentData, optVisible)),
+      (
+        id,
+        BoundarySeed(parent, rawNode, inheritedParentData, optVisible, media),
+      ),
     );
     return void
   };
@@ -272,9 +282,14 @@ private fun collectSegment(
   | _ -> None()
   };
 
+  childMedia = node match {
+  | MediaScope{media => scoped} -> scoped.get(context)
+  | _ -> media
+  };
   keyedChildren = node match {
   | ce @ CodeEditor _ ->
     buildCodeEditorLineChildren(context, id, ce, statesHdl, windowSizeHdl)
+  | ad @ Adaptive _ -> adaptiveExpandedChildren(context, ad, Some(media))
   | _ -> nodeKeyedChildren(context, node, optVisible)
   };
   seenKeys = mutable Set<ChildKey>[];
@@ -299,6 +314,7 @@ private fun collectSegment(
       childNode,
       childNode.parentData,
       childVisible,
+      childMedia,
       false,
       deferNested,
     )
@@ -321,6 +337,7 @@ fun buildElementTree(
   rootNodeHdl: SKStore.EHandle<SKStore.UnitID, NodeFile>,
   windowSizeHdl: SKStore.EHandle<SKStore.UnitID, WindowSizeFile>,
   statesHdl: SKStore.EHandle<ElementId, ElementState>,
+  mediaHdl: SKStore.EHandle<SKStore.UnitID, Media>,
   dirName: SKStore.DirName,
 ): SKStore.EHandle<ElementId, Element> {
   // Layer 0: expand root segment, emitting direct boundary children as seeds.
@@ -336,7 +353,13 @@ fun buildElementTree(
         statesHdl,
         windowSizeHdl,
         ElementId::root,
-        BoundarySeed(None(), values.first.node, None(), None()),
+        BoundarySeed(
+          None(),
+          values.first.node,
+          None(),
+          None(),
+          mediaHdl.get(context, SKStore.UnitID::singleton),
+        ),
         true,
       )
     },

@@ -256,6 +256,34 @@ memoized by key).
 A scroll area whose size depends on its virtualized content would be a
 cycle: such a `Scroll` takes the size its parent gives it.
 
+### 5.2 Adaptive views
+
+`Adaptive{cases, fallback}` shows the child of the first `AdaptiveCase` whose
+`MediaQuery` matches. A query combines display-media conditions (`output`:
+screen, print or terminal; `colorScheme`; `reducedMotion`; `pointer`) and
+size conditions (`minWidth`, `maxWidth`, `minHeight`, `maxHeight`). The
+display media comes from the pipeline (`Pipeline.create(optMedia)`,
+`setMedia`) and `MediaScope{media, child}` overrides it for a subtree, as
+`ThemeScope` does for themes.
+
+The element tree is expanded before layout, so the choice is made in two
+stages and never reads layout results:
+
+- **Expansion**: media conditions are evaluated against the inherited
+  `Media`. Cases that cannot match are not expanded (a print export never
+  builds the screen-only views).
+- **Layout**: size conditions are evaluated against the constraints the
+  parent passes down: the space offered to the widget, as a CSS container
+  query, never the content size, so there is no cycle. An unbounded axis
+  counts as infinite. Only the selected case is measured and placed; the
+  other expanded cases get no geometry, hence no paint, hit-test or
+  semantics. Intrinsic sizes are those of the case selected for unbounded
+  constraints.
+
+Each case has a stable child key (`case-<index>`, `fallback`). Cases kept by
+the media stay expanded, so their element state (scroll offset, caret) is
+preserved while another case is shown. Application state belongs in props.
+
 ## 6. Skins and themes
 
 ### 6.1 Skin

@@ -594,8 +594,15 @@ private fun computeIntrinsic(
       };
       best
     }
+  | node @ Adaptive _ ->
+    // Intrinsics of the case chosen when the parent offers unbounded space.
+    adaptiveSelectedChild(element, node, BoxConstraints::unbounded()) match {
+    | Some(cid) -> query(cid, axis, isMin, crossExtent)
+    | None() -> 0.0
+    }
   | Layer _
   | ThemeScope _
+  | MediaScope _
   | Semantics _
   | Clip _
   | Opacity _
@@ -663,12 +670,15 @@ fun computeLayout(
     layoutDecorated(context, node, element, constraints, layouter)
   | Layer _
   | ThemeScope _
+  | MediaScope _
   | Semantics _
   | Clip _
   | Opacity _
   | Transform _
   | Boundary _ ->
     layoutPassthrough(context, element, constraints, layouter)
+  | node @ Adaptive _ ->
+    layoutAdaptive(context, node, element, constraints, layouter)
   | node @ Scroll _ ->
     layoutScroll(context, node, element, constraints, layouter)
   | node @ Split _ -> layoutSplit(context, node, element, constraints, layouter)
