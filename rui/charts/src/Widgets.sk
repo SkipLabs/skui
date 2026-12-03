@@ -253,7 +253,13 @@ fun lineAreaChart{
       drawables = mutable Vector<Ui.Drawable>[];
 
       // Horizontal Y gridlines + labels.
-      for (yv in niceTicks(domY, 5)) {
+      isCell = th.labelFont.size <= 2.0;
+      yTickCount = if (isCell) {
+        Math.min(4, Math.max(2, Math.floor(pr.height() / 2.0).toInt()))
+      } else {
+        5
+      };
+      for (yv in niceTicks(domY, yTickCount)) {
         py = sy.toPixel(yv);
         if (py >= pr.top - 1.0 && py <= pr.bottom + 1.0) {
           gridRects.push(
@@ -262,13 +268,24 @@ fun lineAreaChart{
               th.gridColor,
             ),
           );
+          (lblOff, lblSz) = if (isCell) {
+            (
+              Geometry.Offset(0.0, py),
+              Geometry.Size(Math.max(1.0, pr.left - 1.0), 1.0),
+            )
+          } else {
+            (
+              Geometry.Offset(2.0, py - 8.0),
+              Geometry.Size(Math.max(10.0, pr.left - 8.0), 16.0),
+            )
+          };
           paintLabel(
             pctx,
             yLabelFormatter(yv),
             th.labelFont,
             th.labelColor,
-            Geometry.Offset(2.0, py - 8.0),
-            Geometry.Size(Math.max(10.0, pr.left - 8.0), 16.0),
+            lblOff,
+            lblSz,
             RUi.TextAlignRight(),
             RUi.TextVAlignMiddle(),
             drawables,
@@ -286,13 +303,24 @@ fun lineAreaChart{
               th.gridColor,
             ),
           );
+          (xOff, xSz) = if (isCell) {
+            (
+              Geometry.Offset(px - 3.0, pr.bottom + 1.0),
+              Geometry.Size(7.0, 1.0),
+            )
+          } else {
+            (
+              Geometry.Offset(px - 28.0, pr.bottom + 4.0),
+              Geometry.Size(56.0, 16.0),
+            )
+          };
           paintLabel(
             pctx,
             xLabelFormatter(xv),
             th.labelFont,
             th.labelColor,
-            Geometry.Offset(px - 28.0, pr.bottom + 4.0),
-            Geometry.Size(56.0, 16.0),
+            xOff,
+            xSz,
             RUi.TextAlignCenter(),
             RUi.TextVAlignTop(),
             drawables,
@@ -486,6 +514,7 @@ fun lineAreaChart{
         );
 
         // Collect nearest point per visible series.
+        isCell = th.labelFont.size <= 2.0;
         rows = mutable Vector<(SeriesStyle, DataPoint)>[];
         for (s in series) {
           if (hidden.contains(s.id)) continue;
@@ -494,68 +523,130 @@ fun lineAreaChart{
             px = sx.toPixel(pt.x);
             py = sy.toPixel(pt.y);
             if (pr.contains(Geometry.Offset(px, py))) {
-              out.push(
-                pctx.support.ellipse(
-                  Geometry.Offset(px - 4.0, py - 4.0),
-                  Geometry.Size(8.0, 8.0),
-                  s.style.color,
-                ),
-              )
+              if (isCell) {
+                out.push(
+                  pctx.support.ellipse(
+                    Geometry.Offset(px, py),
+                    Geometry.Size(1.0, 1.0),
+                    s.style.color,
+                  ),
+                )
+              } else {
+                out.push(
+                  pctx.support.ellipse(
+                    Geometry.Offset(px - 4.0, py - 4.0),
+                    Geometry.Size(8.0, 8.0),
+                    s.style.color,
+                  ),
+                )
+              }
             }
           })
         };
 
         // Compact floating tooltip card anchored left or right of crosshair.
         if (!rows.isEmpty()) {
-          tipW = 148.0;
-          tipH = 22.0 + rows.size().toFloat() * 16.0;
-          tipX = if (cx + 10.0 + tipW <= pr.right) {
-            cx + 10.0
-          } else {
-            Math.max(pr.left, cx - 10.0 - tipW)
-          };
-          tipY = pr.top + 6.0;
-          out.push(
-            pctx.support.roundedRectangle(
-              Geometry.Offset(tipX, tipY),
-              Geometry.Size(tipW, tipH),
-              th.tooltipBg,
-              6.0,
-            ),
-          );
-          paintLabel(
-            pctx,
-            `x: ${xLabelFormatter(hx)}`,
-            th.labelFont,
-            th.tooltipText,
-            Geometry.Offset(tipX + 8.0, tipY + 4.0),
-            Geometry.Size(tipW - 16.0, 14.0),
-            RUi.TextAlignLeft(),
-            RUi.TextVAlignTop(),
-            out,
-          );
-          rows.eachWithIndex((idx, pair) -> {
-            (st, pt) = pair;
-            ry = tipY + 20.0 + idx.toFloat() * 16.0;
+          if (isCell) {
+            tipW = Math.min(20.0, Math.max(10.0, pr.width() - 2.0));
+            tipH = 1.0 + rows.size().toFloat();
+            tipX = if (cx + 2.0 + tipW <= pr.right) {
+              cx + 2.0
+            } else {
+              Math.max(pr.left, cx - 1.0 - tipW)
+            };
+            tipY = pr.top;
             out.push(
-              pctx.support.ellipse(
-                Geometry.Offset(tipX + 8.0, ry + 3.0),
-                Geometry.Size(7.0, 7.0),
-                st.color,
+              pctx.support.roundedRectangle(
+                Geometry.Offset(tipX, tipY),
+                Geometry.Size(tipW, tipH),
+                th.tooltipBg,
+                0.0,
               ),
             );
             paintLabel(
               pctx,
-              `${st.name}: ${yLabelFormatter(pt.y)}`,
+              `x:${xLabelFormatter(hx)}`,
               th.labelFont,
               th.tooltipText,
-              Geometry.Offset(tipX + 20.0, ry),
-              Geometry.Size(tipW - 26.0, 14.0),
+              Geometry.Offset(tipX + 1.0, tipY),
+              Geometry.Size(Math.max(1.0, tipW - 2.0), 1.0),
               RUi.TextAlignLeft(),
               RUi.TextVAlignTop(),
               out,
-            )
-          })
+            );
+            rows.eachWithIndex((idx, pair) -> {
+              (st, pt) = pair;
+              ry = tipY + 1.0 + idx.toFloat();
+              out.push(
+                pctx.support.ellipse(
+                  Geometry.Offset(tipX + 1.0, ry),
+                  Geometry.Size(1.0, 1.0),
+                  st.color,
+                ),
+              );
+              paintLabel(
+                pctx,
+                `${st.name}:${yLabelFormatter(pt.y)}`,
+                th.labelFont,
+                th.tooltipText,
+                Geometry.Offset(tipX + 3.0, ry),
+                Geometry.Size(Math.max(1.0, tipW - 4.0), 1.0),
+                RUi.TextAlignLeft(),
+                RUi.TextVAlignTop(),
+                out,
+              )
+            })
+          } else {
+            tipW = 148.0;
+            tipH = 22.0 + rows.size().toFloat() * 16.0;
+            tipX = if (cx + 10.0 + tipW <= pr.right) {
+              cx + 10.0
+            } else {
+              Math.max(pr.left, cx - 10.0 - tipW)
+            };
+            tipY = pr.top + 6.0;
+            out.push(
+              pctx.support.roundedRectangle(
+                Geometry.Offset(tipX, tipY),
+                Geometry.Size(tipW, tipH),
+                th.tooltipBg,
+                6.0,
+              ),
+            );
+            paintLabel(
+              pctx,
+              `x: ${xLabelFormatter(hx)}`,
+              th.labelFont,
+              th.tooltipText,
+              Geometry.Offset(tipX + 8.0, tipY + 4.0),
+              Geometry.Size(tipW - 16.0, 14.0),
+              RUi.TextAlignLeft(),
+              RUi.TextVAlignTop(),
+              out,
+            );
+            rows.eachWithIndex((idx, pair) -> {
+              (st, pt) = pair;
+              ry = tipY + 20.0 + idx.toFloat() * 16.0;
+              out.push(
+                pctx.support.ellipse(
+                  Geometry.Offset(tipX + 8.0, ry + 3.0),
+                  Geometry.Size(7.0, 7.0),
+                  st.color,
+                ),
+              );
+              paintLabel(
+                pctx,
+                `${st.name}: ${yLabelFormatter(pt.y)}`,
+                th.labelFont,
+                th.tooltipText,
+                Geometry.Offset(tipX + 20.0, ry),
+                Geometry.Size(tipW - 26.0, 14.0),
+                RUi.TextAlignLeft(),
+                RUi.TextVAlignTop(),
+                out,
+              )
+            })
+          }
         };
         out.toArray()
       }
@@ -738,7 +829,13 @@ fun barChart{
       labels = mutable Vector<Ui.Drawable>[];
 
       // Horizontal gridlines + Y labels.
-      for (yv in niceTicks(domY, 5)) {
+      isCell = th.labelFont.size <= 2.0;
+      yTickCount = if (isCell) {
+        Math.min(4, Math.max(2, Math.floor(pr.height() / 2.0).toInt()))
+      } else {
+        5
+      };
+      for (yv in niceTicks(domY, yTickCount)) {
         py = sy.toPixel(yv);
         if (py >= pr.top - 1.0 && py <= pr.bottom + 1.0) {
           rects.push(
@@ -747,13 +844,24 @@ fun barChart{
               th.gridColor,
             ),
           );
+          (lblOff, lblSz) = if (isCell) {
+            (
+              Geometry.Offset(0.0, py),
+              Geometry.Size(Math.max(1.0, pr.left - 1.0), 1.0),
+            )
+          } else {
+            (
+              Geometry.Offset(2.0, py - 8.0),
+              Geometry.Size(Math.max(10.0, pr.left - 8.0), 16.0),
+            )
+          };
           paintLabel(
             pctx,
             valueFormatter(yv),
             th.labelFont,
             th.labelColor,
-            Geometry.Offset(2.0, py - 8.0),
-            Geometry.Size(Math.max(10.0, pr.left - 8.0), 16.0),
+            lblOff,
+            lblSz,
             RUi.TextAlignRight(),
             RUi.TextVAlignMiddle(),
             labels,
@@ -820,8 +928,11 @@ fun barChart{
             cat.label,
             th.labelFont,
             th.labelColor,
-            Geometry.Offset(pr.left + ci.toFloat() * catSpan, pr.bottom + 4.0),
-            Geometry.Size(catSpan, 16.0),
+            Geometry.Offset(
+              pr.left + ci.toFloat() * catSpan,
+              pr.bottom + (if (isCell) 1.0 else 4.0),
+            ),
+            Geometry.Size(catSpan, if (isCell) 1.0 else 16.0),
             RUi.TextAlignCenter(),
             RUi.TextVAlignTop(),
             labels,
@@ -875,54 +986,106 @@ fun barChart{
           ),
         ];
         // Tooltip card.
+        isCell = th.labelFont.size <= 2.0;
         nRows = Math.min(seriesDefs.size(), cat.values.size());
-        tipW = 140.0;
-        tipH = 22.0 + nRows.toFloat() * 16.0;
-        tipX = if (cx + catSpan + 6.0 + tipW <= pr.right) {
-          cx + catSpan + 6.0
-        } else {
-          Math.max(pr.left, cx - tipW - 6.0)
-        };
-        tipY = pr.top + 6.0;
-        out.push(
-          pctx.support.roundedRectangle(
-            Geometry.Offset(tipX, tipY),
-            Geometry.Size(tipW, tipH),
-            th.tooltipBg,
-            6.0,
-          ),
-        );
-        paintLabel(
-          pctx,
-          cat.label,
-          th.labelFont,
-          th.tooltipText,
-          Geometry.Offset(tipX + 8.0, tipY + 4.0),
-          Geometry.Size(tipW - 16.0, 14.0),
-          RUi.TextAlignLeft(),
-          RUi.TextVAlignTop(),
-          out,
-        );
-        for (si in Range(0, nRows)) {
-          ry = tipY + 20.0 + si.toFloat() * 16.0;
+        if (isCell) {
+          tipW = Math.min(18.0, Math.max(10.0, pr.width() - 2.0));
+          tipH = 1.0 + nRows.toFloat();
+          tipX = if (cx + catSpan + 1.0 + tipW <= pr.right) {
+            cx + catSpan + 1.0
+          } else {
+            Math.max(pr.left, cx - tipW - 1.0)
+          };
+          tipY = pr.top;
           out.push(
-            pctx.support.ellipse(
-              Geometry.Offset(tipX + 8.0, ry + 3.0),
-              Geometry.Size(7.0, 7.0),
-              seriesDefs[si].color,
+            pctx.support.roundedRectangle(
+              Geometry.Offset(tipX, tipY),
+              Geometry.Size(tipW, tipH),
+              th.tooltipBg,
+              0.0,
             ),
           );
           paintLabel(
             pctx,
-            `${seriesDefs[si].name}: ${valueFormatter(cat.values[si])}`,
+            cat.label,
             th.labelFont,
             th.tooltipText,
-            Geometry.Offset(tipX + 20.0, ry),
-            Geometry.Size(tipW - 26.0, 14.0),
+            Geometry.Offset(tipX + 1.0, tipY),
+            Geometry.Size(Math.max(1.0, tipW - 2.0), 1.0),
             RUi.TextAlignLeft(),
             RUi.TextVAlignTop(),
             out,
-          )
+          );
+          for (si in Range(0, nRows)) {
+            ry = tipY + 1.0 + si.toFloat();
+            out.push(
+              pctx.support.ellipse(
+                Geometry.Offset(tipX + 1.0, ry),
+                Geometry.Size(1.0, 1.0),
+                seriesDefs[si].color,
+              ),
+            );
+            paintLabel(
+              pctx,
+              `${seriesDefs[si].name}:${valueFormatter(cat.values[si])}`,
+              th.labelFont,
+              th.tooltipText,
+              Geometry.Offset(tipX + 3.0, ry),
+              Geometry.Size(Math.max(1.0, tipW - 4.0), 1.0),
+              RUi.TextAlignLeft(),
+              RUi.TextVAlignTop(),
+              out,
+            )
+          }
+        } else {
+          tipW = 140.0;
+          tipH = 22.0 + nRows.toFloat() * 16.0;
+          tipX = if (cx + catSpan + 6.0 + tipW <= pr.right) {
+            cx + catSpan + 6.0
+          } else {
+            Math.max(pr.left, cx - tipW - 6.0)
+          };
+          tipY = pr.top + 6.0;
+          out.push(
+            pctx.support.roundedRectangle(
+              Geometry.Offset(tipX, tipY),
+              Geometry.Size(tipW, tipH),
+              th.tooltipBg,
+              6.0,
+            ),
+          );
+          paintLabel(
+            pctx,
+            cat.label,
+            th.labelFont,
+            th.tooltipText,
+            Geometry.Offset(tipX + 8.0, tipY + 4.0),
+            Geometry.Size(tipW - 16.0, 14.0),
+            RUi.TextAlignLeft(),
+            RUi.TextVAlignTop(),
+            out,
+          );
+          for (si in Range(0, nRows)) {
+            ry = tipY + 20.0 + si.toFloat() * 16.0;
+            out.push(
+              pctx.support.ellipse(
+                Geometry.Offset(tipX + 8.0, ry + 3.0),
+                Geometry.Size(7.0, 7.0),
+                seriesDefs[si].color,
+              ),
+            );
+            paintLabel(
+              pctx,
+              `${seriesDefs[si].name}: ${valueFormatter(cat.values[si])}`,
+              th.labelFont,
+              th.tooltipText,
+              Geometry.Offset(tipX + 20.0, ry),
+              Geometry.Size(tipW - 26.0, 14.0),
+              RUi.TextAlignLeft(),
+              RUi.TextVAlignTop(),
+              out,
+            )
+          }
         };
         out.toArray()
       }
@@ -1008,16 +1171,23 @@ fun donutChart{
       for (s in items) {
         if (s.value > 0.0) !total = total + s.value
       };
-      side = Math.min(size.width, size.height);
-      ox = (size.width - side) * 0.5;
-      oy = (size.height - side) * 0.5;
+      isCell = th.labelFont.size <= 2.0;
+      (arcW, arcH) = if (isCell) {
+        w = Math.min(size.width, size.height * 2.0);
+        (w, Math.min(size.height, w * 0.5))
+      } else {
+        s = Math.min(size.width, size.height);
+        (s, s)
+      };
+      ox = (size.width - arcW) * 0.5;
+      oy = (size.height - arcH) * 0.5;
       out = mutable Vector<Ui.Drawable>[];
 
       if (total <= 1e-9) {
         out.push(
           pctx.support.arc(
             Geometry.Offset(ox, oy),
-            Geometry.Size(side, side),
+            Geometry.Size(arcW, arcH),
             0.0,
             Math.PI * 2.0,
             innerRadiusRatio,
@@ -1039,8 +1209,9 @@ fun donutChart{
         };
         sweep = Math.max(0.001, rawSweep - gap);
         isHovered = hoveredId == Some(s.id);
-        padPx = if (isHovered) 0.0 else 4.0;
-        arcSide = Math.max(4.0, side - padPx * 2.0);
+        padPx = if (isHovered || isCell) 0.0 else 4.0;
+        drawW = Math.max(2.0, arcW - padPx * 2.0);
+        drawH = Math.max(2.0, arcH - padPx * 2.0);
         col = hoveredId match {
         | Some(hid) if (hid != s.id) ->
           .Color::new(
@@ -1054,7 +1225,7 @@ fun donutChart{
         out.push(
           pctx.support.arc(
             Geometry.Offset(ox + padPx, oy + padPx),
-            Geometry.Size(arcSide, arcSide),
+            Geometry.Size(drawW, drawH),
             angle + gap * 0.5,
             sweep,
             innerRadiusRatio,
@@ -1078,29 +1249,57 @@ fun donutChart{
           }
         | None() -> (valueFormatter(total), centerLabel.get(pctx.context))
         };
-        paintLabel(
-          pctx,
-          mainTxt,
-          th.valueFont,
-          th.titleColor,
-          Geometry.Offset(ox, oy + side * 0.34),
-          Geometry.Size(side, side * 0.22),
-          RUi.TextAlignCenter(),
-          RUi.TextVAlignMiddle(),
-          out,
-        );
-        if (!subTxt.isEmpty()) {
+        if (isCell) {
+          midY = oy + Math.floor(arcH * 0.5) - 0.5;
           paintLabel(
             pctx,
-            subTxt,
-            th.labelFont,
-            th.labelColor,
-            Geometry.Offset(ox, oy + side * 0.54),
-            Geometry.Size(side, side * 0.16),
+            mainTxt,
+            th.valueFont,
+            th.titleColor,
+            Geometry.Offset(ox, midY),
+            Geometry.Size(arcW, 1.0),
             RUi.TextAlignCenter(),
             RUi.TextVAlignMiddle(),
             out,
-          )
+          );
+          if (!subTxt.isEmpty()) {
+            paintLabel(
+              pctx,
+              subTxt,
+              th.labelFont,
+              th.labelColor,
+              Geometry.Offset(ox, midY + 1.0),
+              Geometry.Size(arcW, 1.0),
+              RUi.TextAlignCenter(),
+              RUi.TextVAlignMiddle(),
+              out,
+            )
+          }
+        } else {
+          paintLabel(
+            pctx,
+            mainTxt,
+            th.valueFont,
+            th.titleColor,
+            Geometry.Offset(ox, oy + arcH * 0.34),
+            Geometry.Size(arcW, arcH * 0.22),
+            RUi.TextAlignCenter(),
+            RUi.TextVAlignMiddle(),
+            out,
+          );
+          if (!subTxt.isEmpty()) {
+            paintLabel(
+              pctx,
+              subTxt,
+              th.labelFont,
+              th.labelColor,
+              Geometry.Offset(ox, oy + arcH * 0.54),
+              Geometry.Size(arcW, arcH * 0.16),
+              RUi.TextAlignCenter(),
+              RUi.TextVAlignMiddle(),
+              out,
+            )
+          }
         }
       };
       out.toArray()
@@ -1186,13 +1385,20 @@ fun radialGauge{
       col = color.get(pctx.context);
       lbl = label.get(pctx.context);
       t = Math.clamp((v - min) / Math.max(1e-6, max - min), 0.0, 1.0);
-      side = Math.min(size.width, size.height);
-      ox = (size.width - side) * 0.5;
-      oy = (size.height - side) * 0.5;
+      isCell = th.labelFont.size <= 2.0;
+      (arcW, arcH) = if (isCell) {
+        w = Math.min(size.width, size.height * 2.0);
+        (w, Math.min(size.height, w * 0.5))
+      } else {
+        s = Math.min(size.width, size.height);
+        (s, s)
+      };
+      ox = (size.width - arcW) * 0.5;
+      oy = (size.height - arcH) * 0.5;
       out = mutable Vector<Ui.Drawable>[
         pctx.support.arc(
           Geometry.Offset(ox, oy),
-          Geometry.Size(side, side),
+          Geometry.Size(arcW, arcH),
           startAngle,
           fullSweep,
           innerRadiusRatio,
@@ -1204,7 +1410,7 @@ fun radialGauge{
         out.push(
           pctx.support.arc(
             Geometry.Offset(ox, oy),
-            Geometry.Size(side, side),
+            Geometry.Size(arcW, arcH),
             startAngle,
             fullSweep * t,
             innerRadiusRatio,
@@ -1213,29 +1419,57 @@ fun radialGauge{
           ),
         )
       };
-      paintLabel(
-        pctx,
-        valueFormatter(v),
-        th.valueFont,
-        th.titleColor,
-        Geometry.Offset(ox, oy + side * 0.34),
-        Geometry.Size(side, side * 0.24),
-        RUi.TextAlignCenter(),
-        RUi.TextVAlignMiddle(),
-        out,
-      );
-      if (!lbl.isEmpty()) {
+      if (isCell) {
+        midY = oy + Math.floor(arcH * 0.5) - 0.5;
         paintLabel(
           pctx,
-          lbl,
-          th.labelFont,
-          th.labelColor,
-          Geometry.Offset(ox, oy + side * 0.58),
-          Geometry.Size(side, side * 0.18),
+          valueFormatter(v),
+          th.valueFont,
+          th.titleColor,
+          Geometry.Offset(ox, midY),
+          Geometry.Size(arcW, 1.0),
           RUi.TextAlignCenter(),
           RUi.TextVAlignMiddle(),
           out,
-        )
+        );
+        if (!lbl.isEmpty()) {
+          paintLabel(
+            pctx,
+            lbl,
+            th.labelFont,
+            th.labelColor,
+            Geometry.Offset(ox, midY + 1.0),
+            Geometry.Size(arcW, 1.0),
+            RUi.TextAlignCenter(),
+            RUi.TextVAlignMiddle(),
+            out,
+          )
+        }
+      } else {
+        paintLabel(
+          pctx,
+          valueFormatter(v),
+          th.valueFont,
+          th.titleColor,
+          Geometry.Offset(ox, oy + arcH * 0.34),
+          Geometry.Size(arcW, arcH * 0.24),
+          RUi.TextAlignCenter(),
+          RUi.TextVAlignMiddle(),
+          out,
+        );
+        if (!lbl.isEmpty()) {
+          paintLabel(
+            pctx,
+            lbl,
+            th.labelFont,
+            th.labelColor,
+            Geometry.Offset(ox, oy + arcH * 0.58),
+            Geometry.Size(arcW, arcH * 0.18),
+            RUi.TextAlignCenter(),
+            RUi.TextVAlignMiddle(),
+            out,
+          )
+        }
       };
       out.toArray()
     },

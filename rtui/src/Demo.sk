@@ -1,0 +1,660 @@
+module RTui;
+
+// ============================================================================
+// Interactive Terminal Demo (`rtuidemo`)
+//
+// Run directly in any ANSI TrueColor terminal:
+//   ./rtui/target/host/dev/rtuidemo dashboard
+//   ./rtui/target/host/dev/rtuidemo controls
+// ============================================================================
+
+fun demoMain(): void {
+  command = Cli.Command("rtuidemo")
+    .about("Interactive RUi Terminal UI examples (RTui)")
+    .subcommand(
+      Cli.Command("dashboard").about(
+        "Live Braille RUiCharts dashboard with synced crosshair, bars, donut & spring gauge",
+      ),
+    )
+    .subcommand(
+      Cli.Command("controls").about(
+        "Interactive TUI Buttons, Toggles, Slider, Input & animations",
+      ),
+    )
+    .help();
+  args = command.parseArgs();
+  args.maybeGetSubcommand() match {
+  | Some("controls") -> run(buildControlsTuiPipeline)
+  | Some("dashboard") -> run(buildDashboardTuiPipeline)
+  | _ -> run(buildDashboardTuiPipeline)
+  }
+}
+
+fun buildControlsTuiPipeline(
+  context: mutable SKStore.Context,
+  cols: Int,
+  rows: Int,
+): RUi.Pipeline {
+  anims = RUi.AnimationStore::create(context, "rtui-ctrl");
+  countProp = RUi.Prop::create(context, "rtui-count", 0);
+  checkProp = RUi.Prop::create(context, "rtui-chk", true);
+  switchProp = RUi.Prop::create(context, "rtui-sw", false);
+  sliderProp = RUi.Prop::create(context, "rtui-sld", 45.0);
+  inputProp = RUi.Prop::create(context, "rtui-inp", "Hello RTui!");
+  pulseProp = RUi.KeyframeProp::create(
+    context,
+    anims,
+    "ctrl-pulse",
+    RUi.KeyframeTrack(
+      Array[
+        RUi.KeyframeStop(0.0, 1.0),
+        RUi.KeyframeStop(0.5, 0.35),
+        RUi.KeyframeStop(1.0, 1.0),
+      ],
+      RUi.lerpFloat,
+    ),
+    RUi.AnimationSpec{
+      durationMs => 1800.0,
+      easing => RUi.EaseInOut(),
+      iterations => -1.0,
+    },
+  );
+
+  countLabel = countProp.map(context, "rtui-cnt-lbl", n ~> `Clicks: ${n}`);
+  sliderLabel = sliderProp.map(context, "rtui-sld-lbl", v ~>
+    `Level: ${Math.round(v).toInt()}%`
+  );
+  bgColor = .Color::rgbaInt(15, 23, 42);
+  cardBg = .Color::rgbaInt(30, 41, 59);
+  borderCol = .Color::rgbaInt(71, 85, 105);
+
+  root = RUi.Stack{
+    key => Some("rtui-ctrl-root"),
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Shape{key => Some("bg"), color => RUi.Const(bgColor)},
+          RUi.Padding{
+            key => Some("pad"),
+            insets => RUi.Const(Geometry.Insets::all(1.0)),
+            child => RUi.Const(
+              RUi.Flex{
+                key => Some("col"),
+                direction => RUi.Const(Ui.VerticalAxis()),
+                crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+                gap => RUi.Const(1.0),
+                items => RUi.Const(
+                  RUi.NodeList::fromArray(
+                    Array[
+                      RUi.Text{
+                        key => Some("hdr"),
+                        text => RUi.Const(
+                          "RTui Controls Demo  (Tab: focus • Mouse: click/hover • Ctrl+C: quit)",
+                        ),
+                        font => RUi.Const(Some(tuiBoldFont)),
+                        color => RUi.Const(Some(.Color::rgbaInt(56, 189, 248))),
+                      },
+                      RUi.Decorated{
+                        key => Some("card"),
+                        decoration => RUi.Const(
+                          RUi.NestedDec(
+                            Array[
+                              RUi.BackgroundDec{
+                                color => cardBg,
+                                optRadius => Some(RUi.Px(1.0)),
+                              },
+                              RUi.BorderLineDec{
+                                insets => Geometry.Insets::all(1.0),
+                                color => borderCol,
+                              },
+                              RUi.PaddingDec(Geometry.Insets::all(1.0)),
+                            ],
+                          ),
+                        ),
+                        child => RUi.Const(
+                          RUi.Flex{
+                            key => Some("inner"),
+                            direction => RUi.Const(Ui.VerticalAxis()),
+                            crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+                            gap => RUi.Const(1.0),
+                            items => RUi.Const(
+                              RUi.NodeList::fromArray(
+                                Array[
+                                  RUi.Flex{
+                                    key => Some("btn-row"),
+                                    direction => RUi.Const(Ui.HorizontalAxis()),
+                                    crossAxisAlignment => RUi.Const(
+                                      RUi.CrossCenter(),
+                                    ),
+                                    gap => RUi.Const(2.0),
+                                    items => RUi.Const(
+                                      RUi.NodeList::fromArray(
+                                        Array[
+                                          RUi.Button{
+                                            key => Some("inc"),
+                                            text => RUi.Const("+1 Increment"),
+                                            kind => RUi.Const(
+                                              RUi.PrimaryButton(),
+                                            ),
+                                            onPress => Some(ctx ~> {
+                                              countProp.set(
+                                                ctx,
+                                                countProp.unsafeGet(ctx) + 1,
+                                              );
+                                              ctx.update()
+                                            }),
+                                          },
+                                          RUi.Button{
+                                            key => Some("rst"),
+                                            text => RUi.Const("Reset"),
+                                            onPress => Some(ctx ~> {
+                                              countProp.set(ctx, 0);
+                                              ctx.update()
+                                            }),
+                                          },
+                                          RUi.Opacity{
+                                            key => Some("pulse-cnt"),
+                                            opacity => RUi.Bound(
+                                              pulseProp.prop(),
+                                            ),
+                                            child => RUi.Const(
+                                              RUi.Text{
+                                                key => Some("cnt-txt"),
+                                                text => RUi.Bound(countLabel),
+                                                font => RUi.Const(
+                                                  Some(tuiBoldFont),
+                                                ),
+                                                color => RUi.Const(
+                                                  Some(
+                                                    .Color::rgbaInt(
+                                                      52,
+                                                      211,
+                                                      153,
+                                                    ),
+                                                  ),
+                                                ),
+                                              },
+                                            ),
+                                          },
+                                        ],
+                                      ),
+                                    ),
+                                  },
+                                  RUi.Flex{
+                                    key => Some("tgl-row"),
+                                    direction => RUi.Const(Ui.HorizontalAxis()),
+                                    gap => RUi.Const(3.0),
+                                    items => RUi.Const(
+                                      RUi.NodeList::fromArray(
+                                        Array[
+                                          RUi.Toggle{
+                                            key => Some("chk"),
+                                            label => RUi.Const(
+                                              "Enable Metrics",
+                                            ),
+                                            kind => RUi.Const(
+                                              RUi.CheckboxToggle(),
+                                            ),
+                                            checked => RUi.Bound(checkProp),
+                                            checkedProp => Some(checkProp),
+                                          },
+                                          RUi.Toggle{
+                                            key => Some("sw"),
+                                            label => RUi.Const("Auto-Sync"),
+                                            kind => RUi.Const(
+                                              RUi.SwitchToggle(),
+                                            ),
+                                            checked => RUi.Bound(switchProp),
+                                            checkedProp => Some(switchProp),
+                                          },
+                                        ],
+                                      ),
+                                    ),
+                                  },
+                                  RUi.Flex{
+                                    key => Some("sld-row"),
+                                    direction => RUi.Const(Ui.HorizontalAxis()),
+                                    gap => RUi.Const(2.0),
+                                    items => RUi.Const(
+                                      RUi.NodeList::fromArray(
+                                        Array[
+                                          RUi.Constrained{
+                                            key => Some("sld-box"),
+                                            constraints => RUi.Const(
+                                              RUi.BoxConstraints::tight(
+                                                28.0,
+                                                1.0,
+                                              ),
+                                            ),
+                                            child => RUi.Const(
+                                              RUi.Slider{
+                                                key => Some("sld"),
+                                                value => RUi.Bound(sliderProp),
+                                                valueProp => Some(sliderProp),
+                                                min => RUi.Const(0.0),
+                                                max => RUi.Const(100.0),
+                                                step => RUi.Const(Some(5.0)),
+                                              },
+                                            ),
+                                          },
+                                          RUi.Text{
+                                            key => Some("sld-txt"),
+                                            text => RUi.Bound(sliderLabel),
+                                          },
+                                        ],
+                                      ),
+                                    ),
+                                  },
+                                  RUi.Flex{
+                                    key => Some("inp-row"),
+                                    direction => RUi.Const(Ui.HorizontalAxis()),
+                                    gap => RUi.Const(2.0),
+                                    items => RUi.Const(
+                                      RUi.NodeList::fromArray(
+                                        Array[
+                                          RUi.Text{
+                                            key => Some("inp-lbl"),
+                                            text => RUi.Const("Input:"),
+                                          },
+                                          RUi.Constrained{
+                                            key => Some("inp-box"),
+                                            constraints => RUi.Const(
+                                              RUi.BoxConstraints::tight(
+                                                30.0,
+                                                1.0,
+                                              ),
+                                            ),
+                                            child => RUi.Const(
+                                              RUi.Input{
+                                                key => Some("inp"),
+                                                text => RUi.Bound(inputProp),
+                                                textProp => Some(inputProp),
+                                                placeholder => RUi.Const(
+                                                  "Type here...",
+                                                ),
+                                              },
+                                            ),
+                                          },
+                                        ],
+                                      ),
+                                    ),
+                                  },
+                                  RUi.Constrained{
+                                    key => Some("ind-box"),
+                                    constraints => RUi.Const(
+                                      RUi.BoxConstraints::tight(36.0, 1.0),
+                                    ),
+                                    child => RUi.Const(
+                                      RUi.Indicator{
+                                        key => Some("ind"),
+                                        progress => RUi.Bound(
+                                          sliderProp.map(
+                                            context,
+                                            "rtui-ind-opt",
+                                            v ~> Some(v),
+                                          ),
+                                        ),
+                                      },
+                                    ),
+                                  },
+                                ],
+                              ),
+                            ),
+                          },
+                        ),
+                      },
+                    ],
+                  ),
+                ),
+              },
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(cols.toFloat(), rows.toFloat()),
+    TuiDrawableSupport(),
+    "rtui-ctrl",
+    Some(darkTheme()),
+    None(),
+    None(),
+    Some(anims),
+  )
+}
+
+fun buildDashboardTuiPipeline(
+  context: mutable SKStore.Context,
+  cols: Int,
+  rows: Int,
+): RUi.Pipeline {
+  anims = RUi.AnimationStore::create(context, "rtui-dash");
+  sync = RUiCharts.ChartSyncGroup::create(context, "rtui-dash");
+  zoomReq = RUi.Prop::create(
+    context,
+    "rtui-zoom-req",
+    (None() : ?RUiCharts.Domain),
+  );
+  zoomLat = RUi.Prop::create(
+    context,
+    "rtui-zoom-lat",
+    (None() : ?RUiCharts.Domain),
+  );
+  barHover = RUi.Prop::create(context, "rtui-bar-hov", (None() : ?Int));
+  donutHover = RUi.Prop::create(context, "rtui-donut-hov", (None() : ?String));
+  slaGauge = RUi.AnimatedProp::create(
+    context,
+    anims,
+    "rtui-sla",
+    93.0,
+    RUi.lerpFloat,
+    RUi.AnimationSpec{
+      durationMs => 500.0,
+      easing => RUi.SpringEasing(180.0, 14.0, 1.0),
+    },
+  );
+
+  reqSeries = RUiCharts.ReactiveSeries::create(
+    context,
+    "rtui",
+    RUiCharts.SeriesStyle{
+      id => "rps",
+      name => "Req/s",
+      color => .Color::rgbaInt(96, 165, 250),
+      showArea => true,
+    },
+    Array::fillBy(80, i -> {
+      x = i.toFloat();
+      RUiCharts.DataPoint(
+        x,
+        350.0 + Math.sin(x * 0.18) * 110.0 + Math.cos(x * 0.42) * 35.0,
+      )
+    }),
+    32,
+  );
+  latSeries = RUiCharts.ReactiveSeries::create(
+    context,
+    "rtui",
+    RUiCharts.SeriesStyle{
+      id => "p95",
+      name => "p95 ms",
+      color => .Color::rgbaInt(52, 211, 153),
+      showArea => true,
+    },
+    Array::fillBy(80, i -> {
+      x = i.toFloat();
+      RUiCharts.DataPoint(x, 42.0 + Math.cos(x * 0.16) * 14.0)
+    }),
+    32,
+  );
+
+  bgColor = .Color::rgbaInt(15, 23, 42);
+  cardBg = .Color::rgbaInt(30, 41, 59);
+  borderCol = .Color::rgbaInt(71, 85, 105);
+  cth = tuiChartTheme(true);
+
+  panel = (k: String, title: String, content: RUi.Node) -> {
+    RUi.Decorated{
+      key => Some(k),
+      decoration => RUi.Const(
+        RUi.NestedDec(
+          Array[
+            RUi.BackgroundDec{color => cardBg, optRadius => Some(RUi.Px(1.0))},
+            RUi.BorderLineDec{
+              insets => Geometry.Insets::all(1.0),
+              color => borderCol,
+            },
+          ],
+        ),
+      ),
+      child => RUi.Const(
+        RUi.Flex{
+          key => Some(`${k}-col`),
+          direction => RUi.Const(Ui.VerticalAxis()),
+          crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+          items => RUi.Const(
+            RUi.NodeList::fromArray(
+              Array[
+                RUi.Text{
+                  key => Some(`${k}-title`),
+                  text => RUi.Const(` ${title}`),
+                  font => RUi.Const(Some(tuiBoldFont)),
+                  color => RUi.Const(Some(.Color::rgbaInt(248, 250, 252))),
+                },
+                content,
+              ],
+            ),
+          ),
+        },
+      ),
+    }
+  };
+
+  header = RUi.Flex{
+    key => Some("dash-hdr"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+    gap => RUi.Const(2.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Text{
+            key => Some("hdr-t"),
+            text => RUi.Const("RTui Braille Dashboard (Ctrl+C quit)"),
+            font => RUi.Const(Some(tuiBoldFont)),
+            color => RUi.Const(Some(.Color::rgbaInt(56, 189, 248))),
+          },
+          RUi.Button{
+            key => Some("btn-stream"),
+            text => RUi.Const("+ Stream"),
+            kind => RUi.Const(RUi.PrimaryButton()),
+            onPress => Some(ctx ~> {
+              n = reqSeries.unsafePointCount(ctx);
+              x = n.toFloat();
+              reqSeries.appendPoint(
+                ctx,
+                RUiCharts.DataPoint(x, 360.0 + Math.sin(x * 0.2) * 120.0),
+              );
+              latSeries.appendPoint(
+                ctx,
+                RUiCharts.DataPoint(x, 40.0 + Math.cos(x * 0.18) * 16.0),
+              );
+              slaGauge.animateTo(ctx, if (n % 2 == 0) 97.5 else 82.0);
+              ctx.update()
+            }),
+          },
+          RUi.Button{
+            key => Some("btn-reset"),
+            text => RUi.Const("Reset Zoom"),
+            onPress => Some(ctx ~> {
+              zoomReq.set(ctx, None());
+              zoomLat.set(ctx, None());
+              sync.setDomainX(ctx, None());
+              ctx.update()
+            }),
+          },
+        ],
+      ),
+    ),
+  };
+
+  topGrid = RUi.Grid{
+    key => Some("dash-top"),
+    parentData => Some(RUi.FlexData{flex => 3}),
+    columns => RUi.Const(
+      Array[
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+      ],
+    ),
+    rows => RUi.Const(Array[RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0))]),
+    columnGap => RUi.Const(1.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          panel(
+            "p-rps",
+            "Traffic (Req/s) — Braille + Synced Crosshair",
+            RUiCharts.lineAreaChart{
+              key => Some("c-rps"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              series => Array[reqSeries],
+              sync => Some(sync),
+              domainXProp => Some(zoomReq),
+              margins => tuiChartMargins,
+              theme => RUi.Const(cth),
+              showLegend => false,
+              preferredSize => Geometry.Size(20.0, 6.0),
+            },
+          ),
+          panel(
+            "p-lat",
+            "p95 Latency (ms) — Linked Crosshair",
+            RUiCharts.lineAreaChart{
+              key => Some("c-lat"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              series => Array[latSeries],
+              sync => Some(sync),
+              domainXProp => Some(zoomLat),
+              margins => tuiChartMargins,
+              theme => RUi.Const(cth),
+              showLegend => false,
+              preferredSize => Geometry.Size(20.0, 6.0),
+            },
+          ),
+        ],
+      ),
+    ),
+  };
+
+  botGrid = RUi.Grid{
+    key => Some("dash-bot"),
+    parentData => Some(RUi.FlexData{flex => 2}),
+    columns => RUi.Const(
+      Array[
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(2.0)),
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+        RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0)),
+      ],
+    ),
+    rows => RUi.Const(Array[RUi.GridMinMax(RUi.GridPx(0.0), RUi.GridFr(1.0))]),
+    columnGap => RUi.Const(1.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          panel(
+            "p-bar",
+            "Regions (Batched Bars)",
+            RUiCharts.barChart{
+              key => Some("c-bar"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              seriesDefs => Array[
+                RUiCharts.BarSeriesDef(
+                  "q1",
+                  "Q1",
+                  .Color::rgbaInt(96, 165, 250),
+                ),
+                RUiCharts.BarSeriesDef(
+                  "q2",
+                  "Q2",
+                  .Color::rgbaInt(52, 211, 153),
+                ),
+              ],
+              categories => RUi.Const(
+                Array[
+                  RUiCharts.BarCategory("EU", Array[42.0, 58.0]),
+                  RUiCharts.BarCategory("US", Array[65.0, 74.0]),
+                  RUiCharts.BarCategory("APAC", Array[31.0, 46.0]),
+                ],
+              ),
+              margins => tuiChartMargins,
+              theme => RUi.Const(cth),
+              hoveredCategoryProp => Some(barHover),
+              preferredSize => Geometry.Size(20.0, 5.0),
+            },
+          ),
+          panel(
+            "p-donut",
+            "Mix (Braille Donut)",
+            RUiCharts.donutChart{
+              key => Some("c-donut"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              slices => RUi.Const(
+                Array[
+                  RUiCharts.SliceItem(
+                    "web",
+                    "Web",
+                    55.0,
+                    .Color::rgbaInt(96, 165, 250),
+                  ),
+                  RUiCharts.SliceItem(
+                    "api",
+                    "API",
+                    45.0,
+                    .Color::rgbaInt(244, 114, 182),
+                  ),
+                ],
+              ),
+              centerLabel => RUi.Const("Mix"),
+              theme => RUi.Const(cth),
+              hoveredSliceProp => Some(donutHover),
+              preferredSize => Geometry.Size(12.0, 5.0),
+            },
+          ),
+          panel(
+            "p-gauge",
+            "SLA (Spring Gauge)",
+            RUiCharts.radialGauge{
+              key => Some("c-gauge"),
+              parentData => Some(RUi.FlexData{flex => 1}),
+              value => RUi.Bound(slaGauge.prop()),
+              label => RUi.Const("SLA"),
+              color => RUi.Const(.Color::rgbaInt(52, 211, 153)),
+              theme => RUi.Const(cth),
+              preferredSize => Geometry.Size(12.0, 5.0),
+            },
+          ),
+        ],
+      ),
+    ),
+  };
+
+  root = RUi.Stack{
+    key => Some("rtui-dash-root"),
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Shape{key => Some("dash-bg"), color => RUi.Const(bgColor)},
+          RUi.Flex{
+            key => Some("dash-col"),
+            direction => RUi.Const(Ui.VerticalAxis()),
+            crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+            items => RUi.Const(
+              RUi.NodeList::fromArray(Array[header, topGrid, botGrid]),
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(cols.toFloat(), rows.toFloat()),
+    TuiDrawableSupport(),
+    "rtui-dash",
+    Some(darkTheme()),
+    None(),
+    None(),
+    Some(anims),
+  )
+}
+
+module end;
