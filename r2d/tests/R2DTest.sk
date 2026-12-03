@@ -1,0 +1,440 @@
+module alias T = SKTest;
+
+module R2DTest;
+
+class R2DMockDrawable(
+  kind: String,
+  offset: Geometry.Offset,
+  dims: Geometry.Size,
+  quadCount: Int = 0,
+  nearest: Bool = false,
+) extends Ui.Drawable {
+  fun toOrigin(): this {
+    !this.offset = Geometry.Offset::zero;
+    this
+  }
+
+  fun translate(delta: Geometry.Offset): this {
+    !this.offset = this.offset + delta;
+    this
+  }
+
+  fun size(): Geometry.Size {
+    this.dims
+  }
+}
+
+class R2DMockSupport() extends Ui.DrawableSupport {
+  fun init(
+    _context: mutable SKStore.Context,
+    _drawables: SKStore.EHandle<Ui.KLayer, Ui.Drawables>,
+  ): void {
+    void
+  }
+
+  fun msdf(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _picture: Ui.Picture,
+    _conv: Geometry.Rect ~> Geometry.Rect,
+    _pxRange: Int,
+    _thickness: Float,
+    _paint: Ui.Paint,
+    _effects: Ui.TextEffects = Ui.TextEffects::none,
+  ): Ui.Drawable {
+    R2DMockDrawable("msdf", offset, size)
+  }
+
+  fun ellipse(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _paint: Ui.Paint,
+  ): Ui.Drawable {
+    R2DMockDrawable("ellipse", offset, size)
+  }
+
+  fun disk(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _paint: Ui.Paint,
+    _thickness: Float,
+  ): Ui.Drawable {
+    R2DMockDrawable("disk", offset, size)
+  }
+
+  fun roundedRectangle(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _color: .Color,
+    _radius: Float,
+    _smooth: Float = 2.0,
+    _optBorder: ?Ui.Border = None(),
+  ): Ui.Drawable {
+    R2DMockDrawable("rrect", offset, size)
+  }
+
+  fun rectangle(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _paint: Ui.Paint,
+  ): Ui.Drawable {
+    R2DMockDrawable("rect", offset, size)
+  }
+
+  fun diagonal(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _fromTopLeft: Bool,
+    _thickness: Float,
+    _color: .Color,
+  ): Ui.Drawable {
+    R2DMockDrawable("diag", offset, size)
+  }
+
+  fun triangle(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _paint: Ui.Paint,
+    _side: .UiSide,
+  ): Ui.Drawable {
+    R2DMockDrawable("tri", offset, size)
+  }
+
+  fun progress(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _progress: Float,
+    _color1: .Color,
+    _color2: .Color,
+    _thickness: Float,
+  ): Ui.Drawable {
+    R2DMockDrawable("progress", offset, size)
+  }
+
+  fun loading(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _color1: .Color,
+    _color2: .Color,
+    _step: Int,
+  ): Ui.Drawable {
+    R2DMockDrawable("loading", offset, size)
+  }
+
+  fun image(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _picture: Ui.Picture,
+  ): Ui.Drawable {
+    R2DMockDrawable("image", offset, size)
+  }
+
+  fun boxShadow(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _sigma: Float,
+    _paint: Ui.Paint,
+    _radius: Float = 0.0,
+    _shadowOffset: Geometry.Offset = Geometry.Offset::zero,
+    _spread: Float = 0.0,
+    _clip: Bool = false,
+  ): Ui.Drawable {
+    R2DMockDrawable("shadow", offset, size)
+  }
+
+  fun shape(_path: Shape.Path, _paint: Ui.Paint): Ui.Drawable {
+    R2DMockDrawable("shape", Geometry.Offset::zero, Geometry.Size::zero)
+  }
+
+  fun spriteBatch(
+    offset: Geometry.Offset,
+    size: Geometry.Size,
+    _picture: Ui.Picture,
+    quads: Array<Ui.SpriteQuad>,
+    nearest: Bool = false,
+  ): Ui.Drawable {
+    R2DMockDrawable("sprite-batch", offset, size, quads.size(), nearest)
+  }
+}
+
+private fun makeTestImage(w: Int = 32, h: Int = 32): Ui.Image {
+  Ui.Image::make(w, h, (_x, _y) ->
+    Ui.Pix(uint8(255), uint8(255), uint8(255), uint8(255))
+  )
+}
+
+private fun assertNear(
+  actual: Float,
+  expected: Float,
+  eps: Float = 1e-2,
+): void {
+  T.expectTrue(
+    Math.abs(actual - expected) <= eps,
+    `expected ${expected} +/- ${eps}, got ${actual}`,
+  )
+}
+
+@test
+fun atlasGridNamedRegionsAndSpriteClipModes(): void {
+  pic = makeTestImage(64, 32);
+  atlas = R2D.SpriteAtlas::fromGrid(
+    "tiles",
+    pic,
+    4,
+    2,
+    true,
+    Array["grass", "water", "stone", "tree"],
+  ).withRegion("hero", 0, 16, 16, 16, 0.5, 1.0);
+
+  grass = atlas.region("grass").fromSome();
+  assertNear(grass.uv.left, 0.0);
+  assertNear(grass.uv.right, 0.25);
+  assertNear(grass.uv.top, 0.0);
+  assertNear(grass.uv.bottom, 0.5);
+
+  hero = atlas.region("hero").fromSome();
+  assertNear(hero.uv.top, 0.5);
+  assertNear(hero.uv.bottom, 1.0);
+  assertNear(hero.pivotY, 1.0);
+
+  once = R2D.SpriteClip(Array[0, 1, 2, 3], 100.0, R2D.ClipOnce());
+  T.expectEq(once.sampleFrame(0.0), 0);
+  T.expectEq(once.sampleFrame(250.0), 2);
+  T.expectEq(once.sampleFrame(999.0), 3);
+
+  looped = R2D.SpriteClip(Array[10, 11, 12], 100.0, R2D.ClipLoop());
+  T.expectEq(looped.sampleFrame(350.0), 10);
+  T.expectEq(looped.sampleFrame(450.0), 11);
+
+  pp = R2D.SpriteClip(Array[0, 1, 2], 100.0, R2D.ClipPingPong());
+  T.expectEq(pp.sampleFrame(0.0), 0);
+  T.expectEq(pp.sampleFrame(100.0), 1);
+  T.expectEq(pp.sampleFrame(200.0), 2);
+  T.expectEq(pp.sampleFrame(300.0), 1);
+  T.expectEq(pp.sampleFrame(400.0), 0)
+}
+
+@test
+fun camera2dTransformZoomAtAndPanInvariants(): void {
+  view = Geometry.Size(800.0, 600.0);
+  cam = R2D.Camera2D{
+    x => 100.0,
+    y => 50.0,
+    zoom => 2.0,
+    rotationRad => Math.PI * 0.25,
+  };
+  wPt = Geometry.Offset(140.0, 95.0);
+  sPt = cam.worldToScreen(wPt, view);
+  back = cam.screenToWorld(sPt, view);
+  assertNear(back.dx, wPt.dx, 1e-3);
+  assertNear(back.dy, wPt.dy, 1e-3);
+
+  // zoomAt pins the world point under the mouse cursor to the exact same pixel!
+  anchorScreen = Geometry.Offset(260.0, 190.0);
+  beforeWorld = cam.screenToWorld(anchorScreen, view);
+  zoomed = cam.zoomAt(anchorScreen, view, 2.0);
+  afterScreen = zoomed.worldToScreen(beforeWorld, view);
+  assertNear(afterScreen.dx, anchorScreen.dx, 1e-2);
+  assertNear(afterScreen.dy, anchorScreen.dy, 1e-2);
+
+  // Panning screen by (+40, -20) at zoom=2 moves camera center by (-20, +10).
+  flatCam = R2D.Camera2D{x => 0.0, y => 0.0, zoom => 2.0};
+  panned = flatCam.panByScreenDelta(Geometry.Offset(40.0, -20.0));
+  assertNear(panned.x, -20.0);
+  assertNear(panned.y, 10.0)
+}
+
+@test
+fun tileMapChunkedO1IsolationAndViewportCulling(): void {
+  context = SKStore.Context::create{}.mclone();
+  atlas = R2D.SpriteAtlas::fromGrid("tm", makeTestImage(64, 64), 4, 4, true);
+  tm = R2D.TileMap::create(context, "tm-iso", "ground", atlas, 16.0, 16.0, 8);
+  tm.fillRect(context, 0, 0, 16, 8, 0); // fills chunk (0,0) and chunk (1,0)
+  tm.setTile(context, -2, -2, 1); // chunk (-1,-1)
+
+  chunkTicks = tm
+    .chunksHandle()
+    .map(
+      R2D.ChunkCoord::keyType,
+      SKStore.IntFile::type,
+      context,
+      RUi.stageDir("tm-iso", "ticks"),
+      (ctx, writer, key, _vals) ~>
+        writer.set(key, SKStore.IntFile(ctx.getTick().value))
+      ,
+    );
+  context.update();
+
+  t00 = chunkTicks.unsafeGet(context, R2D.ChunkCoord(0, 0)).value;
+  t10 = chunkTicks.unsafeGet(context, R2D.ChunkCoord(1, 0)).value;
+  tm1 = chunkTicks.unsafeGet(context, R2D.ChunkCoord(-1, -1)).value;
+
+  // Editing tile (2, 3) in chunk (0,0) wakes ONLY chunk (0,0) — never (1,0) or (-1,-1)!
+  tm.setTile(context, 2, 3, 2);
+  context.update();
+  T.expectTrue(chunkTicks.unsafeGet(context, R2D.ChunkCoord(0, 0)).value > t00);
+  T.expectEq(chunkTicks.unsafeGet(context, R2D.ChunkCoord(1, 0)).value, t10);
+  T.expectEq(chunkTicks.unsafeGet(context, R2D.ChunkCoord(-1, -1)).value, tm1);
+  T.expectEq(tm.unsafeGetTile(context, 2, 3), 2);
+  T.expectEq(tm.unsafeGetTile(context, -2, -2), 1);
+
+  // Viewport centered over chunk (0,0) ONLY emits 1 SpriteBatch (culling (-1,-1) & far chunks)!
+  fonts = RUi.FontStore::create(context, "tm-iso");
+  pctx = mutable RUi.PaintContext(context, R2DMockSupport(), fonts);
+  out = mutable Vector<Ui.Drawable>[];
+  cam = R2D.Camera2D{x => 64.0, y => 64.0, zoom => 2.0};
+  tm.paintVisible(pctx, cam, Geometry.Size(64.0, 64.0), out);
+  T.expectEq(out.size(), 1);
+  d0 = out[0] as R2DMockDrawable _;
+  T.expectEq(d0.kind, "sprite-batch");
+  T.expectEq(d0.quadCount, 64); // 8x8 chunk in 1 single draw call!
+  T.expectTrue(d0.nearest)
+}
+
+@test
+fun spriteSceneBatchCoalescingZOrderAndRotatedPicking(): void {
+  context = SKStore.Context::create{}.mclone();
+  a1 = R2D.SpriteAtlas::fromGrid("a1", makeTestImage(32, 32), 2, 2, true);
+  a2 = R2D.SpriteAtlas::fromGrid("a2", makeTestImage(32, 32), 2, 2, false);
+  atlases = Map["a1" => a1, "a2" => a2];
+
+  // 3 sprites on `a1` (z=0, 1, 2), 1 sprite on `a2` (z=5), 1 off-screen sprite on `a1`.
+  entities = Array[
+    R2D.SpriteEntity{
+      id => "s1",
+      atlasId => "a1",
+      x => 0.0,
+      y => 0.0,
+      zOrder => 1,
+    },
+    R2D.SpriteEntity{
+      id => "s2",
+      atlasId => "a1",
+      x => 10.0,
+      y => 0.0,
+      zOrder => 0,
+    },
+    R2D.SpriteEntity{
+      id => "s3",
+      atlasId => "a1",
+      x => 5.0,
+      y => 0.0,
+      width => 40.0,
+      height => 10.0,
+      rotationRad => Math.PI * 0.5,
+      zOrder => 2,
+    },
+    R2D.SpriteEntity{
+      id => "top",
+      atlasId => "a2",
+      x => 20.0,
+      y => 0.0,
+      zOrder => 5,
+    },
+    R2D.SpriteEntity{
+      id => "far",
+      atlasId => "a1",
+      x => 9999.0,
+      y => 0.0,
+      zOrder => 1,
+    },
+  ];
+
+  fonts = RUi.FontStore::create(context, "scene-batch");
+  pctx = mutable RUi.PaintContext(context, R2DMockSupport(), fonts);
+  out = mutable Vector<Ui.Drawable>[];
+  cam = R2D.Camera2D{x => 0.0, y => 0.0, zoom => 1.0};
+  R2D.paintSpriteEntities(
+    pctx,
+    atlases,
+    entities,
+    cam,
+    Geometry.Size(200.0, 200.0),
+    out,
+  );
+
+  // Coalesced into exactly 2 SpriteBatch draw calls: 3 quads on `a1` + 1 quad on `a2`!
+  T.expectEq(out.size(), 2);
+  b0 = out[0] as R2DMockDrawable _;
+  b1 = out[1] as R2DMockDrawable _;
+  T.expectEq(b0.quadCount, 3);
+  T.expectTrue(b0.nearest);
+  T.expectEq(b1.quadCount, 1);
+  T.expectFalse(b1.nearest);
+
+  // Rotated 40x10 sprite at (5, 0) rotated 90deg -> spans x in [0, 10], y in [-20, 20].
+  T.expectEq(
+    R2D.pickSpriteAt(entities, Geometry.Offset(5.0, 15.0)).map(e -> e.id),
+    Some("s3"),
+  );
+  // Point (20, 0) hits `top` (z=5).
+  T.expectEq(
+    R2D.pickSpriteAt(entities, Geometry.Offset(20.0, 0.0)).map(e -> e.id),
+    Some("top"),
+  )
+}
+
+@test
+fun r2dViewportWithRuiPipelineWheelZoomClickPickingAndHud(): void {
+  context = SKStore.Context::create{}.mclone();
+  atlas = R2D.SpriteAtlas::fromGrid("hero", makeTestImage(32, 32), 2, 2, true);
+  camProp = RUi.Prop::create(
+    context,
+    "r2d-vp-cam",
+    R2D.Camera2D{x => 0.0, y => 0.0, zoom => 2.0},
+  );
+  pickedProp = RUi.Prop::create(context, "r2d-vp-picked", "");
+
+  root = R2D.viewport{
+    key => Some("vp"),
+    cameraProp => camProp,
+    atlases => Map["hero" => atlas],
+    entities => RUi.Const(
+      Array[
+        R2D.SpriteEntity{
+          id => "knight",
+          atlasId => "hero",
+          x => 0.0,
+          y => 0.0,
+          width => 20.0,
+          height => 20.0,
+        },
+      ],
+    ),
+    onWorldClick => Some((ctx, _wPt, _btn, optEnt) ~> {
+      optEnt.each(e -> {
+        pickedProp.set(ctx, e.id);
+        ctx.update()
+      })
+    }),
+  };
+
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(400.0, 300.0),
+    R2DMockSupport(),
+    "r2d-vp",
+  );
+  context.update();
+
+  // Clicking viewport center (200, 150) hits world (0, 0) -> picks "knight"!
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerDown{position => Geometry.Offset(200.0, 150.0), timeMs => 10},
+  );
+  T.expectEq(pickedProp.unsafeGet(context), "knight");
+
+  // Wheel zoom up increases camera zoom cleanly.
+  _ = pipe.dispatch(
+    context,
+    RUi.PointerWheel{
+      position => Geometry.Offset(200.0, 150.0),
+      deltaY => -10.0,
+      timeMs => 20,
+    },
+  );
+  T.expectTrue(camProp.unsafeGet(context).zoom > 2.0)
+}
+
+module end;

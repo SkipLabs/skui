@@ -1,0 +1,282 @@
+module R2D;
+
+// ============================================================================
+// 2D Sprite Entities, Batch Coalescing, Picking & `R2D.viewport` (`Scene.sk`)
+// ============================================================================
+
+// One dynamic or static 2D sprite entity in world coordinates.
+class SpriteEntity{
+  id: String,
+  atlasId: String,
+  frameIndex: Int = 0,
+  regionName: ?String = None(),
+  x: Float = 0.0,
+  y: Float = 0.0,
+  width: Float = 16.0,
+  height: Float = 16.0,
+  zOrder: Int = 0,
+  rotationRad: Float = 0.0,
+  pivotX: Float = 0.5,
+  pivotY: Float = 0.5,
+  tint: .Color = Colors.white(),
+  flipX: Bool = false,
+  flipY: Bool = false,
+  pickable: Bool = true,
+  visible: Bool = true,
+} uses Hashable, Equality {
+  // World-space axis-aligned bounding box (pre-rotation around pivot).
+  fun worldRect(): Geometry.Rect {
+    left = this.x - this.width * this.pivotX;
+    top = this.y - this.height * this.pivotY;
+    Geometry.Rect::fromLTWH(left, top, this.width, this.height)
+  }
+
+  // Exact inverse-rotated hit test in world coordinates.
+  fun hitsWorldPoint(pt: Geometry.Offset): Bool {
+    if (!this.visible || !this.pickable) return false;
+    dx = pt.dx - this.x;
+    dy = pt.dy - this.y;
+    (lx, ly) = if (Math.abs(this.rotationRad) <= 1e-6) {
+      (dx, dy)
+    } else {
+      c = Math.cos(-this.rotationRad);
+      s = Math.sin(-this.rotationRad);
+      (dx * c - dy * s, dx * s + dy * c)
+    };
+    minX = -this.width * this.pivotX;
+    maxX = this.width * (1.0 - this.pivotX);
+    minY = -this.height * this.pivotY;
+    maxY = this.height * (1.0 - this.pivotY);
+    lx >= minX && lx <= maxX && ly >= minY && ly <= maxY
+  }
+}
+
+private class SortableSprite(
+  zOrder: Int,
+  seq: Int,
+  entity: SpriteEntity,
+) uses Orderable {
+  fun compare(other: SortableSprite): Order {
+    this.zOrder.compare(other.zOrder) match {
+    | EQ() -> this.seq.compare(other.seq)
+    | ord -> ord
+    }
+  }
+}
+
+// Emits batched `SpriteBatch` drawables for `entities` sorted by `zOrder` and
+// coalesced across consecutive runs sharing the same `(atlasId, nearest)`.
+// Off-screen sprites outside `camera.visibleWorldRect` are culled automatically.
+fun paintSpriteEntities(
+  pctx: mutable RUi.PaintContext,
+  atlases: Map<String, SpriteAtlas>,
+  entities: Array<SpriteEntity>,
+  camera: Camera2D,
+  viewSize: Geometry.Size,
+  out: mutable Vector<Ui.Drawable>,
+): void {
+  if (entities.isEmpty()) return void;
+  vis = camera.visibleWorldRect(viewSize);
+
+  // Filter visible & on-screen entities, then sort stably by zOrder.
+  visible = mutable Vector<SortableSprite>[];
+  entities.eachWithIndex((idx, ent) -> {
+    if (!ent.visible) return void;
+    // Conservative bounding radius for rotated sprites.
+    halfDiag = Math.sqrt(ent.width * ent.width + ent.height * ent.height) * 0.6;
+    if (
+      ent.x + halfDiag < vis.left ||
+      ent.x - halfDiag > vis.right ||
+      ent.y + halfDiag < vis.top ||
+      ent.y - halfDiag > vis.bottom
+    ) {
+      return void
+    };
+    visible.push(SortableSprite(ent.zOrder, idx, ent))
+  });
+  if (visible.isEmpty()) return void;
+  sorted = visible.toArray().sorted();
+
+  z = camera.safeZoom();
+  curAtlas: ?SpriteAtlas = None();
+  curQuads = mutable Vector<Ui.SpriteQuad>[];
+
+  flush = () -> {
+    curAtlas.each(at -> {
+      if (!curQuads.isEmpty()) {
+        out.push(
+          pctx.support.spriteBatch(
+            Geometry.Offset::zero,
+            viewSize,
+            at.picture,
+            curQuads.toArray(),
+            at.nearest,
+          ),
+        );
+        curQuads.clear()
+      }
+    })
+  };
+
+  for (item in sorted) {
+    ent = item.entity;
+    atlases.maybeGet(ent.atlasId).each(at -> {
+      sameBatch = curAtlas match {
+      | Some(prev) -> prev.id == at.id && prev.nearest == at.nearest
+      | None() -> false
+      };
+      if (!sameBatch) {
+        flush();
+        !curAtlas = Some(at)
+      };
+      optReg = ent.regionName match {
+      | Some(rn) -> at.region(rn)
+      | None() -> at.regionAt(ent.frameIndex)
+      };
+      reg = optReg.default(at.fullRegion());
+      // Transform entity pivot position into screen space; rotate by
+      // `ent.rotationRad + camera.rotationRad` around the entity's pivot!
+      sc = camera.worldToScreen(Geometry.Offset(ent.x, ent.y), viewSize);
+      sw = ent.width * z;
+      sh = ent.height * z;
+      dst = Geometry.Rect::fromLTWH(
+        sc.dx - sw * ent.pivotX,
+        sc.dy - sh * ent.pivotY,
+        sw,
+        sh,
+      );
+      curQuads.push(
+        Ui.SpriteQuad{
+          dst,
+          uv => reg.uv,
+          tint => ent.tint,
+          rotationRad => ent.rotationRad + camera.rotationRad,
+          pivotX => ent.pivotX,
+          pivotY => ent.pivotY,
+          flipX => ent.flipX,
+          flipY => ent.flipY,
+        },
+      )
+    })
+  };
+  flush()
+}
+
+// Returns the topmost (highest `zOrder`, then latest in array) pickable entity
+// containing `worldPt`.
+fun pickSpriteAt(
+  entities: Array<SpriteEntity>,
+  worldPt: Geometry.Offset,
+): ?SpriteEntity {
+  best: ?SpriteEntity = None();
+  bestZ = Int::min;
+  for (ent in entities) {
+    if (ent.hitsWorldPoint(worldPt) && ent.zOrder >= bestZ) {
+      !bestZ = ent.zOrder;
+      !best = Some(ent)
+    }
+  };
+  best
+}
+
+// ============================================================================
+// Composable `R2D.viewport` Widget for `RUi`
+//
+// Drop straight into any `RUi.Stack`, `RUi.Split`, or `RUi.Grid` with full
+// HUD overlays on top:
+// - Background fill + chunked `TileMap` layers + batched `SpriteEntity` list
+// - Optional custom overlay hook (grid lines, selection box, debug gizmos)
+// - Built-in wheel zoom-at-cursor, middle/right/left drag-pan, and world-space
+//   hover/click callbacks!
+// ============================================================================
+
+fun viewport{
+  key: ?String = None(),
+  parentData: ?RUi.ParentData = None(),
+  cameraProp: RUi.Prop<Camera2D>,
+  atlases: Map<String, SpriteAtlas>,
+  tileMaps: Array<TileMap> = Array[],
+  entities: RUi.Value<Array<SpriteEntity>> = RUi.Const(Array[]),
+  background: RUi.Value<.Color> = RUi.Const(.Color::rgbaInt(15, 23, 42)),
+  enableWheelZoom: Bool = true,
+  minZoom: Float = 0.25,
+  maxZoom: Float = 16.0,
+  onWorldHover: ?((
+    mutable SKStore.Context,
+    Geometry.Offset,
+    ?SpriteEntity,
+  ) ~> void) = None(),
+  onWorldClick: ?((
+    mutable SKStore.Context,
+    Geometry.Offset,
+    RUi.PointerButton,
+    ?SpriteEntity,
+  ) ~> void) = None(),
+  onOverlayPaint: ?((
+    mutable RUi.PaintContext,
+    Camera2D,
+    Geometry.Size,
+    mutable Vector<Ui.Drawable>,
+  ) ~> void) = None(),
+  preferredSize: Geometry.Size = Geometry.Size(640.0, 400.0),
+}: RUi.Node {
+  kPrefix = key.default("r2d-view");
+
+  canvas = RUi.Canvas{
+    key => Some(`${kPrefix}-canvas`),
+    preferredSize => RUi.Const(preferredSize),
+    paint => (pctx, size) ~> {
+      cam = cameraProp.get(pctx.context);
+      ents = entities.get(pctx.context);
+      bg = background.get(pctx.context);
+      out = mutable Vector<Ui.Drawable>[
+        pctx.support.rectangle(Geometry.Offset::zero, size, bg),
+      ];
+      for (tm in tileMaps) {
+        tm.paintVisible(pctx, cam, size, out)
+      };
+      paintSpriteEntities(pctx, atlases, ents, cam, size, out);
+      onOverlayPaint.each(fn -> fn(pctx, cam, size, out));
+      out.toArray()
+    },
+    onPointerMove => onWorldHover.map(cb ->
+      (ctx, localPos, size) ~> {
+        cam = cameraProp.unsafeGet(ctx);
+        wPt = cam.screenToWorld(localPos, size);
+        hit = pickSpriteAt(entities.unsafeGet(ctx), wPt);
+        cb(ctx, wPt, hit)
+      }
+    ),
+    onPointerDown => onWorldClick.map(cb ->
+      (ctx, localPos, size, btn) ~> {
+        cam = cameraProp.unsafeGet(ctx);
+        wPt = cam.screenToWorld(localPos, size);
+        hit = pickSpriteAt(entities.unsafeGet(ctx), wPt);
+        cb(ctx, wPt, btn, hit)
+      }
+    ),
+    onPointerWheel => if (enableWheelZoom) {
+      Some((ctx, localPos, size, _dx, dy) ~> {
+        cam = cameraProp.unsafeGet(ctx);
+        factor = if (dy < 0.0) 1.18 else 0.85;
+        cameraProp.set(
+          ctx,
+          cam.zoomAt(localPos, size, factor, minZoom, maxZoom),
+        );
+        ctx.update()
+      })
+    } else {
+      None()
+    },
+  };
+
+  RUi.Boundary{
+    key,
+    parentData,
+    child => RUi.Const(
+      RUi.Clip{key => Some(`${kPrefix}-clip`), child => RUi.Const(canvas)},
+    ),
+  }
+}
+
+module end;

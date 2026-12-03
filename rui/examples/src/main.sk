@@ -73,6 +73,7 @@ const demoControls: Int = 3;
 const demoEditor: Int = 4;
 const demoAnimations: Int = 5;
 const demoDashboard: Int = 6;
+const demoR2D: Int = 7;
 
 fun main(): void {
   command = Cli.Command("ruidemo")
@@ -126,6 +127,11 @@ fun main(): void {
         "Reactive Dashboard: synchronized Line/Area charts, Bar, Donut, animated Gauge & Sparklines",
       ),
     )
+    .subcommand(
+      Cli.Command("r2d").about(
+        "Generic 2D Sprite Engine: chunked TileMap editor, pixel-art SpriteAtlas, Camera2D & HUD",
+      ),
+    )
     .help();
   args = command.parseArgs();
   w = args.getInt("width");
@@ -138,6 +144,7 @@ fun main(): void {
   | Some("editor") -> run(demoEditor, w, h, "RUi — CodeEditor & Markdown")
   | Some("animations") -> run(demoAnimations, w, h, "RUi — Animations")
   | Some("dashboard") -> run(demoDashboard, w, h, "RUi — Reactive Dashboard")
+  | Some("r2d") -> run(demoR2D, w, h, "RUi — R2D Sprite Engine")
   | _ -> print_string(Cli.usage(args.cmd, true))
   }
 }
@@ -2417,6 +2424,376 @@ fun buildDashboardDemo(
   )
 }
 
+// Procedural 8x1 pixel-art atlas (128x16 RGBA, 16x16 per tile):
+//   0=Grass, 1=Water, 2=Stone, 3=Tree, 4-5=Hero walk, 6-7=Spinning Coin.
+fun makeR2DPixelAtlas(): R2D.SpriteAtlas {
+  img = Ui.Image::make(128, 16, (px, py) -> {
+    tile = px / 16;
+    x = px % 16;
+    y = py;
+    pix = (r: Int, g: Int, b: Int) ->
+      Ui.Pix(uint8(r), uint8(g), uint8(b), uint8(255));
+    trans = Ui.Pix(uint8(0), uint8(0), uint8(0), uint8(0));
+    tile match {
+    | 0 ->
+      // Grass with subtle blade speckles.
+      if ((x * 7 + y * 13) % 19 == 0) {
+        pix(34, 150, 72)
+      } else if ((x * 5 + y * 11) % 23 == 0) {
+        pix(74, 198, 108)
+      } else {
+        pix(52, 174, 88)
+      }
+    | 1 ->
+      // Water with shimmer waves.
+      if ((y == 4 || y == 11) && (x + y) % 5 < 2) {
+        pix(125, 211, 252)
+      } else {
+        pix(37, 99, 235)
+      }
+    | 2 ->
+      // Cobblestone road.
+      if (x == 0 || y == 0 || (y == 8 && x < 15) || (x == 8 && y < 8)) {
+        pix(100, 116, 139)
+      } else {
+        pix(148, 163, 184)
+      }
+    | 3 ->
+      // Grass + pine tree.
+      dx = Math.abs(x - 7);
+      if (y >= 11 && y <= 14 && dx <= 1) {
+        pix(120, 72, 40)
+      } else if (y >= 2 && y <= 11 && dx <= (y - 1) / 2 + 1) {
+        if (x < 7) pix(22, 101, 52) else pix(21, 128, 61)
+      } else {
+        pix(52, 174, 88)
+      }
+    | 4
+    | 5 ->
+      // 2-frame hero knight sprite (transparent background).
+      dx = Math.abs(x - 7);
+      legShift = if (tile == 4) 1 else 2;
+      if (y >= 2 && y <= 5 && dx <= 2) {
+        if (y == 4 && dx == 1) pix(15, 23, 42) else pix(254, 215, 170)
+      } else if (y >= 6 && y <= 11 && dx <= 3) {
+        pix(239, 68, 68)
+      } else if (
+        y >= 12 &&
+        y <= 14 &&
+        (x == 7 - legShift || x == 7 + legShift)
+      ) {
+        pix(30, 41, 59)
+      } else {
+        trans
+      }
+    | 6
+    | 7 ->
+      // 2-frame spinning gold coin.
+      halfW = if (tile == 6) 4 else 2;
+      dx = Math.abs(x - 7);
+      dy = Math.abs(y - 7);
+      if (dx <= halfW && dy <= 4 && dx + dy <= halfW + 3) {
+        if (dx == 0 && dy <= 2) pix(254, 240, 138) else pix(245, 158, 11)
+      } else {
+        trans
+      }
+    | _ -> trans
+    }
+  });
+  R2D.SpriteAtlas::fromGrid(
+    "world-atlas",
+    img,
+    8,
+    1,
+    true,
+    Array[
+      "grass",
+      "water",
+      "stone",
+      "tree",
+      "hero0",
+      "hero1",
+      "coin0",
+      "coin1",
+    ],
+  )
+}
+
+fun buildR2DDemo(
+  context: mutable SKStore.Context,
+  width: Int,
+  height: Int,
+): RUi.Pipeline {
+  anims = RUi.AnimationStore::create(context, "r2ddemo");
+  atlas = makeR2DPixelAtlas();
+  tm = R2D.TileMap::create(context, "r2ddemo", "map", atlas, 16.0, 16.0, 16);
+
+  // Build a 32x24 pixel-art world with forest border, river/pond, and stone road.
+  tm.fillRect(context, 0, 0, 32, 24, 0);
+  tm.fillRect(context, 0, 0, 32, 2, 3);
+  tm.fillRect(context, 0, 22, 32, 2, 3);
+  tm.fillRect(context, 0, 0, 2, 24, 3);
+  tm.fillRect(context, 30, 0, 2, 24, 3);
+  tm.fillRect(context, 6, 11, 20, 2, 2);
+  tm.fillRect(context, 15, 4, 2, 16, 2);
+  tm.fillRect(context, 20, 5, 7, 5, 1);
+
+  camProp = RUi.Prop::create(
+    context,
+    "r2d-cam",
+    R2D.Camera2D{x => 256.0, y => 192.0, zoom => 2.5},
+  );
+  brushProp = RUi.Prop::create(context, "r2d-brush", 2);
+  statusProp = RUi.Prop::create(
+    context,
+    "r2d-status",
+    "Click tiles to paint (O(1) chunk update) • Mouse wheel zooms at cursor",
+  );
+
+  // Continuous animation clock driving hero patrol & spinning coins via AnimationStore.
+  phaseKf = RUi.KeyframeProp::create(
+    context,
+    anims,
+    "r2d-phase",
+    RUi.KeyframeTrack(
+      Array[RUi.KeyframeStop(0.0, 0.0), RUi.KeyframeStop(1.0, 1.0)],
+      RUi.lerpFloat,
+    ),
+    RUi.AnimationSpec{
+      durationMs => 4000.0,
+      easing => RUi.LinearEasing(),
+      iterations => -1.0,
+    },
+  );
+  heroClip = R2D.SpriteClip(Array[4, 5], 220.0, R2D.ClipLoop());
+  coinClip = R2D.SpriteClip(Array[6, 7], 280.0, R2D.ClipLoop());
+
+  entitiesProp = phaseKf.prop().map(context, "r2d-ents", p ~> {
+    ms = p * 4000.0;
+    ang = p * Math.PI * 2.0;
+    hx = 256.0 + Math.cos(ang) * 96.0;
+    hy = 192.0 + Math.sin(ang) * 48.0;
+    flip = Math.sin(ang) > 0.0;
+    heroFrame = heroClip.sampleFrame(ms);
+    coinFrame = coinClip.sampleFrame(ms);
+    bob = Math.sin(ang * 4.0) * 3.0;
+    Array[
+      R2D.SpriteEntity{
+        id => "hero",
+        atlasId => "world-atlas",
+        frameIndex => heroFrame,
+        x => hx,
+        y => hy,
+        width => 18.0,
+        height => 18.0,
+        zOrder => 10,
+        flipX => flip,
+      },
+      R2D.SpriteEntity{
+        id => "coin-1",
+        atlasId => "world-atlas",
+        frameIndex => coinFrame,
+        x => 140.0,
+        y => 184.0 + bob,
+        width => 14.0,
+        height => 14.0,
+        zOrder => 5,
+      },
+      R2D.SpriteEntity{
+        id => "coin-2",
+        atlasId => "world-atlas",
+        frameIndex => coinFrame,
+        x => 372.0,
+        y => 184.0 - bob,
+        width => 14.0,
+        height => 14.0,
+        zOrder => 5,
+      },
+      R2D.SpriteEntity{
+        id => "coin-3",
+        atlasId => "world-atlas",
+        frameIndex => coinFrame,
+        x => 256.0,
+        y => 112.0 + bob,
+        width => 14.0,
+        height => 14.0,
+        zOrder => 5,
+      },
+    ]
+  });
+
+  makeBrushBtn = (id: String, label: String, tileId: Int) -> {
+    (RUi.Button{
+      key => Some(`r2d-b-${id}`),
+      text => RUi.Const(label),
+      mode => RUi.Const(RUi.RaisedButtonMode()),
+      onPress => Some(ctx ~> {
+        brushProp.set(ctx, tileId);
+        statusProp.set(ctx, `Active tile brush: ${label}`);
+        ctx.update()
+      }),
+    } : RUi.Node)
+  };
+
+  hud = RUi.Padding{
+    key => Some("r2d-hud-pad"),
+    insets => RUi.Const(Geometry.Insets::all(12.0)),
+    child => RUi.Const(
+      RUi.Flex{
+        key => Some("r2d-hud-col"),
+        direction => RUi.Const(Ui.VerticalAxis()),
+        crossAxisAlignment => RUi.Const(RUi.CrossStart()),
+        gap => RUi.Const(8.0),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Decorated{
+                key => Some("r2d-toolbar"),
+                decoration => RUi.Const(
+                  RUi.NestedDec(
+                    Array[
+                      RUi.BackgroundDec{
+                        color => .Color::rgbaInt(15, 23, 42, 220),
+                        optRadius => Some(RUi.Px(8.0)),
+                      },
+                      RUi.PaddingDec(
+                        Geometry.Insets::fromLTRB(12.0, 8.0, 12.0, 8.0),
+                      ),
+                    ],
+                  ),
+                ),
+                child => RUi.Const(
+                  RUi.Flex{
+                    key => Some("r2d-tb-row"),
+                    direction => RUi.Const(Ui.HorizontalAxis()),
+                    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+                    gap => RUi.Const(8.0),
+                    items => RUi.Const(
+                      RUi.NodeList::fromArray(
+                        Array[
+                          RUi.Text{
+                            key => Some("r2d-title"),
+                            text => RUi.Const("R2D Sprite Engine"),
+                            font => RUi.Const(
+                              Some(
+                                RUi.FontSpec{
+                                  family => "bold",
+                                  size => 15.0,
+                                  msdfSize => 32.0,
+                                },
+                              ),
+                            ),
+                            color => RUi.Const(Some(Colors.white())),
+                          },
+                          makeBrushBtn("grass", "Grass", 0),
+                          makeBrushBtn("water", "Water", 1),
+                          makeBrushBtn("stone", "Stone", 2),
+                          makeBrushBtn("tree", "Tree", 3),
+                          RUi.Button{
+                            key => Some("r2d-reset"),
+                            text => RUi.Const("Reset Cam"),
+                            mode => RUi.Const(RUi.StrokedButtonMode()),
+                            onPress => Some(ctx ~> {
+                              camProp.set(
+                                ctx,
+                                R2D.Camera2D{
+                                  x => 256.0,
+                                  y => 192.0,
+                                  zoom => 2.5,
+                                },
+                              );
+                              ctx.update()
+                            }),
+                          },
+                        ],
+                      ),
+                    ),
+                  },
+                ),
+              },
+              RUi.Decorated{
+                key => Some("r2d-status-box"),
+                decoration => RUi.Const(
+                  RUi.NestedDec(
+                    Array[
+                      RUi.BackgroundDec{
+                        color => .Color::rgbaInt(15, 23, 42, 200),
+                        optRadius => Some(RUi.Px(6.0)),
+                      },
+                      RUi.PaddingDec(
+                        Geometry.Insets::fromLTRB(10.0, 4.0, 10.0, 4.0),
+                      ),
+                    ],
+                  ),
+                ),
+                child => RUi.Const(
+                  RUi.Text{
+                    key => Some("r2d-status-txt"),
+                    text => RUi.Bound(statusProp),
+                    color => RUi.Const(Some(.Color::rgbaInt(226, 232, 240))),
+                  },
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  root = RUi.Stack{
+    key => Some("r2d-root"),
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          R2D.viewport{
+            key => Some("r2d-vp"),
+            cameraProp => camProp,
+            atlases => Map["world-atlas" => atlas],
+            tileMaps => Array[tm],
+            entities => RUi.Bound(entitiesProp),
+            onWorldClick => Some((ctx, wPt, _btn, optEnt) ~> {
+              optEnt match {
+              | Some(ent) ->
+                statusProp.set(
+                  ctx,
+                  `Picked sprite "${ent.id}" at (${Math.round(
+                    wPt.dx,
+                  ).toInt()}, ${Math.round(wPt.dy).toInt()})`,
+                )
+              | None() ->
+                (tx, ty) = tm.worldToTile(wPt);
+                b = brushProp.unsafeGet(ctx);
+                tm.setTile(ctx, tx, ty, b);
+                statusProp.set(
+                  ctx,
+                  `Painted tile (${tx}, ${ty}) with brush #${b}`,
+                )
+              };
+              ctx.update()
+            }),
+          },
+          hud,
+        ],
+      ),
+    ),
+  };
+
+  fonts = makeFonts(context, "r2ddemo");
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(width.toFloat(), height.toFloat()),
+    makeSupport(),
+    "r2ddemo",
+    Some(darkTheme()),
+    Some(fonts),
+    None(),
+    Some(anims),
+  )
+}
+
 // The host creates and destroys the obstack around each of these calls.
 @cpp_export("SKIP_RUiDemo_init")
 fun initApp(demoId: Int, width: Int, height: Int): void {
@@ -2434,6 +2811,8 @@ fun initApp(demoId: Int, width: Int, height: Int): void {
       buildAnimationsDemo(context, width, height)
     } else if (demoId == demoDashboard) {
       buildDashboardDemo(context, width, height)
+    } else if (demoId == demoR2D) {
+      buildR2DDemo(context, width, height)
     } else {
       buildShowcase(context, width, height)
     };

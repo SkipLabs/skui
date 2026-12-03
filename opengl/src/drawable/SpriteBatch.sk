@@ -1,0 +1,61 @@
+module GLDrawable;
+
+// GPU-batched textured sprite quads sharing one atlas texture (1 draw call).
+class SpriteBatch(
+  texture: GL.Ctx ~> ?GL.Texture,
+  quads: Array<Ui.SpriteQuad>,
+  textureId: ?String,
+) extends GLRectangleDrawable {
+  fun prepare(initializer: mutable GLProgram.Initializer): GLProgram.Used {
+    this.textureId.each(id -> initializer.textures.set(id, this.texture));
+    initializer.spriteBatch(this.quads)
+  }
+
+  fun build(
+    gl: GL.Ctx,
+    data: GLProgram.Data,
+    supplier: GLProgram.Supplier,
+  ): ?Ui.Handle {
+    if (this.quads.isEmpty()) return None();
+    mult = data as GLProgram.Multiple _;
+    optPos: ?GLProgram.Buffer = None();
+    optUv: ?GLProgram.Buffer = None();
+    optCol: ?GLProgram.Buffer = None();
+    for (kv in mult.value) {
+      (name, d) = kv;
+      if (name == "positions") {
+        !optPos = Some(d as GLProgram.Buffer _)
+      } else if (name == "uvs") {
+        !optUv = Some(d as GLProgram.Buffer _)
+      } else if (name == "colors") {
+        !optCol = Some(d as GLProgram.Buffer _)
+      }
+    };
+    vertexCount = this.quads.filter(q -> !q.dst.isEmpty()).size() * 6;
+    if (vertexCount == 0) return None();
+    (optPos, optUv, optCol) match {
+    | (Some(posBuf), Some(uvBuf), Some(colBuf)) ->
+      supplier.spriteBatch().flatMap(drawer ->
+        sharedTexture(this.texture, this.textureId, gl, supplier).map(tex ->
+          Ui.LambdaHandle((shift, window, _height, _ratio, _frame) ~> {
+            origin = this.bounds.topLeft() + shift.toOffset();
+            drawer.run(
+              GLProgram.TextureParameters(tex),
+              GLProgram.SpriteBatchVertexParams(
+                origin,
+                vertexCount,
+                posBuf,
+                uvBuf,
+                colBuf,
+              ),
+              window.size(),
+            )
+          })
+        )
+      )
+    | _ -> None()
+    }
+  }
+}
+
+module end;

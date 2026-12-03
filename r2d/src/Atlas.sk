@@ -1,0 +1,147 @@
+module R2D;
+
+// ============================================================================
+// Sprite Atlas, Regions & Pure Deterministic Frame Clips (`Atlas.sk`)
+// ============================================================================
+
+// Normalized UV sub-rectangle inside a `SpriteAtlas` plus optional default pivot.
+class SpriteRegion(
+  uv: Geometry.Rect,
+  widthPx: Float,
+  heightPx: Float,
+  pivotX: Float = 0.5,
+  pivotY: Float = 0.5,
+) uses Hashable, Equality
+
+// Immutable texture atlas backing batched 2D sprites and tilemaps.
+// `nearest = true` selects crisp pixel-art GL_NEAREST sampling; `false` uses
+// smooth GL_LINEAR filtering.
+class SpriteAtlas(
+  id: String,
+  picture: Ui.Picture,
+  width: Int,
+  height: Int,
+  nearest: Bool = true,
+  regions: Map<String, SpriteRegion> = Map[],
+  indexed: Array<SpriteRegion> = Array[],
+) {
+  // Creates an atlas sliced into a uniform `cols x rows` sprite grid (e.g.
+  // pixel-art tilesets or uniform spritesheets), accessible by index or name.
+  static fun fromGrid(
+    id: String,
+    picture: Ui.Picture,
+    cols: Int,
+    rows: Int,
+    nearest: Bool = true,
+    names: Array<String> = Array[],
+  ): SpriteAtlas {
+    sz = picture.getSize();
+    w = Math.max(1, sz.width);
+    h = Math.max(1, sz.height);
+    c = Math.max(1, cols);
+    r = Math.max(1, rows);
+    cw = w.toFloat() / c.toFloat();
+    ch = h.toFloat() / r.toFloat();
+    du = 1.0 / c.toFloat();
+    dv = 1.0 / r.toFloat();
+    idxVec = mutable Vector<SpriteRegion>[];
+    named = mutable Map<String, SpriteRegion>[];
+    idx = 0;
+    for (ry in Range(0, r)) {
+      for (rx in Range(0, c)) {
+        uv = Geometry.Rect(
+          rx.toFloat() * du,
+          ry.toFloat() * dv,
+          (rx + 1).toFloat() * du,
+          (ry + 1).toFloat() * dv,
+        );
+        reg = SpriteRegion(uv, cw, ch);
+        idxVec.push(reg);
+        if (idx < names.size() && !names[idx].isEmpty()) {
+          named.set(names[idx], reg)
+        };
+        !idx = idx + 1
+      }
+    };
+    SpriteAtlas(id, picture, w, h, nearest, named.chill(), idxVec.toArray())
+  }
+
+  // Defines a named pixel sub-rectangle `(x, y, w, h)` inside the atlas.
+  fun withRegion(
+    name: String,
+    x: Int,
+    y: Int,
+    w: Int,
+    h: Int,
+    pivotX: Float = 0.5,
+    pivotY: Float = 0.5,
+  ): SpriteAtlas {
+    fw = Math.max(1, this.width).toFloat();
+    fh = Math.max(1, this.height).toFloat();
+    uv = Geometry.Rect(
+      x.toFloat() / fw,
+      y.toFloat() / fh,
+      (x + w).toFloat() / fw,
+      (y + h).toFloat() / fh,
+    );
+    next = this.regions.clone();
+    next.set(name, SpriteRegion(uv, w.toFloat(), h.toFloat(), pivotX, pivotY));
+    this with {regions => next.chill()}
+  }
+
+  fun region(name: String): ?SpriteRegion {
+    this.regions.maybeGet(name)
+  }
+
+  fun regionAt(index: Int): ?SpriteRegion {
+    if (index >= 0 && index < this.indexed.size()) {
+      Some(this.indexed[index])
+    } else {
+      None()
+    }
+  }
+
+  fun fullRegion(): SpriteRegion {
+    SpriteRegion(
+      Geometry.Rect(0.0, 0.0, 1.0, 1.0),
+      this.width.toFloat(),
+      this.height.toFloat(),
+    )
+  }
+}
+
+// Playback loop mode for sprite frame clips.
+base class ClipLoopMode uses Hashable, Equality {
+  children =
+  | ClipOnce()
+  | ClipLoop()
+  | ClipPingPong()
+}
+
+// Pure deterministic spritesheet animation clip (no wall clock).
+class SpriteClip(
+  frames: Array<Int>,
+  frameDurationMs: Float = 120.0,
+  loopMode: ClipLoopMode = ClipLoop(),
+) uses Hashable, Equality {
+  // Returns the active atlas frame index at `elapsedMs`.
+  fun sampleFrame(elapsedMs: Float): Int {
+    n = this.frames.size();
+    if (n == 0) return 0;
+    if (n == 1 || this.frameDurationMs <= 0.0 || elapsedMs <= 0.0) {
+      return this.frames[0]
+    };
+    rawStep = Math.floor(elapsedMs / this.frameDurationMs).toInt();
+    idx = this.loopMode match {
+    | ClipOnce() -> Math.min(n - 1, rawStep)
+    | ClipLoop() -> rawStep % n
+    | ClipPingPong() ->
+      period = Math.max(1, (n - 1) * 2);
+      m = rawStep % period;
+      if (m < n) m else period - m
+    };
+    this.frames[idx]
+  }
+}
+
+module end;

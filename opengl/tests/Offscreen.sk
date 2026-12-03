@@ -1406,4 +1406,55 @@ fun chartGpuPrimitivesBatchedRectsPolylineAreaAndArc(): void {
   expectPixel(arcImg, 19, 61, white, "outside arc sweep is white");
 }
 
+@test
+fun spriteBatchAtlasFlipTintRotationAndNearest(): void {
+  // Build a crisp 2x2 pixel-art atlas:
+  //   (0,0)=Red,   (1,0)=Green
+  //   (0,1)=Blue,  (1,1)=White
+  atlas = Ui.Image::make(2, 2, (x, y) ->
+    if (x == 0 && y == 0) {
+      Ui.Pix(uint8(255), uint8(0), uint8(0), uint8(255))
+    } else if (x == 1 && y == 0) {
+      Ui.Pix(uint8(0), uint8(255), uint8(0), uint8(255))
+    } else if (x == 0 && y == 1) {
+      Ui.Pix(uint8(0), uint8(0), uint8(255), uint8(255))
+    } else {
+      Ui.Pix(uint8(255), uint8(255), uint8(255), uint8(255))
+    }
+  );
+  // Single draw call with 3 quads:
+  // 1) Top-left (0..20, 0..20): sub-UV of Green cell (0.5..1.0, 0.0..0.5)
+  // 2) Top-right (30..50, 0..20): full atlas flipped horizontally (`flipX => true`) ->
+  //    left half becomes Green, right half becomes Red!
+  // 3) Bottom-left (0..20, 30..50): White cell (0.5..1.0, 0.5..1.0) tinted Yellow (255, 200, 0)
+  quads = Array[
+    Ui.SpriteQuad{
+      dst => Geometry.Rect::fromLTWH(0.0, 0.0, 20.0, 20.0),
+      uv => Geometry.Rect(0.5, 0.0, 1.0, 0.5),
+    },
+    Ui.SpriteQuad{
+      dst => Geometry.Rect::fromLTWH(30.0, 0.0, 20.0, 20.0),
+      uv => Geometry.Rect(0.0, 0.0, 1.0, 0.5),
+      flipX => true,
+    },
+    Ui.SpriteQuad{
+      dst => Geometry.Rect::fromLTWH(0.0, 30.0, 20.0, 20.0),
+      uv => Geometry.Rect(0.5, 0.5, 1.0, 1.0),
+      tint => .Color::rgbaInt(255, 200, 0, 255),
+    },
+  ];
+  batch = GLDrawable.SpriteBatch(
+    ctx ~> Some(GLTexture.Image(Some(atlas.data), false, 2, 2).asTexture(ctx)),
+    quads,
+    Some("test-atlas-2x2-nearest"),
+    Geometry.Rect::fromLTWH(0.0, 0.0, 60.0, 60.0),
+  );
+  img = renderList("sprite_batch", Array[GLRender.Item(batch)], 60, 60);
+  expectPixel(img, 10, 10, (0, 255, 0), "atlas green sub-UV with nearest");
+  expectPixel(img, 35, 10, (0, 255, 0), "flipX puts green on left");
+  expectPixel(img, 45, 10, (255, 0, 0), "flipX puts red on right");
+  expectPixel(img, 10, 40, (255, 200, 0), "white cell tinted yellow");
+  expectPixel(img, 40, 40, white, "empty area stays white");
+}
+
 module end;
