@@ -60,6 +60,8 @@ fun darkTheme(): RUi.Theme {
     .withSkin("input", TuiInputSkin())
     .withSkin("split", TuiSplitSkin())
     .withSkin("indicator", TuiIndicatorSkin())
+    .withSkin("code-editor", TuiCodeEditorSkin())
+    .withSkin("code-line", TuiCodeLineSkin())
 }
 
 // Crisp light terminal theme with cell-metric tokens & TUI skins.
@@ -590,6 +592,323 @@ class TuiIndicatorSkin() extends RUi.Skin {
         ),
       ]
     }
+  }
+}
+
+// Terminal skin for `RUi.CodeEditor` chrome (rounded border, gutter tint,
+// column ruler, and 1-column overview scrollbar with annotation markers).
+class TuiCodeEditorSkin() extends RUi.Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: RUi.Node,
+    theme: RUi.Theme,
+  ): RUi.ResolvedStyle {
+    RUi.ResolvedStyle{
+      color => theme.color(RUi.ThemeTokens::textColor),
+      background => Some(theme.color(RUi.ThemeTokens::surfaceColor)),
+      border => Some(Ui.Border(theme.color(RUi.ThemeTokens::borderColor), 1.0)),
+      cornerRadius => 1.0,
+      padding => Geometry.Insets::all(1.0),
+      minSize => Geometry.Size(24.0, 6.0),
+      font => Some(tuiFont),
+      lineHeightFactor => 1.0,
+    }
+  }
+
+  fun paint(
+    pctx: mutable RUi.PaintContext,
+    node: RUi.Node,
+    style: RUi.ResolvedStyle,
+    state: RUi.ElementState,
+    interaction: RUi.InteractionState,
+    theme: RUi.Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    ce = node as RUi.CodeEditor _;
+    doc = ce.document;
+    border = if (interaction.focused && !interaction.disabled) {
+      Some(Ui.Border(theme.color(RUi.ThemeTokens::focusRingColor), 1.0))
+    } else {
+      style.border
+    };
+    out = mutable Vector<Ui.Drawable>[
+      pctx.support.roundedRectangle(
+        Geometry.Offset::zero,
+        size,
+        style.background.default(.Color::rgbaInt(15, 23, 42)),
+        1.0,
+        1.0,
+        border,
+      ),
+    ];
+
+    showOverview = ce.showOverviewScrollbar.get(pctx.context);
+    if (showOverview && size.width >= 4.0 && size.height >= 4.0) {
+      ovX = size.width - 2.0;
+      trackH = Math.max(1.0, size.height - 2.0);
+      proj = doc.foldingProjection(pctx.context);
+      visTotal = Math.max(1, proj.visibleCount());
+      edState = state match {
+      | s @ RUi.EditorState _ -> s
+      | _ -> RUi.EditorState()
+      };
+      scrollRow = Math.clamp(edState.scrollLine, 0, Math.max(0, visTotal - 1));
+      thumbH = Math.max(
+        1.0,
+        Math.round(trackH * Math.min(1.0, trackH / visTotal.toFloat())),
+      );
+      thumbY =
+        1.0 +
+        Math.round(
+          (scrollRow.toFloat() / visTotal.toFloat()) *
+            Math.max(0.0, trackH - thumbH),
+        );
+      for (y in Range(1, Math.floor(size.height - 1.0).toInt())) {
+        inThumb = y.toFloat() >= thumbY && y.toFloat() < thumbY + thumbH;
+        ch = if (inThumb) "┃" else "│";
+        col = if (inThumb) {
+          theme.color(RUi.ThemeTokens::accentColor)
+        } else {
+          theme.color(RUi.ThemeTokens::borderColor)
+        };
+        out.push(
+          TuiText(
+            ch,
+            col,
+            CellAttrs::none,
+            Geometry.Offset(ovX, y.toFloat()),
+            Geometry.Size(1.0, 1.0),
+          ),
+        )
+      };
+      // Annotation ticks on overview track.
+      for (m in doc.overviewMarkers(pctx.context, proj)) {
+        my = 1.0 + Math.floor(m.ratioY * Math.max(0.0, trackH - 1.0));
+        out.push(
+          TuiText(
+            "▪",
+            m.color,
+            CellAttrs::make{isBold => true},
+            Geometry.Offset(ovX, my),
+            Geometry.Size(1.0, 1.0),
+          ),
+        )
+      }
+    };
+    out.toArray()
+  }
+}
+
+// Terminal skin for one virtualized `RUi.CodeLine` (TrueColor syntax tokens,
+// line numbers, folding chevrons, annotation dots/bars, selection & caret).
+class TuiCodeLineSkin() extends RUi.Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: RUi.Node,
+    theme: RUi.Theme,
+  ): RUi.ResolvedStyle {
+    RUi.ResolvedStyle{
+      color => theme.color(RUi.ThemeTokens::textColor),
+      font => Some(tuiFont),
+      lineHeightFactor => 1.0,
+    }
+  }
+
+  fun paint(
+    pctx: mutable RUi.PaintContext,
+    node: RUi.Node,
+    style: RUi.ResolvedStyle,
+    _state: RUi.ElementState,
+    _interaction: RUi.InteractionState,
+    theme: RUi.Theme,
+    size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    cl = node as RUi.CodeLine _;
+    doc = cl.document;
+    lid = cl.lineId;
+    logIdx = cl.logicalIndex;
+    tabW = doc.indentation(pctx.context).tabWidth();
+    showNums = cl.showLineNumbers.get(pctx.context);
+    showAnnots = cl.showAnnotationGutter.get(pctx.context);
+    showFold = cl.showFoldGutter.get(pctx.context);
+    showWs = cl.showWhitespace.get(pctx.context);
+    contentLeft = cl.gutterWidth;
+    contentRight = Math.max(contentLeft + 1.0, size.width - cl.overviewWidth);
+    contentW = Math.max(1.0, contentRight - contentLeft);
+
+    out = mutable Vector<Ui.Drawable>[];
+
+    if (cl.isActiveLine) {
+      out.push(
+        pctx.support.rectangle(
+          Geometry.Offset(contentLeft, 0.0),
+          Geometry.Size(contentW, 1.0),
+          theme.color(RUi.ThemeTokens::accentColor).withAlpha(0.14),
+        ),
+      )
+    };
+
+    if (showAnnots) {
+      annots = doc.annotationsForLineId(pctx.context, lid);
+      if (!annots.isEmpty()) {
+        a = annots[0];
+        glyph = a.kind match {
+        | RUi.AnnotGitAdd()
+        | RUi.AnnotGitModified()
+        | RUi.AnnotGitDelete() ->
+          "▎"
+        | _ -> "●"
+        };
+        out.push(
+          TuiText(
+            glyph,
+            a.color(),
+            CellAttrs::make{isBold => true},
+            Geometry.Offset(0.0, 0.0),
+            Geometry.Size(1.0, 1.0),
+          ),
+        )
+      }
+    };
+
+    if (showNums) {
+      numStr = `${logIdx + 1}`;
+      numCol = if (cl.isActiveLine) {
+        theme.color(RUi.ThemeTokens::accentColor)
+      } else {
+        theme.color(RUi.ThemeTokens::mutedTextColor)
+      };
+      numX = Math.max(
+        cl.annotWidth,
+        cl.annotWidth + cl.numWidth - numStr.length().toFloat() - 1.0,
+      );
+      out.push(
+        TuiText(
+          numStr,
+          numCol,
+          CellAttrs::make{isBold => cl.isActiveLine},
+          Geometry.Offset(numX, 0.0),
+          Geometry.Size(cl.numWidth, 1.0),
+        ),
+      )
+    };
+
+    if (showFold && cl.isFoldable) {
+      chev = if (cl.isCollapsed) "▸" else "▾";
+      out.push(
+        TuiText(
+          chev,
+          theme.color(RUi.ThemeTokens::mutedTextColor),
+          CellAttrs::none,
+          Geometry.Offset(cl.annotWidth + cl.numWidth, 0.0),
+          Geometry.Size(1.0, 1.0),
+        ),
+      )
+    };
+
+    lineStr = doc.lineById(pctx.context, lid);
+    lineChars = lineStr.chars().collect(Array);
+
+    cl.optSelCols.each(sc -> {
+      (sCol, rawEnd) = sc;
+      d0 = RUi.textColToDisplay(lineStr, sCol, tabW);
+      d1 = if (rawEnd < 0) {
+        RUi.textColToDisplay(lineStr, lineChars.size(), tabW) + 1
+      } else {
+        RUi.textColToDisplay(lineStr, rawEnd, tabW)
+      };
+      sx0 = contentLeft + Math.max(0, d0 - cl.scrollCol).toFloat();
+      sx1 = contentLeft + Math.max(0, d1 - cl.scrollCol).toFloat();
+      if (sx1 > sx0) {
+        out.push(
+          pctx.support.rectangle(
+            Geometry.Offset(sx0, 0.0),
+            Geometry.Size(Math.min(contentRight - sx0, sx1 - sx0), 1.0),
+            theme.color(RUi.ThemeTokens::accentColor).withAlpha(0.35),
+          ),
+        )
+      }
+    });
+
+    syn = doc.syntaxForLineId(pctx.context, lid);
+    if (syn.tokens.isEmpty()) {
+      disp = RUi.renderMonospaceLine(lineStr, tabW, showWs);
+      if (!disp.isEmpty()) {
+        out.push(
+          TuiText(
+            disp,
+            style.color,
+            CellAttrs::none,
+            Geometry.Offset(contentLeft - cl.scrollCol.toFloat(), 0.0),
+            Geometry.Size(contentW, 1.0),
+          ),
+        )
+      }
+    } else {
+      for (tok in syn.tokens) {
+        t0 = Math.clamp(tok.start, 0, lineChars.size());
+        t1 = Math.clamp(tok.end, t0, lineChars.size());
+        if (t1 <= t0) continue;
+        rawSeg = String::fromChars(lineChars.slice(t0, t1));
+        dispSeg = RUi.renderMonospaceLine(rawSeg, tabW, showWs);
+        dispStart = RUi.textColToDisplay(lineStr, t0, tabW);
+        tx = contentLeft + (dispStart - cl.scrollCol).toFloat();
+        tokCol = RUi.syntaxTokenColor(tok.kind, theme);
+        isBold =
+          tok.kind is RUi.TokKeyword _ ||
+          tok.kind is RUi.TokHeading _ ||
+          tok.kind is RUi.TokStrong _;
+        isItalic =
+          tok.kind is RUi.TokComment _ ||
+          tok.kind is RUi.TokEmphasis _;
+        out.push(
+          TuiText(
+            dispSeg,
+            tokCol,
+            CellAttrs::make{isBold, isItalic},
+            Geometry.Offset(tx, 0.0),
+            Geometry.Size(dispSeg.length().toFloat(), 1.0),
+          ),
+        )
+      }
+    };
+
+    if (cl.isCollapsed && cl.hiddenCount > 0) {
+      endDisp = RUi.textColToDisplay(lineStr, lineChars.size(), tabW);
+      pillX = contentLeft + (endDisp - cl.scrollCol + 1).toFloat();
+      out.push(
+        TuiText(
+          `[…+${cl.hiddenCount}]`,
+          theme.color(RUi.ThemeTokens::accentColor),
+          CellAttrs::make{isDim => true},
+          Geometry.Offset(pillX, 0.0),
+          Geometry.Size(8.0, 1.0),
+        ),
+      )
+    };
+
+    cl.optCaretCol.each(cCol -> {
+      dCol = RUi.textColToDisplay(lineStr, cCol, tabW);
+      cx = contentLeft + (dCol - cl.scrollCol).toFloat();
+      if (cx >= contentLeft && cx < contentRight) {
+        chAt = if (cCol >= 0 && cCol < lineChars.size()) {
+          lineChars[cCol].toString()
+        } else {
+          " "
+        };
+        out.push(
+          TuiText(
+            chAt,
+            theme.color(RUi.ThemeTokens::focusRingColor),
+            CellAttrs::make{isReverse => true},
+            Geometry.Offset(cx, 0.0),
+            Geometry.Size(1.0, 1.0),
+          ),
+        )
+      }
+    });
+
+    out.toArray()
   }
 }
 

@@ -293,18 +293,27 @@ fun buildSubtreeGeometryDir(
             | _ -> Geometry.Offset::zero
             };
             (intersectClip(radius.get(context)), scrollDelta)
-          | CodeEditor{showOverviewScrollbar} ->
+          | CodeEditor{showOverviewScrollbar, lineHeight} ->
             // Clip CodeLine children strictly to the editor's inner text area
             // (excluding border and right overview scrollbar track).
-            ovW = if (showOverviewScrollbar.get(context)) 12.0 else 0.0;
+            isCell = lineHeight.get(context) <= 2.0;
+            inset = if (isCell) 1.0 else 4.0;
+            ovW = if (showOverviewScrollbar.get(context)) {
+              if (isCell) 1.0 else 12.0
+            } else {
+              0.0
+            };
             ceRect = Geometry.Rect::fromOffsetSize(
-              Geometry.Offset(inp.absOffset.dx + 4.0, inp.absOffset.dy + 4.0),
+              Geometry.Offset(
+                inp.absOffset.dx + inset,
+                inp.absOffset.dy + inset,
+              ),
               Geometry.Size(
-                Math.max(0.0, res.size.width - 8.0 - ovW),
-                Math.max(0.0, res.size.height - 8.0),
+                Math.max(0.0, res.size.width - inset * 2.0 - ovW),
+                Math.max(0.0, res.size.height - inset * 2.0),
               ),
             );
-            ceClip = ClipShape(ceRect, 4.0);
+            ceClip = ClipShape(ceRect, if (isCell) 0.0 else 4.0);
             mergedClip = inp.optClip match {
             | Some(parentClip) -> Some(parentClip.intersect(ceClip))
             | None() -> Some(ceClip)

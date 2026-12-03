@@ -21,10 +21,22 @@ fun demoMain(): void {
         "Interactive TUI Buttons, Toggles, Slider, Input & animations",
       ),
     )
+    .subcommand(
+      Cli.Command("editor").about(
+        "Live split CodeEditor (Skip/Markdown syntax, folding, annotations) + MarkdownView",
+      ),
+    )
+    .subcommand(
+      Cli.Command("explorer").about(
+        "Interactive Tree, virtualized sortable Table, Tabs & Dialog in terminal",
+      ),
+    )
     .help();
   args = command.parseArgs();
   args.maybeGetSubcommand() match {
   | Some("controls") -> run(buildControlsTuiPipeline)
+  | Some("editor") -> run(buildEditorTuiPipeline)
+  | Some("explorer") -> run(buildExplorerTuiPipeline)
   | Some("dashboard") -> run(buildDashboardTuiPipeline)
   | _ -> run(buildDashboardTuiPipeline)
   }
@@ -654,6 +666,399 @@ fun buildDashboardTuiPipeline(
     None(),
     None(),
     Some(anims),
+  )
+}
+
+fun buildEditorTuiPipeline(
+  context: mutable SKStore.Context,
+  cols: Int,
+  rows: Int,
+): RUi.Pipeline {
+  mdSample = Array[
+    "# RTui Live Markdown",
+    "",
+    "Edit this document on the left — **live preview** updates in `O(1)`!",
+    "",
+    "## Features",
+    "- Per-line **SKStore** `TextDocument`",
+    "- TrueColor 24-bit syntax highlighting",
+    "- Folding chevrons & gutter annotations",
+    "",
+    "```skip",
+    "fun hello(name: String): String {",
+    "  `Hello ${name} from RTui!`",
+    "}",
+    "```",
+  ].join("\n");
+
+  skipSample = Array[
+    "module Demo;",
+    "",
+    "// Incremental SKStore reactive counter",
+    "fun computeScore(values: Array<Int>): Int {",
+    "  total = 0;",
+    "  for (v in values) {",
+    "    if (v > 0) !total = total + v",
+    "  };",
+    "  total",
+    "}",
+    "",
+    "fun main(): void {",
+    "  print_string(`Score = ${computeScore(Array[10, 20, 12])}`)",
+    "}",
+    "module end;",
+  ].join("\n");
+
+  mdDoc = RUi.TextDocument::create(
+    context,
+    "rtui-md-doc",
+    mdSample,
+    RUi.MarkdownLanguage(),
+  );
+  skipDoc = RUi.TextDocument::create(
+    context,
+    "rtui-skip-doc",
+    skipSample,
+    RUi.SkipLanguage(),
+  );
+  // Add sample annotations (git diff + warning) on Skip document.
+  skipIds = skipDoc.unsafeLineIds(context);
+  if (skipIds.size() > 6) {
+    skipDoc.addAnnotation(
+      context,
+      skipIds[3],
+      RUi.LineAnnotation(RUi.AnnotGitAdd(), "added"),
+    );
+    skipDoc.addAnnotation(
+      context,
+      skipIds[6],
+      RUi.LineAnnotation(RUi.AnnotWarning(), "sample warning"),
+    )
+  };
+
+  activeTab = RUi.Prop::create(context, "rtui-ed-tab", "markdown");
+  bgColor = .Color::rgbaInt(15, 23, 42);
+  cardBg = .Color::rgbaInt(30, 41, 59);
+  borderCol = .Color::rgbaInt(71, 85, 105);
+
+  mdSplit = RUi.Split{
+    key => Some("md-split"),
+    axis => RUi.Const(Ui.HorizontalAxis()),
+    separation => RUi.Const(RUi.Percent(0.5)),
+    dividerThickness => RUi.Const(1.0),
+    first => RUi.Const(
+      RUi.CodeEditor{
+        key => Some("md-ed"),
+        document => mdDoc,
+        lineHeight => RUi.Const(1.0),
+      },
+    ),
+    second => RUi.Const(
+      RUi.Decorated{
+        key => Some("md-prev-box"),
+        decoration => RUi.Const(
+          RUi.NestedDec(
+            Array[
+              RUi.BackgroundDec{
+                color => cardBg,
+                optRadius => Some(RUi.Px(1.0)),
+              },
+              RUi.BorderLineDec{
+                insets => Geometry.Insets::all(1.0),
+                color => borderCol,
+              },
+              RUi.PaddingDec(Geometry.Insets::fromLTRB(1.0, 0.0, 1.0, 0.0)),
+            ],
+          ),
+        ),
+        child => RUi.Const(
+          RUi.markdownView{key => Some("md-prev"), document => mdDoc},
+        ),
+      },
+    ),
+  };
+
+  skipPane = RUi.CodeEditor{
+    key => Some("skip-ed"),
+    document => skipDoc,
+    lineHeight => RUi.Const(1.0),
+    columnsLimit => RUi.Const(Some(72)),
+  };
+
+  header = RUi.Flex{
+    key => Some("ed-hdr"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+    gap => RUi.Const(2.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Text{
+            key => Some("ed-t"),
+            text => RUi.Const(
+              "RTui CodeEditor & Markdown (F2: focus • Ctrl+C: quit)",
+            ),
+            font => RUi.Const(Some(tuiBoldFont)),
+            color => RUi.Const(Some(.Color::rgbaInt(56, 189, 248))),
+          },
+          RUi.Button{
+            key => Some("tab-md"),
+            text => RUi.Const("README.md"),
+            kind => RUi.Const(RUi.PrimaryButton()),
+            onPress => Some(ctx ~> {
+              activeTab.set(ctx, "markdown");
+              ctx.update()
+            }),
+          },
+          RUi.Button{
+            key => Some("tab-sk"),
+            text => RUi.Const("Demo.sk"),
+            onPress => Some(ctx ~> {
+              activeTab.set(ctx, "skip");
+              ctx.update()
+            }),
+          },
+        ],
+      ),
+    ),
+  };
+
+  body = RUi.Component{
+    key => Some("ed-body"),
+    parentData => Some(RUi.FlexData{flex => 1}),
+    render => rctx ~> {
+      if (activeTab.get(rctx) == "skip") skipPane else mdSplit
+    },
+  };
+
+  root = RUi.Stack{
+    key => Some("rtui-ed-root"),
+    fit => RUi.Const(RUi.StackExpand()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Shape{key => Some("ed-bg"), color => RUi.Const(bgColor)},
+          RUi.Flex{
+            key => Some("ed-col"),
+            direction => RUi.Const(Ui.VerticalAxis()),
+            crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+            items => RUi.Const(RUi.NodeList::fromArray(Array[header, body])),
+          },
+        ],
+      ),
+    ),
+  };
+
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(cols.toFloat(), rows.toFloat()),
+    TuiDrawableSupport(),
+    "rtui-ed",
+    Some(darkTheme()),
+  )
+}
+
+fun buildExplorerTuiPipeline(
+  context: mutable SKStore.Context,
+  cols: Int,
+  rows: Int,
+): RUi.Pipeline {
+  dialogs = RUi.DialogStore::create(context, "rtui-exp");
+  treeState = RUi.TreeState::create(
+    context,
+    "rtui-exp-tree",
+    Array["skui", "rtui"],
+  );
+  treeRoots = Array[
+    RUi.TreeItem{
+      id => "skui",
+      label => "skui/",
+      nodes => Array[
+        RUi.TreeItem{
+          id => "rui",
+          label => "rui/",
+          nodes => Array[
+            RUi.TreeItem{id => "pipe", label => "Pipeline.sk"},
+            RUi.TreeItem{id => "anim", label => "Animation.sk"},
+            RUi.TreeItem{id => "charts", label => "charts/"},
+          ],
+        },
+        RUi.TreeItem{
+          id => "rtui",
+          label => "rtui/",
+          nodes => Array[
+            RUi.TreeItem{id => "buf", label => "CellBuffer.sk"},
+            RUi.TreeItem{id => "drw", label => "Drawable.sk"},
+            RUi.TreeItem{id => "thm", label => "Theme.sk"},
+            RUi.TreeItem{id => "hst", label => "Host.sk"},
+          ],
+        },
+      ],
+    },
+  ];
+
+  tblSel = RUi.Prop::create(context, "rtui-tbl-sel", (Some("r0") : ?String));
+  tblSort = RUi.Prop::create(
+    context,
+    "rtui-tbl-sort",
+    (None() : ?RUi.TableSort),
+  );
+  tblRows = Array::fillBy(40, i ->
+    RUi.TableRow(
+      `r${i}`,
+      Array[
+        `module_${i + 1}.sk`,
+        if (i % 3 == 0) "Core" else if (i % 3 == 1) "Charts" else "TUI",
+        `${(i + 1) * 42} loc`,
+      ],
+    )
+  );
+
+  bgColor = .Color::rgbaInt(15, 23, 42);
+  cardBg = .Color::rgbaInt(30, 41, 59);
+  borderCol = .Color::rgbaInt(71, 85, 105);
+
+  header = RUi.Flex{
+    key => Some("exp-hdr"),
+    direction => RUi.Const(Ui.HorizontalAxis()),
+    crossAxisAlignment => RUi.Const(RUi.CrossCenter()),
+    gap => RUi.Const(2.0),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Text{
+            key => Some("exp-t"),
+            text => RUi.Const(
+              "RTui Explorer: Tree + Virtualized Table + Dialog (Ctrl+C quit)",
+            ),
+            font => RUi.Const(Some(tuiBoldFont)),
+            color => RUi.Const(Some(.Color::rgbaInt(56, 189, 248))),
+          },
+          RUi.Button{
+            key => Some("exp-dlg-btn"),
+            text => RUi.Const("Open Dialog"),
+            kind => RUi.Const(RUi.PrimaryButton()),
+            onPress => Some(ctx ~> {
+              dialogs.open(
+                ctx,
+                RUi.AlertDialog{
+                  id => "about",
+                  title => "About RTui",
+                  message => "Same SKStore RUi tree rendered in GPU, WASM, and Terminal!",
+                },
+              );
+              ctx.update()
+            }),
+          },
+        ],
+      ),
+    ),
+  };
+
+  splitPane = RUi.Split{
+    key => Some("exp-split"),
+    parentData => Some(RUi.FlexData{flex => 1}),
+    axis => RUi.Const(Ui.HorizontalAxis()),
+    separation => RUi.Const(RUi.Percent(0.32)),
+    dividerThickness => RUi.Const(1.0),
+    first => RUi.Const(
+      RUi.Decorated{
+        key => Some("tree-box"),
+        decoration => RUi.Const(
+          RUi.NestedDec(
+            Array[
+              RUi.BackgroundDec{
+                color => cardBg,
+                optRadius => Some(RUi.Px(1.0)),
+              },
+              RUi.BorderLineDec{
+                insets => Geometry.Insets::all(1.0),
+                color => borderCol,
+              },
+            ],
+          ),
+        ),
+        child => RUi.Const(
+          RUi.treeView{
+            key => Some("exp-tree"),
+            roots => RUi.Const(treeRoots),
+            state => treeState,
+            rowHeight => 1.0,
+            indentPx => 2.0,
+          },
+        ),
+      },
+    ),
+    second => RUi.Const(
+      RUi.Decorated{
+        key => Some("tbl-box"),
+        decoration => RUi.Const(
+          RUi.NestedDec(
+            Array[
+              RUi.BackgroundDec{
+                color => cardBg,
+                optRadius => Some(RUi.Px(1.0)),
+              },
+              RUi.BorderLineDec{
+                insets => Geometry.Insets::all(1.0),
+                color => borderCol,
+              },
+            ],
+          ),
+        ),
+        child => RUi.Const(
+          RUi.tableView{
+            key => Some("exp-table"),
+            columns => Array[
+              RUi.TableColumn("File", 24.0, Some(RUi.FlexColWidth(2)), true),
+              RUi.TableColumn("Package", 14.0, Some(RUi.FlexColWidth(1)), true),
+              RUi.TableColumn("Size", 12.0, Some(RUi.FlexColWidth(1)), false),
+            ],
+            rows => RUi.Const(tblRows),
+            selectedRowProp => tblSel,
+            sortProp => Some(tblSort),
+            rowHeight => 1.0,
+            headerHeight => Some(1.0),
+          },
+        ),
+      },
+    ),
+  };
+
+  root = RUi.dialogHost{
+    key => Some("exp-dlghost"),
+    store => dialogs,
+    child => RUi.Const(
+      RUi.Stack{
+        key => Some("rtui-exp-root"),
+        fit => RUi.Const(RUi.StackExpand()),
+        items => RUi.Const(
+          RUi.NodeList::fromArray(
+            Array[
+              RUi.Shape{key => Some("exp-bg"), color => RUi.Const(bgColor)},
+              RUi.Flex{
+                key => Some("exp-col"),
+                direction => RUi.Const(Ui.VerticalAxis()),
+                crossAxisAlignment => RUi.Const(RUi.CrossStretch()),
+                items => RUi.Const(
+                  RUi.NodeList::fromArray(Array[header, splitPane]),
+                ),
+              },
+            ],
+          ),
+        ),
+      },
+    ),
+  };
+
+  RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(cols.toFloat(), rows.toFloat()),
+    TuiDrawableSupport(),
+    "rtui-exp",
+    Some(darkTheme()),
   )
 }
 
