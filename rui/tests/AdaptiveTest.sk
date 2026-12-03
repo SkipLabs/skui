@@ -359,4 +359,93 @@ fun adaptiveTerminalMediaFromPipeline(): void {
   )
 }
 
+// Label skin that prints black on print media and white elsewhere.
+class MediaAwareLabelSkin() extends RUi.Skin {
+  fun resolveStyle(
+    _context: mutable SKStore.Context,
+    _node: RUi.Node,
+    _theme: RUi.Theme,
+  ): RUi.ResolvedStyle {
+    RUi.ResolvedStyle{color => Colors.white()}
+  }
+
+  fun resolveStyleFor(
+    context: mutable SKStore.Context,
+    node: RUi.Node,
+    theme: RUi.Theme,
+    media: RUi.Media,
+  ): RUi.ResolvedStyle {
+    media.output match {
+    | RUi.PrintOutput() -> RUi.ResolvedStyle{color => Colors.black()}
+    | _ -> this.resolveStyle(context, node, theme)
+    }
+  }
+
+  fun paint(
+    _pctx: mutable RUi.PaintContext,
+    _node: RUi.Node,
+    _style: RUi.ResolvedStyle,
+    _state: RUi.ElementState,
+    _interaction: RUi.InteractionState,
+    _theme: RUi.Theme,
+    _size: Geometry.Size,
+  ): Array<Ui.Drawable> {
+    Array[]
+  }
+}
+
+@test
+fun skinsReadTheElementMedia(): void {
+  context = SKStore.Context::create{}.mclone();
+  root = RUi.Flex{
+    direction => RUi.Const(Ui.VerticalAxis()),
+    items => RUi.Const(
+      RUi.NodeList::fromArray(
+        Array[
+          RUi.Label{key => Some("doc"), text => RUi.Const("Doc")},
+          RUi.MediaScope{
+            key => Some("preview"),
+            media => RUi.Const(RUi.Media::print),
+            child => RUi.Const(
+              RUi.Label{key => Some("doc"), text => RUi.Const("Doc")},
+            ),
+          },
+        ],
+      ),
+    ),
+  };
+  pipe = RUi.Pipeline::create(
+    context,
+    root,
+    Geometry.Size(300.0, 200.0),
+    MockSupport(),
+    "adaptive-skin-media",
+    Some(RUi.Theme::default().withSkin("label", MediaAwareLabelSkin())),
+  );
+  context.update();
+
+  doc = RUi.ElementId::root.childNamed("doc");
+  previewScope = RUi.ElementId::root.childNamed("preview");
+  previewDoc = previewScope.childNamed("doc");
+  colorOf = (id: RUi.ElementId) -> pipe.stylesHdl.unsafeGet(context, id).color;
+
+  T.expectEq(colorOf(doc), Colors.white(), "screen style");
+  T.expectEq(colorOf(previewDoc), Colors.black(), "print style in scope");
+  // PaintContext.media comes from the same per-element media directory.
+  T.expectEq(
+    pipe.elementMediaHdl.get(context, previewDoc).output,
+    RUi.PrintOutput(),
+    "scoped media",
+  );
+  T.expectEq(
+    pipe.elementMediaHdl.get(context, previewScope).output,
+    RUi.ScreenOutput(),
+    "a MediaScope itself keeps its parent's media",
+  );
+
+  pipe.setMedia(context, RUi.Media::print);
+  context.update();
+  T.expectEq(colorOf(doc), Colors.black(), "root media switched to print");
+}
+
 module end;

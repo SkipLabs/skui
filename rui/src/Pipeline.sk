@@ -509,11 +509,41 @@ fun buildElementThemesDir(
   )
 }
 
-// Resolves each element's style through its active Skin and Theme.
+// Resolves the display Media of an element by walking up MediaScope
+// ancestors to the root media directory, as `buildElementThemesDir` does for
+// themes. Memoized lazily per ElementId.
+fun buildElementMediaDir(
+  context: mutable SKStore.Context,
+  elementsHdl: SKStore.EHandle<ElementId, Element>,
+  rootMediaHdl: SKStore.EHandle<SKStore.UnitID, Media>,
+  dirName: SKStore.DirName,
+): SKStore.LHandle<ElementId, Media> {
+  makeLazyDir(
+    ElementId::keyType,
+    Media::type,
+    context,
+    dirName,
+    (context, self, id) ~> {
+      element = elementsHdl.get(context, id);
+      // A MediaScope's media applies to its subtree, not to itself.
+      element.parent match {
+      | Some(pid) ->
+        elementsHdl.get(context, pid).node match {
+        | MediaScope{media} -> media.get(context)
+        | _ -> self.get(context, pid)
+        }
+      | None() -> rootMediaHdl.get(context, SKStore.UnitID::singleton)
+      }
+    },
+  )
+}
+
+// Resolves each element's style through its active Skin, Theme and Media.
 fun buildStylesDir(
   context: mutable SKStore.Context,
   elementsHdl: SKStore.EHandle<ElementId, Element>,
   elementThemesHdl: SKStore.LHandle<ElementId, Theme>,
+  elementMediaHdl: SKStore.LHandle<ElementId, Media>,
   dirName: SKStore.DirName,
 ): SKStore.EHandle<ElementId, ResolvedStyle> {
   elementsHdl.map(
@@ -527,7 +557,9 @@ fun buildStylesDir(
       | Some(sk) ->
         theme = elementThemesHdl.get(context, id);
         theme.skinFor(sk.kind, sk.variant) match {
-        | Some(skin) -> skin.resolveStyle(context, element.node, theme)
+        | Some(skin) ->
+          media = elementMediaHdl.get(context, id);
+          skin.resolveStyleFor(context, element.node, theme, media)
         | None() -> ResolvedStyle::empty
         }
       | None() -> ResolvedStyle::empty
@@ -715,6 +747,7 @@ class Pipeline private (
   animations: AnimationStore,
   elementsHdl: SKStore.EHandle<ElementId, Element>,
   elementThemesHdl: SKStore.LHandle<ElementId, Theme>,
+  elementMediaHdl: SKStore.LHandle<ElementId, Media>,
   stylesHdl: SKStore.EHandle<ElementId, ResolvedStyle>,
   intrinsicHdl: SKStore.LHandle<IntrinsicKey, FloatFile>,
   layoutHdl: SKStore.LHandle<LayoutKey, LayoutResult>,
@@ -826,10 +859,17 @@ class Pipeline private (
       themeHdl,
       baseDir.sub("element-themes"),
     );
+    elementMediaHdl = buildElementMediaDir(
+      context,
+      elementsHdl,
+      mediaHdl,
+      baseDir.sub("element-media"),
+    );
     stylesHdl = buildStylesDir(
       context,
       elementsHdl,
       elementThemesHdl,
+      elementMediaHdl,
       baseDir.sub("styles"),
     );
     intrinsicHdl = buildIntrinsicDir(
@@ -981,7 +1021,12 @@ class Pipeline private (
         interaction = interactionHdl
           .maybeGet(context, key)
           .default(InteractionState::normal);
-        pctx = mutable PaintContext(context, support, fonts);
+        pctx = mutable PaintContext(
+          context,
+          support,
+          fonts,
+          elementMediaHdl.get(context, key),
+        );
         drawables = paintElement(
           pctx,
           element,
@@ -1009,6 +1054,7 @@ class Pipeline private (
       animations,
       elementsHdl,
       elementThemesHdl,
+      elementMediaHdl,
       stylesHdl,
       intrinsicHdl,
       layoutHdl,

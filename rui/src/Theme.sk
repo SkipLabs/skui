@@ -113,10 +113,13 @@ class ThemeTokens private () {
 }
 
 // Context passed to a Skin's paint method.
+// `media` is the display media of the element being painted (nearest
+// `MediaScope`, else the pipeline's root media).
 mutable class PaintContext(
   context: mutable SKStore.Context,
   support: Ui.DrawableSupport,
   fonts: FontStore,
+  media: Media = Media::screen,
 )
 
 // Resolved style values produced by a Skin for one element (section 6.1).
@@ -148,6 +151,19 @@ base class Skin {
     node: Node,
     theme: Theme,
   ): ResolvedStyle;
+
+  // Style for the element's display media (output, color scheme, reduced
+  // motion, pointer, density). This is what the pipeline calls: skins that
+  // adapt to the media override it; the default ignores the media. `paint`
+  // reads the same media from `PaintContext.media`.
+  overridable fun resolveStyleFor(
+    context: mutable SKStore.Context,
+    node: Node,
+    theme: Theme,
+    _media: Media,
+  ): ResolvedStyle {
+    this.resolveStyle(context, node, theme)
+  }
 
   fun paint(
     pctx: mutable PaintContext,
