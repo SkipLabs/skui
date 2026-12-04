@@ -1,0 +1,174 @@
+module alias T = SKTest;
+
+module SKUICodecTest;
+
+@test
+fun jpegDecodesReferenceFiles(): void {
+  failures = mutable Vector<String>[];
+  for (f in jpegFixtures()) {
+    (name, w, h, jpegHex, rgbaHex) = f;
+    image = Codec.jpegDecode(fromHex(jpegHex));
+    T.expectEq(image.width, w, `${name} width`);
+    T.expectEq(image.height, h, `${name} height`);
+    expected = fromHex(rgbaHex);
+    wrong = 0;
+    maxDiff = 0;
+    first = "";
+    for (i in Range(0, expected.size())) {
+      a = image.rgba[i].toInt();
+      b = expected[i].toInt();
+      if (a != b) {
+        if (wrong == 0) {
+          p = i / 4;
+          !first = `(${p % w}, ${p / w}) ch ${i % 4}: ${a} vs ${b}`
+        };
+        !wrong = wrong + 1;
+        !maxDiff = max(maxDiff, if (a > b) a - b else b - a)
+      }
+    };
+    if (wrong > 0) {
+      failures.push(`${name}: ${wrong} samples differ (max ${maxDiff}), first ${first}`)
+    }
+  };
+  if (failures.size() > 0) {
+    throw T.ExpectationError(
+      "jpeg fixtures",
+      "identical pixels",
+      failures.join("; "),
+    )
+  }
+}
+
+fun smoothPixels(w: Int, h: Int, gray: Bool = false): Array<UInt8> {
+  Array::fillBy(w * h * 4, i -> {
+    p = i / 4;
+    x = p % w;
+    y = p / w;
+    c = i % 4;
+    UInt8::truncate(
+      if (c == 3) 255 else if (gray) {
+        (x + y) * 255 / (w + h - 2)
+      } else {
+        c match {
+        | 0 -> x * 255 / (w - 1)
+        | 1 -> y * 255 / (h - 1)
+        | _ -> 255 - (x + y) * 255 / (w + h - 2)
+        }
+      },
+    )
+  })
+}
+
+// Mean absolute difference of the RGB channels, in hundredths.
+fun meanError100(a: readonly Array<UInt8>, b: readonly Array<UInt8>): Int {
+  sum = 0;
+  n = 0;
+  for (i in Range(0, a.size())) {
+    if (i % 4 != 3) {
+      d = a[i].toInt() - b[i].toInt();
+      !sum = sum + (if (d < 0) -d else d);
+      !n = n + 1
+    }
+  };
+  sum * 100 / n
+}
+
+fun indexOfMarker(data: readonly Array<UInt8>, marker: Int): Int {
+  i = 0;
+  while (
+    i + 1 < data.size() &&
+    !(data[i].toInt() == 0xff && data[i + 1].toInt() == marker)
+  ) !i = i + 1;
+  if (i + 1 < data.size()) i else -1
+}
+
+@test
+fun jpegRoundTrips(): void {
+  (w, h) = (45, 29);
+  pixels = smoothPixels(w, h);
+  // Mean errors of libjpeg-turbo (PIL) on the same pixels, in hundredths.
+  for (c in Array[
+    (true, 50, 293),
+    (true, 90, 129),
+    (true, 100, 65),
+    (false, 50, 211),
+    (false, 90, 83),
+    (false, 100, 40),
+  ]) {
+    (sub, quality, reference) = c;
+    jpeg = Codec.jpegEncode(w, h, pixels, quality, sub);
+    back = Codec.jpegDecode(jpeg);
+    T.expectEq(back.width, w, "width");
+    T.expectEq(back.height, h, "height");
+    err = meanError100(back.rgba, pixels);
+    T.expectEq(
+      err <= reference * 11 / 10,
+      true,
+      `quality ${quality} subsample ${sub}: mean error ${err}/100, libjpeg ${reference}/100`,
+    )
+  }
+}
+
+@test
+fun jpegEncodesGrayAsOneComponent(): void {
+  (w, h) = (20, 11);
+  pixels = smoothPixels(w, h, true);
+  jpeg = Codec.jpegEncode(w, h, pixels);
+  sof = indexOfMarker(jpeg, 0xc0);
+  T.expectEq(jpeg[sof + 9].toInt(), 1, "component count");
+  T.expectEq(meanError100(Codec.jpegDecode(jpeg).rgba, pixels) < 100, true)
+}
+
+@test
+fun jpegRestartIntervalsDecodeTheSame(): void {
+  (w, h) = (50, 35);
+  pixels = smoothPixels(w, h);
+  plain = Codec.jpegDecode(Codec.jpegEncode(w, h, pixels)).rgba;
+  for (ri in Array[1, 2, 5]) {
+    jpeg = Codec.jpegEncode(w, h, pixels, 90, true, ri);
+    T.expectEq(indexOfMarker(jpeg, 0xdd) > 0, true, "DRI segment");
+    T.expectEq(indexOfMarker(jpeg, 0xd0) > 0, true, "RST0 marker");
+    T.expectEq(Codec.jpegDecode(jpeg).rgba == plain, true, `interval ${ri}`)
+  }
+}
+
+@test
+fun jpegCompositesAlphaOverWhite(): void {
+  pixels = Array::fillBy(16 * 16 * 4, i ->
+    UInt8::truncate(if (i % 4 == 3) 0 else 40)
+  );
+  back = Codec.jpegDecode(Codec.jpegEncode(16, 16, pixels));
+  for (v in back.rgba) T.expectEq(v.toInt() >= 254, true, "white")
+}
+
+@test
+fun jpegRejectsMalformedFiles(): void {
+  jpeg = Codec.jpegEncode(16, 16, smoothPixels(16, 16));
+  T.expectThrow(() -> _ = Codec.jpegDecode(jpeg.slice(1, jpeg.size())));
+  T.expectThrow(() -> _ = Codec.jpegDecode(jpeg.slice(0, jpeg.size() / 2)));
+  // Lossless coding process (SOF3).
+  lossless = Array::mcreateFromItems(jpeg);
+  lossless.set(indexOfMarker(jpeg, 0xc0) + 1, UInt8::truncate(0xc3));
+  T.expectThrow(() -> _ = Codec.jpegDecode(lossless.chill()));
+  // Declared size above the limit.
+  T.expectThrow(() -> _ = Codec.jpegDecode(jpeg, 100))
+}
+
+// With SKUI_CODEC_OUT set, writes encoded JPEGs and their decoding by
+// jpegDecode there, to compare with other decoders.
+@test
+fun writeJpegsForInterop(): void {
+  Environ.varOpt("SKUI_CODEC_OUT").each(dir -> {
+    write = (name, jpeg) -> {
+      writeBytes(`${dir}/${name}.jpg`, jpeg);
+      writeBytes(`${dir}/${name}.jpg.rgba`, Codec.jpegDecode(jpeg).rgba)
+    };
+    pixels = testPixels(61, 37, true);
+    write("enc420_q90", Codec.jpegEncode(61, 37, pixels));
+    write("enc444_q75", Codec.jpegEncode(61, 37, pixels, 75, false));
+    write("enc420_q30_rst3", Codec.jpegEncode(61, 37, pixels, 30, true, 3));
+    write("enc_gray", Codec.jpegEncode(20, 11, smoothPixels(20, 11, true)))
+  })
+}
+
+module end;

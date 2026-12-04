@@ -131,4 +131,36 @@ fun pngRoundTrip(): void {
   T.expectEq(back.data == image.data, true, "same pixels")
 }
 
+@test
+fun jpegRoundTrip(): void {
+  image = Ui.Image::make(24, 16, (x, y) ->
+    Ui.Pix(
+      UInt8::truncate(x * 10),
+      UInt8::truncate(y * 15),
+      UInt8::truncate(200),
+      UInt8::truncate(255),
+    )
+  );
+  jpeg = RUiPrint.toJPEG(image, 95);
+  T.expectEq(jpeg[0].toInt() == 0xff && jpeg[1].toInt() == 0xd8, true, "SOI");
+  back = RUiPrint.imageFromJPEG(jpeg);
+  T.expectEq(back.width, 24, "width");
+  T.expectEq(back.height, 16, "height");
+  worst = 0;
+  for (i in Range(0, image.data.size())) {
+    a = image.data[i];
+    b = back.data[i];
+    for (d in Array[
+      a.red.toInt() - b.red.toInt(),
+      a.green.toInt() - b.green.toInt(),
+      a.blue.toInt() - b.blue.toInt(),
+    ]) {
+      !worst = max(worst, if (d < 0) -d else d)
+    }
+  };
+  T.expectEq(worst <= 8, true, `largest channel error ${worst}`);
+  T.expectEq(RUiPrint.isJpegPath("page.JPG"), true, "jpg path");
+  T.expectEq(RUiPrint.isJpegPath("page.png"), false, "png path")
+}
+
 module end;

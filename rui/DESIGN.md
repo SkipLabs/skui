@@ -305,9 +305,10 @@ pipeline with `Media::print`, laid out at the page size in CSS pixels (A4 is
 794 x 1123), and renders it offscreen (`GLOffscreen.beginFrame` /
 `readFrame`) at the requested dpi through the incremental
 `GLRender.ReactiveRenderer`. `Printer.render` returns the page as an image;
-`renderToPng` writes it as PNG. A page is a single image: there is no
-pagination yet. `ruidemo print --out page.png [--dpi 150] [--landscape]`
-prints a sample report.
+`renderToFile` writes it as PNG, or JPEG for a `.jpg` / `.jpeg` path (both
+encoded by the pure Skip `Codec` package). A page is a single image: there
+is no pagination yet. `ruidemo print --out page.png [--dpi 150]
+[--landscape]` prints a sample report.
 
 ## 6. Skins and themes
 
