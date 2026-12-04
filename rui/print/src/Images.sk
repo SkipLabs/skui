@@ -1,0 +1,87 @@
+module RUiPrint;
+
+// PNG and JPEG conversions for `Ui.Image`, through the pure Skip `Codec`
+// encoders and decoders.
+
+private fun imageRgba(image: Ui.Image): Array<UInt8> {
+  Array::fillBy(image.data.size() * 4, i -> {
+    p = image.data[i / 4];
+    (i % 4) match {
+    | 0 -> p.red
+    | 1 -> p.green
+    | 2 -> p.blue
+    | _ -> p.alpha
+    }
+  })
+}
+
+private fun imageFromRgba(decoded: Codec.RgbaImage): Ui.Image {
+  Ui.Image::make(decoded.width, decoded.height, (x, y) -> {
+    i = (y * decoded.width + x) * 4;
+    Ui.Pix(
+      decoded.rgba[i],
+      decoded.rgba[i + 1],
+      decoded.rgba[i + 2],
+      decoded.rgba[i + 3],
+    )
+  })
+}
+
+private fun writeFileBytes(path: String, data: Array<UInt8>): void {
+  file = IO.File::open(
+    path,
+    IO.OpenOptions{
+      write => true,
+      create => true,
+      truncate => true,
+      mode => 0o644,
+    },
+  );
+  _ = file.write_all(data.bytes());
+  file.close()
+}
+
+// The image encoded as a PNG file (deflate-compressed, filtered; RGB when
+// the image is opaque).
+fun toPNG(image: Ui.Image, level: Int = 6): Array<UInt8> {
+  Codec.pngEncode(image.width, image.height, imageRgba(image), level)
+}
+
+// Decodes a PNG file (any standard color type, depth or interlacing).
+fun imageFromPNG(data: Array<UInt8>): Ui.Image {
+  imageFromRgba(Codec.pngDecode(data))
+}
+
+// Writes the image to `path` as PNG.
+fun writePNG(image: Ui.Image, path: String, level: Int = 6): void {
+  writeFileBytes(path, toPNG(image, level))
+}
+
+// The image encoded as a baseline JPEG file (quality 1 to 100, 4:2:0
+// chroma; transparent pixels are composited over white).
+fun toJPEG(image: Ui.Image, quality: Int = 90): Array<UInt8> {
+  Codec.jpegEncode(image.width, image.height, imageRgba(image), quality)
+}
+
+// Decodes a JPEG file (baseline or progressive, gray, color or CMYK).
+fun imageFromJPEG(data: Array<UInt8>): Ui.Image {
+  imageFromRgba(Codec.jpegDecode(data))
+}
+
+// Writes the image to `path` as JPEG.
+fun writeJPEG(image: Ui.Image, path: String, quality: Int = 90): void {
+  writeFileBytes(path, toJPEG(image, quality))
+}
+
+// True when `path` names a JPEG file (.jpg or .jpeg, any case).
+fun isJpegPath(path: String): Bool {
+  lower = path.lowercase();
+  lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+}
+
+// Writes the image to `path`: JPEG for .jpg / .jpeg, PNG otherwise.
+fun writeImage(image: Ui.Image, path: String): void {
+  if (isJpegPath(path)) writeJPEG(image, path) else writePNG(image, path)
+}
+
+module end;

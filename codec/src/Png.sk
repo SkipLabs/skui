@@ -13,19 +13,6 @@ module Codec;
  * heuristic, compressed by `deflate`.
  */
 
-// 8-bit RGBA pixels, row-major, 4 bytes per pixel.
-class PngImage(width: Int, height: Int, rgba: Array<UInt8>) {
-  fun pixel(x: Int, y: Int): (Int, Int, Int, Int) {
-    i = (y * this.width + x) * 4;
-    (
-      this.rgba[i].toInt(),
-      this.rgba[i + 1].toInt(),
-      this.rgba[i + 2].toInt(),
-      this.rgba[i + 3].toInt(),
-    )
-  }
-}
-
 const pngSignature: Array<Int> = Array[137, 80, 78, 71, 13, 10, 26, 10];
 
 private fun crcTable(): Array<Int> {
@@ -296,7 +283,7 @@ private fun validDepth(colorType: Int, depth: Int): Bool {
  * (protection against huge declared sizes). Malformed data throws
  * CodecError.
  */
-fun pngDecode(data: Array<UInt8>, maxPixels: Int = 1.shl(28)): PngImage {
+fun pngDecode(data: Array<UInt8>, maxPixels: Int = 1.shl(28)): RgbaImage {
   codecCheck(data.size() >= 8, "png: data too short");
   for (i in Range(0, 8)) {
     codecCheck(data[i].toInt() == pngSignature[i], "png: bad signature")
@@ -467,7 +454,7 @@ fun pngDecode(data: Array<UInt8>, maxPixels: Int = 1.shl(28)): PngImage {
       }
     }
   };
-  PngImage(width, height, rgba.chill())
+  RgbaImage(width, height, rgba.chill())
 }
 
 module end;

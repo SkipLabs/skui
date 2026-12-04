@@ -1,0 +1,1023 @@
+module Codec;
+
+/**
+ * JPEG (ITU T.81, JFIF) decoding. Pure Skip.
+ *
+ * Accepts Huffman-coded baseline, extended sequential and progressive
+ * 8-bit JPEGs with 1 (gray), 3 (YCbCr or RGB) or 4 (Adobe CMYK / YCCK)
+ * components, any sampling factors and restart intervals. Arithmetic
+ * coding, lossless and hierarchical JPEG and 12-bit samples are rejected.
+ *
+ * The output reproduces libjpeg's default decoder bit for bit: the integer
+ * "islow" IDCT, "fancy" (triangle) upsampling of 2x1, 1x2 and 2x2
+ * subsampled chroma and its fixed-point YCbCr conversion.
+ */
+
+// Natural (row-major) index of the k-th coefficient in zigzag order.
+const jpegZigzag: Array<Int> = Array[
+  0,
+  1,
+  8,
+  16,
+  9,
+  2,
+  3,
+  10,
+  17,
+  24,
+  32,
+  25,
+  18,
+  11,
+  4,
+  5,
+  12,
+  19,
+  26,
+  33,
+  40,
+  48,
+  41,
+  34,
+  27,
+  20,
+  13,
+  6,
+  7,
+  14,
+  21,
+  28,
+  35,
+  42,
+  49,
+  56,
+  57,
+  50,
+  43,
+  36,
+  29,
+  22,
+  15,
+  23,
+  30,
+  37,
+  44,
+  51,
+  58,
+  59,
+  52,
+  45,
+  38,
+  31,
+  39,
+  46,
+  53,
+  60,
+  61,
+  54,
+  47,
+  55,
+  62,
+  63,
+];
+
+const jpegFastBits: Int = 9;
+
+/**
+ * A JPEG Huffman table (DHT): codes are canonical, most significant bit
+ * first. fast maps the next jpegFastBits bits to length * 256 + symbol for
+ * codes of at most jpegFastBits bits (0 otherwise); maxCode[len] is the
+ * largest code of that length (-1 if none) and valOffset[len] turns a code
+ * of that length into an index in symbols.
+ */
+class JpegHuffman(
+  symbols: Array<Int>,
+  maxCode: Array<Int>,
+  valOffset: Array<Int>,
+  fast: Array<Int>,
+) {
+  // counts[len] for len in 1..16 (counts[0] is ignored).
+  static fun make(counts: Array<Int>, symbols: Array<Int>): JpegHuffman {
+    maxCode = Array::mfill(18, -1);
+    valOffset = Array::mfill(18, 0);
+    fast = Array::mfill(1.shl(jpegFastBits), 0);
+    code = 0;
+    k = 0;
+    for (len in Range(1, 17)) {
+      valOffset.set(len, k - code);
+      for (_ in Range(0, counts[len])) {
+        if (len <= jpegFastBits) {
+          shift = jpegFastBits - len;
+          entry = len * 256 + symbols[k];
+          for (j in Range(0, 1.shl(shift))) {
+            fast.set(code.shl(shift) + j, entry)
+          }
+        };
+        !code = code + 1;
+        !k = k + 1
+      };
+      codecCheck(code <= 1.shl(len), "jpeg: bad Huffman table");
+      if (counts[len] > 0) maxCode.set(len, code - 1);
+      !code = code.shl(1)
+    };
+    JpegHuffman(symbols, maxCode.chill(), valOffset.chill(), fast.chill())
+  }
+}
+
+/**
+ * Reads entropy-coded bits most significant first, removing the 0x00
+ * stuffed after 0xFF bytes. Reading stops at a marker: from there, zero
+ * bits are returned (as libjpeg does for truncated data).
+ */
+mutable class JpegBits(
+  data: Array<UInt8>,
+  mutable pos: Int,
+  mutable buf: Int = 0,
+  mutable count: Int = 0,
+  mutable atMarker: Bool = false,
+) {
+  mutable fun fill(): void {
+    while (this.count <= 24) {
+      b = if (this.atMarker || this.pos >= this.data.size()) {
+        0
+      } else {
+        v = this.data[this.pos].toInt();
+        if (v != 0xff) {
+          this.!pos = this.pos + 1;
+          v
+        } else if (
+          this.pos + 1 < this.data.size() &&
+          this.data[this.pos + 1].toInt() == 0
+        ) {
+          this.!pos = this.pos + 2;
+          0xff
+        } else {
+          this.!atMarker = true;
+          0
+        }
+      };
+      this.!buf = this.buf.shl(8).or(b);
+      this.!count = this.count + 8
+    }
+  }
+
+  mutable fun bits(n: Int): Int {
+    if (n == 0) return 0;
+    if (this.count < n) this.fill();
+    this.!count = this.count - n;
+    v = this.buf.shr(this.count).and(1.shl(n) - 1);
+    this.!buf = this.buf.and(1.shl(this.count) - 1);
+    v
+  }
+
+  mutable fun bit(): Int {
+    this.bits(1)
+  }
+
+  // Reads s bits as a signed magnitude of category s (T.81 F.2.2.1).
+  mutable fun receiveExtend(s: Int): Int {
+    if (s == 0) return 0;
+    v = this.bits(s);
+    if (v < 1.shl(s - 1)) v - 1.shl(s) + 1 else v
+  }
+
+  mutable fun decode(h: JpegHuffman): Int {
+    if (this.count < 16) this.fill();
+    look = this.buf.shr(this.count - jpegFastBits).and(
+      1.shl(jpegFastBits) - 1,
+    );
+    entry = h.fast[look];
+    if (entry != 0) {
+      this.!count = this.count - entry.shr(8);
+      this.!buf = this.buf.and(1.shl(this.count) - 1);
+      return entry.and(255)
+    };
+    for (len in Range(jpegFastBits + 1, 17)) {
+      code = this.buf.shr(this.count - len).and(1.shl(len) - 1);
+      if (code <= h.maxCode[len]) {
+        this.!count = this.count - len;
+        this.!buf = this.buf.and(1.shl(this.count) - 1);
+        return h.symbols[code + h.valOffset[len]]
+      }
+    };
+    throw CodecError("jpeg: invalid Huffman code")
+  }
+
+  // At a restart interval boundary: drops the buffered bits and skips the
+  // RSTn marker.
+  mutable fun restart(): void {
+    this.!buf = 0;
+    this.!count = 0;
+    this.!atMarker = false;
+    size = this.data.size();
+    found = false;
+    while (!found && this.pos + 1 < size) {
+      m = this.data[this.pos + 1].toInt();
+      if (this.data[this.pos].toInt() == 0xff && m >= 0xd0 && m <= 0xd7) {
+        !found = true
+      };
+      this.!pos = this.pos + 1
+    };
+    if (found) this.!pos = this.pos + 1
+  }
+}
+
+// One frame component. Coefficients of its blocks live in the decoder's
+// coefficient array from offset, blocksPerLine * blocksPerColumn blocks of
+// 64 coefficients in natural order; the block grid is padded to whole MCUs.
+class JpegComponent(
+  id: Int,
+  h: Int,
+  v: Int,
+  tq: Int,
+  width: Int,
+  height: Int,
+  blocksPerLine: Int,
+  blocksPerColumn: Int,
+  offset: Int,
+)
+
+private mutable class JpegDecoder(
+  data: Array<UInt8>,
+  maxPixels: Int,
+  quant: mutable Array<Int> = Array::mfill(4 * 64, 0),
+  dcTables: mutable Array<?JpegHuffman> = Array::mfill(4, (None() : ?JpegHuffman)),
+  acTables: mutable Array<?JpegHuffman> = Array::mfill(4, (None() : ?JpegHuffman)),
+  mutable restartInterval: Int = 0,
+  mutable adobeTransform: Int = -1,
+  mutable jfif: Bool = false,
+  mutable frame: Bool = false,
+  mutable progressive: Bool = false,
+  mutable width: Int = 0,
+  mutable height: Int = 0,
+  mutable hmax: Int = 1,
+  mutable vmax: Int = 1,
+  mutable mcusX: Int = 0,
+  mutable mcusY: Int = 0,
+  mutable comps: Array<JpegComponent> = Array[],
+  // Quantization table of each component, latched at its first scan.
+  mutable compQuant: mutable Array<Int> = Array::mfill(0, 0),
+  mutable latched: mutable Array<Bool> = Array::mfill(0, false),
+  mutable coefs: mutable Array<Int> = Array::mfill(0, 0),
+) {
+  readonly fun u16(i: Int): Int {
+    codecCheck(i + 1 < this.data.size(), "jpeg: truncated data");
+    this.data[i].toInt().shl(8) + this.data[i + 1].toInt()
+  }
+
+  readonly fun byte(i: Int): Int {
+    codecCheck(i < this.data.size(), "jpeg: truncated data");
+    this.data[i].toInt()
+  }
+
+  mutable fun readQuant(start: Int, end: Int): void {
+    p = start;
+    while (p < end) {
+      pq = this.byte(p).shr(4);
+      tq = this.byte(p).and(15);
+      codecCheck(tq < 4 && pq < 2, "jpeg: bad DQT");
+      !p = p + 1;
+      for (k in Range(0, 64)) {
+        v = if (pq == 0) this.byte(p + k) else this.u16(p + 2 * k);
+        this.quant.set(tq * 64 + jpegZigzag[k], v)
+      };
+      !p = p + 64 * (pq + 1)
+    }
+  }
+
+  mutable fun readHuffman(start: Int, end: Int): void {
+    p = start;
+    while (p < end) {
+      tc = this.byte(p).shr(4);
+      th = this.byte(p).and(15);
+      codecCheck(tc < 2 && th < 4, "jpeg: bad DHT");
+      counts = Array::mfill(17, 0);
+      total = 0;
+      for (len in Range(1, 17)) {
+        n = this.byte(p + len);
+        counts.set(len, n);
+        !total = total + n
+      };
+      codecCheck(total <= 256, "jpeg: bad DHT");
+      !p = p + 17;
+      symbols = Array::fillBy(total, i -> this.byte(p + i));
+      !p = p + total;
+      table = JpegHuffman::make(counts.chill(), symbols);
+      if (tc == 0) this.dcTables.set(th, Some(table)) else {
+        this.acTables.set(th, Some(table))
+      }
+    }
+  }
+
+  mutable fun readFrame(start: Int, len: Int): void {
+    codecCheck(!this.frame, "jpeg: several frames");
+    codecCheck(this.byte(start) == 8, "jpeg: only 8-bit samples supported");
+    this.!height = this.u16(start + 1);
+    this.!width = this.u16(start + 3);
+    n = this.byte(start + 5);
+    codecCheck(
+      this.width > 0 && this.height > 0,
+      "jpeg: missing or zero image size",
+    );
+    codecCheck(
+      this.width * this.height <= this.maxPixels,
+      "jpeg: image too large",
+    );
+    codecCheck(
+      (n == 1 || n == 3 || n == 4) && len >= 6 + 3 * n,
+      "jpeg: unsupported component count",
+    );
+    raw = Array::fillBy(n, i -> {
+      b = start + 6 + 3 * i;
+      hv = this.byte(b + 1);
+      (this.byte(b), hv.shr(4), hv.and(15), this.byte(b + 2))
+    });
+    for (c in raw) {
+      (_, h, v, tq) = c;
+      codecCheck(
+        h >= 1 && h <= 4 && v >= 1 && v <= 4 && tq < 4,
+        "jpeg: bad component",
+      );
+      this.!hmax = max(this.hmax, h);
+      this.!vmax = max(this.vmax, v)
+    };
+    this.!mcusX = (this.width + 8 * this.hmax - 1) / (8 * this.hmax);
+    this.!mcusY = (this.height + 8 * this.vmax - 1) / (8 * this.vmax);
+    offset = 0;
+    this.!comps = raw.map(c -> {
+      (id, h, v, tq) = c;
+      codecCheck(
+        this.hmax % h == 0 && this.vmax % v == 0,
+        "jpeg: unsupported sampling factors",
+      );
+      bpl = this.mcusX * h;
+      bpc = this.mcusY * v;
+      comp = JpegComponent(
+        id,
+        h,
+        v,
+        tq,
+        (this.width * h + this.hmax - 1) / this.hmax,
+        (this.height * v + this.vmax - 1) / this.vmax,
+        bpl,
+        bpc,
+        offset,
+      );
+      !offset = offset + bpl * bpc * 64;
+      comp
+    });
+    this.!coefs = Array::mfill(offset, 0);
+    this.!compQuant = Array::mfill(n * 64, 0);
+    this.!latched = Array::mfill(n, false);
+    this.!frame = true
+  }
+
+  // Decodes the scan whose header starts at start; returns the offset just
+  // after its entropy-coded data.
+  mutable fun readScan(start: Int): Int {
+    codecCheck(this.frame, "jpeg: scan before frame");
+    ns = this.byte(start);
+    codecCheck(ns >= 1 && ns <= 4, "jpeg: bad scan");
+    scanComps = Array::mfill(ns, 0);
+    dcSel = Array::mfill(ns, 0);
+    acSel = Array::mfill(ns, 0);
+    for (i in Range(0, ns)) {
+      cid = this.byte(start + 1 + 2 * i);
+      sel = this.byte(start + 2 + 2 * i);
+      index = -1;
+      for (j in Range(0, this.comps.size())) {
+        if (index < 0 && this.comps[j].id == cid) !index = j
+      };
+      codecCheck(index >= 0, "jpeg: scan of an unknown component");
+      scanComps.set(i, index);
+      dcSel.set(i, sel.shr(4).and(3));
+      acSel.set(i, sel.and(3));
+      if (!this.latched[index]) {
+        tq = this.comps[index].tq;
+        for (k in Range(0, 64)) {
+          this.compQuant.set(index * 64 + k, this.quant[tq * 64 + k])
+        };
+        this.latched.set(index, true)
+      }
+    };
+    p = start + 1 + 2 * ns;
+    ss = this.byte(p);
+    se = this.byte(p + 1);
+    ah = this.byte(p + 2).shr(4);
+    al = this.byte(p + 2).and(15);
+    if (this.progressive) {
+      codecCheck(
+        ss <= se &&
+          se <= 63 &&
+          (ss == 0 || (ss > 0 && ns == 1)) &&
+          (ss > 0 || se == 0) &&
+          al <= 13,
+        "jpeg: bad progressive scan",
+      )
+    } else {
+      codecCheck(ss == 0 && se == 63, "jpeg: bad sequential scan")
+    };
+    dc = Array::fillBy(ns, i ->
+      if (ss == 0 && ah == 0) {
+        this.dcTables[dcSel[i]] match {
+        | Some(t) -> t
+        | None() -> throw CodecError("jpeg: missing DC table")
+        }
+      } else {
+        JpegHuffman(Array[], Array[], Array[], Array[])
+      }
+    );
+    ac = Array::fillBy(ns, i ->
+      if (se > 0) {
+        this.acTables[acSel[i]] match {
+        | Some(t) -> t
+        | None() -> throw CodecError("jpeg: missing AC table")
+        }
+      } else {
+        JpegHuffman(Array[], Array[], Array[], Array[])
+      }
+    );
+    bits = mutable JpegBits(this.data, p + 3);
+    preds = Array::mfill(ns, 0);
+    eobrun = 0;
+    decodeBlock = (i, base, run) -> {
+      if (!this.progressive) {
+        this.decodeSequential(bits, dc[i], ac[i], preds, i, base)
+      } else if (ss == 0) {
+        if (ah == 0) {
+          t = bits.decode(dc[i]);
+          preds.set(i, preds[i] + bits.receiveExtend(t));
+          this.coefs.set(base, preds[i] * 1.shl(al))
+        } else if (bits.bit() != 0) {
+          this.coefs.set(base, this.coefs[base].or(1.shl(al)))
+        };
+        0
+      } else if (ah == 0) {
+        this.decodeAcFirst(bits, ac[i], base, ss, se, al, run)
+      } else {
+        this.decodeAcRefine(bits, ac[i], base, ss, se, al, run)
+      }
+    };
+    total = if (ns == 1) {
+      c = this.comps[scanComps[0]];
+      ((c.width + 7) / 8) * ((c.height + 7) / 8)
+    } else {
+      this.mcusX * this.mcusY
+    };
+    ri = this.restartInterval;
+    for (n in Range(0, total)) {
+      if (ri > 0 && n > 0 && n % ri == 0) {
+        bits.restart();
+        for (i in Range(0, ns)) preds.set(i, 0);
+        !eobrun = 0
+      };
+      if (ns == 1) {
+        c = this.comps[scanComps[0]];
+        perLine = (c.width + 7) / 8;
+        row = n / perLine;
+        col = n % perLine;
+        !eobrun = decodeBlock(0, c.offset + (row * c.blocksPerLine + col) * 64, eobrun)
+      } else {
+        my = n / this.mcusX;
+        mx = n % this.mcusX;
+        for (i in Range(0, ns)) {
+          c = this.comps[scanComps[i]];
+          for (by in Range(0, c.v)) {
+            for (bx in Range(0, c.h)) {
+              row = my * c.v + by;
+              col = mx * c.h + bx;
+              !eobrun = decodeBlock(
+                i,
+                c.offset + (row * c.blocksPerLine + col) * 64,
+                eobrun,
+              )
+            }
+          }
+        }
+      }
+    };
+    // The next marker: skip the rest of the entropy-coded data.
+    q = bits.pos;
+    size = this.data.size();
+    found = false;
+    while (!found && q + 1 < size) {
+      m = this.data[q + 1].toInt();
+      if (
+        this.data[q].toInt() == 0xff &&
+        m != 0 &&
+        m != 0xff &&
+        (m < 0xd0 || m > 0xd7)
+      ) {
+        !found = true
+      } else {
+        !q = q + 1
+      }
+    };
+    q
+  }
+
+  mutable fun decodeSequential(
+    bits: mutable JpegBits,
+    dc: JpegHuffman,
+    ac: JpegHuffman,
+    preds: mutable Array<Int>,
+    i: Int,
+    base: Int,
+  ): Int {
+    t = bits.decode(dc);
+    preds.set(i, preds[i] + bits.receiveExtend(t));
+    this.coefs.set(base, preds[i]);
+    k = 1;
+    while (k < 64) {
+      rs = bits.decode(ac);
+      r = rs.shr(4);
+      s = rs.and(15);
+      if (s == 0) {
+        if (r != 15) break void;
+        !k = k + 16
+      } else {
+        !k = k + r;
+        codecCheck(k < 64, "jpeg: bad AC run");
+        this.coefs.set(base + jpegZigzag[k], bits.receiveExtend(s));
+        !k = k + 1
+      }
+    };
+    0
+  }
+
+  mutable fun decodeAcFirst(
+    bits: mutable JpegBits,
+    ac: JpegHuffman,
+    base: Int,
+    ss: Int,
+    se: Int,
+    al: Int,
+    eobrun: Int,
+  ): Int {
+    if (eobrun > 0) return eobrun - 1;
+    k = ss;
+    run = 0;
+    while (k <= se) {
+      rs = bits.decode(ac);
+      r = rs.shr(4);
+      s = rs.and(15);
+      if (s == 0) {
+        if (r < 15) {
+          !run = 1.shl(r) - 1 + bits.bits(r);
+          break void
+        };
+        !k = k + 16
+      } else {
+        !k = k + r;
+        codecCheck(k <= 63, "jpeg: bad AC run");
+        this.coefs.set(
+          base + jpegZigzag[k],
+          bits.receiveExtend(s) * 1.shl(al),
+        );
+        !k = k + 1
+      }
+    };
+    run
+  }
+
+  // Adds the next correction bit to an already nonzero coefficient.
+  mutable fun refineCoef(bits: mutable JpegBits, z: Int, p1: Int): void {
+    c = this.coefs[z];
+    if (bits.bit() != 0 && c.and(p1) == 0) {
+      this.coefs.set(z, if (c >= 0) c + p1 else c - p1)
+    }
+  }
+
+  // Successive approximation refinement of AC coefficients (T.81 G.1.2.3,
+  // structured as libjpeg's decode_mcu_AC_refine).
+  mutable fun decodeAcRefine(
+    bits: mutable JpegBits,
+    ac: JpegHuffman,
+    base: Int,
+    ss: Int,
+    se: Int,
+    al: Int,
+    eobrunIn: Int,
+  ): Int {
+    p1 = 1.shl(al);
+    m1 = -p1;
+    k = ss;
+    eobrun = eobrunIn;
+    if (eobrun == 0) {
+      while (k <= se && eobrun == 0) {
+        rs = bits.decode(ac);
+        r = rs.shr(4);
+        s = rs.and(15);
+        value = 0;
+        if (s != 0) {
+          !value = if (bits.bit() != 0) p1 else m1
+        } else if (r != 15) {
+          !eobrun = 1.shl(r) + bits.bits(r)
+        };
+        if (eobrun == 0) {
+          // Skip r zero coefficients (refining the nonzero ones met), then
+          // place value on the next zero one.
+          done = false;
+          while (!done && k <= se) {
+            z = base + jpegZigzag[k];
+            if (this.coefs[z] != 0) {
+              this.refineCoef(bits, z, p1);
+              !k = k + 1
+            } else if (r == 0) {
+              !done = true
+            } else {
+              !r = r - 1;
+              !k = k + 1
+            }
+          };
+          if (value != 0) {
+            codecCheck(k <= 63, "jpeg: bad AC refinement");
+            this.coefs.set(base + jpegZigzag[k], value)
+          };
+          !k = k + 1
+        }
+      }
+    };
+    if (eobrun > 0) {
+      while (k <= se) {
+        z = base + jpegZigzag[k];
+        if (this.coefs[z] != 0) this.refineCoef(bits, z, p1);
+        !k = k + 1
+      };
+      !eobrun = eobrun - 1
+    };
+    eobrun
+  }
+
+  // Inverse DCT of every block of component ci into a plane of
+  // blocksPerLine * 8 samples per row.
+  readonly fun componentPlane(ci: Int): mutable Array<UInt8> {
+    c = this.comps[ci];
+    stride = c.blocksPerLine * 8;
+    plane = Array::mfill(stride * c.blocksPerColumn * 8, UInt8::truncate(0));
+    q = this.compQuant.slice(ci * 64, ci * 64 + 64);
+    ws = Array::mfill(64, 0);
+    for (br in Range(0, c.blocksPerColumn)) {
+      for (bc in Range(0, c.blocksPerLine)) {
+        idctIslow(
+          this.coefs,
+          c.offset + (br * c.blocksPerLine + bc) * 64,
+          q,
+          ws,
+          plane,
+          br * 8 * stride + bc * 8,
+          stride,
+        )
+      }
+    };
+    plane
+  }
+}
+
+// ---------------------------------------------------------------------------
+// IDCT (libjpeg jidctint.c, "islow")
+// ---------------------------------------------------------------------------
+
+private const fix_0_298631336: Int = 2446;
+private const fix_0_390180644: Int = 3196;
+private const fix_0_541196100: Int = 4433;
+private const fix_0_765366865: Int = 6270;
+private const fix_0_899976223: Int = 7373;
+private const fix_1_175875602: Int = 9633;
+private const fix_1_501321110: Int = 12299;
+private const fix_1_847759065: Int = 15137;
+private const fix_1_961570560: Int = 16069;
+private const fix_2_053119869: Int = 16819;
+private const fix_2_562915447: Int = 20995;
+private const fix_3_072711026: Int = 25172;
+
+private fun descale(x: Int, n: Int): Int {
+  (x + 1.shl(n - 1)).shr(n)
+}
+
+// libjpeg's post-IDCT range limit: the value is taken modulo 1024 as a
+// signed 10-bit number, then centered and clamped.
+private fun idctLimit(x: Int): UInt8 {
+  v = x.and(1023);
+  s = (if (v >= 512) v - 1024 else v) + 128;
+  UInt8::truncate(if (s < 0) 0 else if (s > 255) 255 else s)
+}
+
+// One 8-point islow IDCT: writes the 8 outputs of inputs in0..in7 to out,
+// scaled by 2^13 (CONST_BITS) and not yet descaled.
+private fun idct8(
+  in0: Int,
+  in1: Int,
+  in2: Int,
+  in3: Int,
+  in4: Int,
+  in5: Int,
+  in6: Int,
+  in7: Int,
+  out: mutable Array<Int>,
+): void {
+  // Even part.
+  z1 = (in2 + in6) * fix_0_541196100;
+  tmp2e = z1 - in6 * fix_1_847759065;
+  tmp3e = z1 + in2 * fix_0_765366865;
+  tmp0e = (in0 + in4).shl(13);
+  tmp1e = (in0 - in4).shl(13);
+  tmp10 = tmp0e + tmp3e;
+  tmp13 = tmp0e - tmp3e;
+  tmp11 = tmp1e + tmp2e;
+  tmp12 = tmp1e - tmp2e;
+  // Odd part.
+  zz1 = in7 + in1;
+  zz2 = in5 + in3;
+  zz3 = in7 + in3;
+  zz4 = in5 + in1;
+  z5 = (zz3 + zz4) * fix_1_175875602;
+  t0 = in7 * fix_0_298631336;
+  t1 = in5 * fix_2_053119869;
+  t2 = in3 * fix_3_072711026;
+  t3 = in1 * fix_1_501321110;
+  m1 = -zz1 * fix_0_899976223;
+  m2 = -zz2 * fix_2_562915447;
+  m3 = -zz3 * fix_1_961570560 + z5;
+  m4 = -zz4 * fix_0_390180644 + z5;
+  o0 = t0 + m1 + m3;
+  o1 = t1 + m2 + m4;
+  o2 = t2 + m2 + m3;
+  o3 = t3 + m1 + m4;
+  out.set(0, tmp10 + o3);
+  out.set(7, tmp10 - o3);
+  out.set(1, tmp11 + o2);
+  out.set(6, tmp11 - o2);
+  out.set(2, tmp12 + o1);
+  out.set(5, tmp12 - o1);
+  out.set(3, tmp13 + o0);
+  out.set(4, tmp13 - o0)
+}
+
+private fun idctIslow(
+  coefs: readonly Array<Int>,
+  base: Int,
+  q: readonly Array<Int>,
+  ws: mutable Array<Int>,
+  plane: mutable Array<UInt8>,
+  outBase: Int,
+  stride: Int,
+): void {
+  tmp = Array::mfill(8, 0);
+  // Pass 1: columns, dequantized, into ws scaled by 2^PASS1_BITS.
+  for (col in Range(0, 8)) {
+    dq = r -> coefs[base + r * 8 + col] * q[r * 8 + col];
+    idct8(dq(0), dq(1), dq(2), dq(3), dq(4), dq(5), dq(6), dq(7), tmp);
+    for (r in Range(0, 8)) ws.set(r * 8 + col, descale(tmp[r], 11))
+  };
+  // Pass 2: rows.
+  for (row in Range(0, 8)) {
+    w = row * 8;
+    idct8(
+      ws[w],
+      ws[w + 1],
+      ws[w + 2],
+      ws[w + 3],
+      ws[w + 4],
+      ws[w + 5],
+      ws[w + 6],
+      ws[w + 7],
+      tmp,
+    );
+    o = outBase + row * stride;
+    for (x in Range(0, 8)) plane.set(o + x, idctLimit(descale(tmp[x], 18)))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Upsampling and color conversion
+// ---------------------------------------------------------------------------
+
+// Upsamples a component plane (w x h real samples, given stride) by integer
+// factors hr x vr to an outW x outH plane, the way libjpeg does by default.
+private fun upsample(
+  plane: readonly Array<UInt8>,
+  stride: Int,
+  w: Int,
+  h: Int,
+  hr: Int,
+  vr: Int,
+  outW: Int,
+  outH: Int,
+): Array<UInt8> {
+  if (hr == 1 && vr == 1) {
+    return Array::fillBy(outW * outH, i -> plane[(i / outW) * stride + i % outW])
+  };
+  at = (x, y) -> plane[y * stride + x].toInt();
+  out = Array::mfill(outW * outH, UInt8::truncate(0));
+  put = (x, y, v) -> if (x < outW && y < outH) out.set(y * outW + x, UInt8::truncate(v));
+  if (hr == 2 && vr == 1 && w > 2) {
+    for (y in Range(0, h)) {
+      put(0, y, at(0, y));
+      put(1, y, (at(0, y) * 3 + at(1, y) + 2).shr(2));
+      for (x in Range(1, w - 1)) {
+        c = at(x, y) * 3;
+        put(2 * x, y, (c + at(x - 1, y) + 1).shr(2));
+        put(2 * x + 1, y, (c + at(x + 1, y) + 2).shr(2))
+      };
+      l = w - 1;
+      put(2 * l, y, (at(l, y) * 3 + at(l - 1, y) + 1).shr(2));
+      put(2 * l + 1, y, at(l, y))
+    }
+  } else if (hr == 1 && vr == 2) {
+    for (y in Range(0, h)) {
+      above = max(y - 1, 0);
+      below = min(y + 1, h - 1);
+      for (x in Range(0, w)) {
+        c = at(x, y) * 3;
+        put(x, 2 * y, (c + at(x, above) + 1).shr(2));
+        put(x, 2 * y + 1, (c + at(x, below) + 2).shr(2))
+      }
+    }
+  } else if (hr == 2 && vr == 2 && w > 2) {
+    for (y in Range(0, h)) {
+      for (half in Range(0, 2)) {
+        other = if (half == 0) max(y - 1, 0) else min(y + 1, h - 1);
+        oy = 2 * y + half;
+        colsum = x -> at(x, y) * 3 + at(x, other);
+        this0 = colsum(0);
+        next0 = colsum(1);
+        put(0, oy, (this0 * 4 + 8).shr(4));
+        put(1, oy, (this0 * 3 + next0 + 7).shr(4));
+        last = this0;
+        cur = next0;
+        for (x in Range(1, w - 1)) {
+          next = colsum(x + 1);
+          put(2 * x, oy, (cur * 3 + last + 8).shr(4));
+          put(2 * x + 1, oy, (cur * 3 + next + 7).shr(4));
+          !last = cur;
+          !cur = next
+        };
+        l = w - 1;
+        put(2 * l, oy, (cur * 3 + last + 8).shr(4));
+        put(2 * l + 1, oy, (cur * 4 + 7).shr(4))
+      }
+    }
+  } else {
+    // Plain replication.
+    for (y in Range(0, outH)) {
+      for (x in Range(0, outW)) {
+        out.set(y * outW + x, plane[min(y / vr, h - 1) * stride + min(x / hr, w - 1)])
+      }
+    }
+  };
+  out.chill()
+}
+
+private fun clamp255(v: Int): Int {
+  if (v < 0) 0 else if (v > 255) 255 else v
+}
+
+// libjpeg's fixed-point YCbCr -> RGB (jdcolor.c, SCALEBITS = 16).
+private fun ycc(y: Int, cb: Int, cr: Int): (Int, Int, Int) {
+  b0 = cb - 128;
+  r0 = cr - 128;
+  (
+    clamp255(y + (91881 * r0 + 32768).shr(16)),
+    clamp255(y + (-22554 * b0 + 32768 - 46802 * r0).shr(16)),
+    clamp255(y + (116130 * b0 + 32768).shr(16)),
+  )
+}
+
+/**
+ * Decodes a JPEG file to 8-bit RGBA pixels (alpha is always 255).
+ * maxPixels bounds width * height. Malformed or unsupported data throws
+ * CodecError.
+ */
+fun jpegDecode(data: Array<UInt8>, maxPixels: Int = 1.shl(28)): RgbaImage {
+  codecCheck(
+    data.size() >= 4 &&
+      data[0].toInt() == 0xff &&
+      data[1].toInt() == 0xd8,
+    "jpeg: missing SOI marker",
+  );
+  d = mutable JpegDecoder(data, maxPixels);
+  pos = 2;
+  ended = false;
+  while (!ended) {
+    codecCheck(pos < data.size(), "jpeg: missing EOI marker");
+    if (data[pos].toInt() != 0xff) {
+      // Garbage between segments: libjpeg skips it too.
+      !pos = pos + 1
+    } else {
+      while (pos < data.size() && data[pos].toInt() == 0xff) !pos = pos + 1;
+      codecCheck(pos < data.size(), "jpeg: missing EOI marker");
+      marker = data[pos].toInt();
+      !pos = pos + 1;
+      if (marker == 0xd9) {
+        !ended = true
+      } else if (marker >= 0xd0 && marker <= 0xd7 || marker == 0x01) {
+        // Stray RSTn or TEM: no payload.
+        void
+      } else {
+        len = d.u16(pos);
+        codecCheck(len >= 2 && pos + len <= data.size(), "jpeg: bad segment");
+        body = pos + 2;
+        end = pos + len;
+        codecCheck(
+          marker < 0xc3 ||
+            marker > 0xcf ||
+            marker == 0xc4 ||
+            marker == 0xc8 ||
+            marker == 0xcc,
+          "jpeg: unsupported coding process (lossless, hierarchical or arithmetic)",
+        );
+        marker match {
+        | 0xdb -> d.readQuant(body, end)
+        | 0xc4 -> d.readHuffman(body, end)
+        | 0xdd -> d.!restartInterval = d.u16(body)
+        | 0xc0 | 0xc1 | 0xc2 ->
+          d.!progressive = marker == 0xc2;
+          d.readFrame(body, len - 2)
+        | 0xe0 ->
+          if (
+            len >= 7 &&
+            data[body].toInt() == 0x4a &&
+            data[body + 1].toInt() == 0x46 &&
+            data[body + 2].toInt() == 0x49 &&
+            data[body + 3].toInt() == 0x46
+          ) {
+            d.!jfif = true
+          }
+        | 0xee ->
+          if (
+            len >= 14 &&
+            data[body].toInt() == 0x41 &&
+            data[body + 1].toInt() == 0x64 &&
+            data[body + 2].toInt() == 0x6f &&
+            data[body + 3].toInt() == 0x62 &&
+            data[body + 4].toInt() == 0x65
+          ) {
+            d.!adobeTransform = data[body + 11].toInt()
+          }
+        | _ -> void
+        };
+        !pos = if (marker == 0xda) d.readScan(body) else end
+      }
+    }
+  };
+  codecCheck(d.frame, "jpeg: no frame");
+  width = d.width;
+  height = d.height;
+  planes = Array::fillBy(d.comps.size(), ci -> {
+    c = d.comps[ci];
+    plane = d.componentPlane(ci);
+    upsample(
+      plane,
+      c.blocksPerLine * 8,
+      c.width,
+      c.height,
+      d.hmax / c.h,
+      d.vmax / c.v,
+      width,
+      height,
+    )
+  });
+  n = planes.size();
+  ids = d.comps.map(c -> c.id);
+  rgb =
+    n == 3 &&
+    (d.adobeTransform == 0 ||
+      (!d.jfif &&
+        d.adobeTransform < 0 &&
+        ids[0] == 82 &&
+        ids[1] == 71 &&
+        ids[2] == 66));
+  out = Array::mfill(width * height * 4, UInt8::truncate(255));
+  for (i in Range(0, width * height)) {
+    (r, g, b) = if (n == 1) {
+      v = planes[0][i].toInt();
+      (v, v, v)
+    } else if (n == 3) {
+      if (rgb) {
+        (planes[0][i].toInt(), planes[1][i].toInt(), planes[2][i].toInt())
+      } else {
+        ycc(planes[0][i].toInt(), planes[1][i].toInt(), planes[2][i].toInt())
+      }
+    } else {
+      // CMYK, or YCCK (Adobe transform 2). Adobe files store inverted
+      // inks, so a sample is the remaining light.
+      (c0, m0, y0) = if (d.adobeTransform == 2) {
+        ycc(planes[0][i].toInt(), planes[1][i].toInt(), planes[2][i].toInt())
+      } else {
+        (planes[0][i].toInt(), planes[1][i].toInt(), planes[2][i].toInt())
+      };
+      k0 = planes[3][i].toInt();
+      (c, m, y, k) = if (d.adobeTransform >= 0) (c0, m0, y0, k0) else {
+        (255 - c0, 255 - m0, 255 - y0, 255 - k0)
+      };
+      ((c * k + 127) / 255, (m * k + 127) / 255, (y * k + 127) / 255)
+    };
+    out.set(i * 4, UInt8::truncate(r));
+    out.set(i * 4 + 1, UInt8::truncate(g));
+    out.set(i * 4 + 2, UInt8::truncate(b))
+  };
+  RgbaImage(width, height, out.chill())
+}
+
+module end;
