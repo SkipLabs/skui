@@ -1,121 +1,33 @@
 module RUiPrint;
 
-// Minimal PNG encoder (RGBA 8-bit, non-interlaced). The image data is stored
-// in uncompressed deflate blocks: files are larger than with compression but
-// valid for every PNG reader, and encoding needs no zlib.
+// PNG conversions for `Ui.Image`, through the pure Skip `Codec` encoder and
+// decoder (deflate-compressed, filtered; RGB when the image is opaque).
 
-private const pngMaxStored: Int = 65535;
+// The image encoded as a PNG file.
+fun toPNG(image: Ui.Image, level: Int = 6): Array<UInt8> {
+  rgba = Array::fillBy(image.data.size() * 4, i -> {
+    p = image.data[i / 4];
+    (i % 4) match {
+    | 0 -> p.red
+    | 1 -> p.green
+    | 2 -> p.blue
+    | _ -> p.alpha
+    }
+  });
+  Codec.pngEncode(image.width, image.height, rgba, level)
+}
 
-private fun crcTable(): Array<Int> {
-  Array::fillBy(256, n -> {
-    c = n;
-    for (_ in Range(0, 8)) {
-      !c = if (c.and(1) != 0) {
-        xor(0xedb88320, c.shr(1))
-      } else {
-        c.shr(1)
-      }
-    };
-    c
+// Decodes a PNG file (any standard color type, depth or interlacing).
+fun imageFromPNG(data: Array<UInt8>): Ui.Image {
+  png = Codec.pngDecode(data);
+  Ui.Image::make(png.width, png.height, (x, y) -> {
+    i = (y * png.width + x) * 4;
+    Ui.Pix(png.rgba[i], png.rgba[i + 1], png.rgba[i + 2], png.rgba[i + 3])
   })
 }
 
-private fun xor(a: Int, b: Int): Int {
-  a.or(b) - a.and(b)
-}
-
-private fun pushU32(out: mutable Vector<UInt8>, v: Int): void {
-  out.push(UInt8::truncate(v.shr(24).and(0xff)));
-  out.push(UInt8::truncate(v.shr(16).and(0xff)));
-  out.push(UInt8::truncate(v.shr(8).and(0xff)));
-  out.push(UInt8::truncate(v.and(0xff)))
-}
-
-private fun pushChunk(
-  out: mutable Vector<UInt8>,
-  table: Array<Int>,
-  kind: String,
-  data: readonly Vector<UInt8>,
-): void {
-  pushU32(out, data.size());
-  typeBytes = kind.bytes();
-  crc = 0xffffffff;
-  update = (b: Int) -> {
-    !crc = xor(table[xor(crc, b).and(0xff)], crc.shr(8))
-  };
-  for (i in Range(0, typeBytes.size())) {
-    out.push(typeBytes[i]);
-    update(typeBytes[i].toInt())
-  };
-  for (b in data) {
-    out.push(b);
-    update(b.toInt())
-  };
-  pushU32(out, xor(crc, 0xffffffff))
-}
-
-// The image encoded as a PNG file.
-fun toPNG(image: Ui.Image): Array<UInt8> {
-  table = crcTable();
-  w = image.width;
-  h = image.height;
-
-  // Raw scanlines: filter byte 0 (None) then RGBA pixels.
-  raw = mutable Vector<UInt8>[];
-  for (y in Range(0, h)) {
-    raw.push(UInt8::zero);
-    for (x in Range(0, w)) {
-      p = image.data[y * w + x];
-      raw.push(p.red);
-      raw.push(p.green);
-      raw.push(p.blue);
-      raw.push(p.alpha)
-    }
-  };
-
-  // zlib stream: header, stored deflate blocks, Adler-32.
-  z = mutable Vector<UInt8>[UInt8::truncate(0x78), UInt8::truncate(0x01)];
-  total = raw.size();
-  pos = 0;
-  a = 1;
-  b = 0;
-  loop {
-    len = Math.min(pngMaxStored, total - pos);
-    last = pos + len >= total;
-    z.push(UInt8::truncate(if (last) 1 else 0));
-    z.push(UInt8::truncate(len.and(0xff)));
-    z.push(UInt8::truncate(len.shr(8).and(0xff)));
-    nlen = xor(len, 0xffff);
-    z.push(UInt8::truncate(nlen.and(0xff)));
-    z.push(UInt8::truncate(nlen.shr(8).and(0xff)));
-    for (i in Range(pos, pos + len)) {
-      v = raw[i];
-      z.push(v);
-      !a = (a + v.toInt()) % 65521;
-      !b = (b + a) % 65521
-    };
-    !pos = pos + len;
-    if (last) break void
-  };
-  pushU32(z, b.shl(16).or(a));
-
-  out = mutable Vector<UInt8>[];
-  for (v in Array[137, 80, 78, 71, 13, 10, 26, 10]) {
-    out.push(UInt8::truncate(v))
-  };
-  ihdr = mutable Vector<UInt8>[];
-  pushU32(ihdr, w);
-  pushU32(ihdr, h);
-  // Bit depth 8, color type 6 (RGBA), deflate, adaptive filter, no interlace.
-  for (v in Array[8, 6, 0, 0, 0]) ihdr.push(UInt8::truncate(v));
-  pushChunk(out, table, "IHDR", ihdr);
-  pushChunk(out, table, "IDAT", z);
-  pushChunk(out, table, "IEND", mutable Vector<UInt8>[]);
-  out.toArray()
-}
-
 // Writes the image to `path` as PNG.
-fun writePNG(image: Ui.Image, path: String): void {
+fun writePNG(image: Ui.Image, path: String, level: Int = 6): void {
   file = IO.File::open(
     path,
     IO.OpenOptions{
@@ -125,7 +37,7 @@ fun writePNG(image: Ui.Image, path: String): void {
       mode => 0o644,
     },
   );
-  _ = file.write_all(toPNG(image).bytes());
+  _ = file.write_all(toPNG(image, level).bytes());
   file.close()
 }
 
