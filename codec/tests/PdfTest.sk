@@ -1,0 +1,113 @@
+module alias T = SKTest;
+
+module SKUICodecTest;
+
+fun asciiAt(data: readonly Array<UInt8>, from: Int, len: Int): String {
+  String::fromChars(
+    Array::fillBy(len, i -> Char::fromCode(data[from + i].toInt())),
+  )
+}
+
+// Offset of the last occurrence of `needle` in data, -1 if absent.
+fun lastIndexOf(data: readonly Array<UInt8>, needle: String): Int {
+  n = needle.utf8();
+  i = data.size() - n.size();
+  found = -1;
+  while (found < 0 && i >= 0) {
+    ok = true;
+    for (k in Range(0, n.size())) if (data[i + k] != n[k]) !ok = false;
+    if (ok) !found = i;
+    !i = i - 1
+  };
+  found
+}
+
+fun parseIntAt(data: readonly Array<UInt8>, from: Int): Int {
+  v = 0;
+  i = from;
+  while (data[i].toInt() >= 48 && data[i].toInt() <= 57) {
+    !v = v * 10 + data[i].toInt() - 48;
+    !i = i + 1
+  };
+  v
+}
+
+// Checks the structure readers rely on: header, startxref pointing at the
+// xref table, and each xref entry pointing at "<n> 0 obj".
+fun checkPdfStructure(pdf: Array<UInt8>, objects: Int): void {
+  T.expectEq(asciiAt(pdf, 0, 8), "%PDF-1.4", "header");
+  T.expectEq(asciiAt(pdf, pdf.size() - 6, 6), "%%EOF\n", "trailer end");
+  start = lastIndexOf(pdf, "startxref\n");
+  xref = parseIntAt(pdf, start + 10);
+  T.expectEq(asciiAt(pdf, xref, 5), "xref\n", "startxref");
+  count = parseIntAt(pdf, xref + 7);
+  T.expectEq(count, objects + 1, "xref size");
+  entries = xref + 7 + count.toString().length() + 1;
+  for (n in Range(1, count)) {
+    entry = entries + 20 * n;
+    off = parseIntAt(pdf, entry);
+    head = `${n} 0 obj`;
+    T.expectEq(asciiAt(pdf, off, head.length()), head, `object ${n} offset`)
+  }
+}
+
+@test
+fun pdfWritesImagePages(): void {
+  jpeg = Codec.jpegEncode(30, 20, smoothPixels(30, 20));
+  pdf = Codec.pdfDocument(
+    Array[
+      Codec.PdfPage(595.276, 841.89, Codec.PdfJpeg(jpeg)),
+      Codec.PdfPage(
+        200.0,
+        100.0,
+        Codec.PdfPixels(37, 23, testPixels(37, 23, false)),
+      ),
+    ],
+    Codec.PdfInfo{title => "Rapport (été)"},
+  );
+  // 3 shared objects + 3 per page.
+  checkPdfStructure(pdf, 9);
+  T.expectEq(lastIndexOf(pdf, "/Filter/DCTDecode") > 0, true, "jpeg page");
+  T.expectEq(lastIndexOf(pdf, "/Predictor 15") > 0, true, "pixels page");
+  T.expectEq(lastIndexOf(pdf, "/MediaBox[0 0 595.276 841.89]") > 0, true, "A4");
+  T.expectEq(lastIndexOf(pdf, "/Count 2") > 0, true, "page count")
+}
+
+@test
+fun pdfNumbersAndStrings(): void {
+  T.expectEq(Codec.pdfNumber(595.2756), "595.276", "rounded");
+  T.expectEq(Codec.pdfNumber(100.0), "100", "integer");
+  T.expectEq(Codec.pdfNumber(0.5), "0.5", "trailing zeros");
+  T.expectEq(Codec.pdfNumber(-2.25), "-2.25", "negative");
+  T.expectEq(Codec.pdfString("a(b)\\c"), "(a\\(b\\)\\\\c)", "escapes");
+  T.expectEq(Codec.pdfString("é"), "<FEFF00E9>", "utf-16");
+  T.expectEq(Codec.jpegInfo(Codec.jpegEncode(30, 20, smoothPixels(30, 20))), (30, 20, 3), "jpeg info")
+}
+
+// With SKUI_CODEC_OUT set, writes a sample PDF there for PDF readers.
+@test
+fun writePdfForInterop(): void {
+  Environ.varOpt("SKUI_CODEC_OUT").each(dir -> {
+    pixels = testPixels(61, 37, true);
+    writeBytes(
+      `${dir}/sample.pdf`,
+      Codec.pdfDocument(
+        Array[
+          Codec.PdfPage(183.0, 111.0, Codec.PdfPixels(61, 37, pixels)),
+          Codec.PdfPage(
+            183.0,
+            111.0,
+            Codec.PdfJpeg(Codec.jpegEncode(61, 37, pixels, 95, false)),
+          ),
+          Codec.PdfPage(60.0, 33.0, Codec.PdfJpeg(
+            Codec.jpegEncode(20, 11, smoothPixels(20, 11, true)),
+          )),
+        ],
+        Codec.PdfInfo{title => "skui — échantillon"},
+      ),
+    );
+    writeBytes(`${dir}/sample.rgba`, pixels)
+  })
+}
+
+module end;

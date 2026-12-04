@@ -8,8 +8,12 @@ module RUiPrint;
 // Print media reaches the whole tree: `Adaptive` cases with
 // `output => Some(PrintOutput())` are selected, `MediaComponent`s render
 // their print view, and skins get it in `resolveStyleFor` / `PaintContext`.
-// The page is one image (no pagination yet): content taller than the page is
-// clipped as it would be by a window.
+//
+// By default the root is laid out at the page size and printed on one page.
+// With `paginate`, it is laid out at the page width (minus margins) with
+// unbounded height and split into pages: a page ends before the first leaf
+// element (a text line, an image...) it would cut, or at a `pageBreak()`.
+// Each page is drawn by translating the content (no new layout).
 // ============================================================================
 
 // Page size in millimeters; laid out in CSS pixels (96 per inch).
@@ -48,6 +52,80 @@ class PrintOptions{
   fonts: ?RUi.FontStore = None(),
   // SKStore directory prefix: must be unique per Printer in a context.
   prefix: String = "print",
+  // Lay the content out with unbounded height and split it into pages.
+  paginate: Bool = false,
+  // Blank margin on each side of every page, in CSS pixels.
+  margin: Float = 0.0,
+  // Document title (PDF metadata).
+  title: String = "",
+}
+
+// Key of the element `pageBreak()` creates.
+const pageBreakKey: String = "rui-print-page-break";
+
+// Forces a page break before the next sibling when printing with
+// `paginate` (an empty, zero-size element otherwise).
+fun pageBreak(): RUi.Node {
+  RUi.Shape{
+    key => Some(pageBreakKey),
+    color => RUi.Const(.Color::rgbaInt(0, 0, 0, 0)),
+  }
+}
+
+// Pagination state: the vertical translation of the content and the size
+// of the visible area of the current page (it ends at the page's cut).
+private class Paging(
+  shift: RUi.Prop<RUi.Transform2D>,
+  area: RUi.Prop<RUi.BoxConstraints>,
+)
+
+// Number of elements from the root down to the content when paginating:
+// Padding, Align, Constrained, Clip, Transform, Constrained.
+private const contentDepth: Int = 6;
+
+// Wraps root for printing: page margins, and for pagination a clipped,
+// translatable content laid out at the page width with unbounded height.
+private fun printRoot(
+  root: RUi.Node,
+  options: PrintOptions,
+  paging: ?Paging,
+): RUi.Node {
+  m = options.margin;
+  inner = paging match {
+  | None() -> root
+  | Some(pg) ->
+    width = options.page.widthPx().toFloat() - 2.0 * m;
+    clip = RUi.Clip{
+      child => RUi.Const(
+        RUi.Transform{
+          transform => RUi.Bound(pg.shift),
+          origin => RUi.Const(RUi.Alignment::topLeft),
+          child => RUi.Const(
+            RUi.Constrained{
+              constraints => RUi.Const(
+                RUi.BoxConstraints(width, width, 0.0, Float::inf),
+              ),
+              enforced => RUi.Const(false),
+              child => RUi.Const(root),
+            },
+          ),
+        },
+      ),
+    };
+    RUi.Align{
+      alignment => RUi.Const(RUi.Alignment::topLeft),
+      child => RUi.Const(
+        RUi.Constrained{
+          constraints => RUi.Bound(pg.area),
+          child => RUi.Const(clip),
+        },
+      ),
+    }
+  };
+  RUi.Padding{
+    insets => RUi.Const(Geometry.Insets::fromLTRB(m, m, m, m)),
+    child => RUi.Const(inner),
+  }
 }
 
 // A print pipeline over `root`. Keep it to print again after changing props
@@ -57,6 +135,7 @@ class Printer private (
   options: PrintOptions,
   pipeline: RUi.Pipeline,
   renderer: GLRender.ReactiveRenderer<RUi.ElementId>,
+  paging: ?Paging,
 ) {
   static fun create(
     context: mutable SKStore.Context,
@@ -64,9 +143,31 @@ class Printer private (
     options: PrintOptions = PrintOptions{},
   ): Printer {
     page = options.page;
+    paging = if (options.paginate) {
+      m = options.margin;
+      Some(
+        Paging(
+          RUi.Prop::create(
+            context,
+            `${options.prefix}-page-shift`,
+            RUi.Transform2D::identity,
+          ),
+          RUi.Prop::create(
+            context,
+            `${options.prefix}-page-area`,
+            RUi.BoxConstraints::tight(
+              page.widthPx().toFloat() - 2.0 * m,
+              page.heightPx().toFloat() - 2.0 * m,
+            ),
+          ),
+        ),
+      )
+    } else {
+      None()
+    };
     pipeline = RUi.Pipeline::create(
       context,
-      root,
+      printRoot(root, options, paging),
       Geometry.Size(page.widthPx().toFloat(), page.heightPx().toFloat()),
       SKUIGL.DrawableSupport(SKUI.pictureToTexturable),
       options.prefix,
@@ -84,7 +185,42 @@ class Printer private (
       RUi.stageDir(options.prefix, "print-gl"),
     );
     context.update();
-    Printer(options, pipeline, renderer)
+    Printer(options, pipeline, renderer, paging)
+  }
+
+  // Height of a page's content area in CSS pixels.
+  fun pageContentHeight(): Float {
+    this.options.page.heightPx().toFloat() - 2.0 * this.options.margin
+  }
+
+  // Top of each page in content coordinates (CSS pixels): Array[0.0] when
+  // not paginating.
+  fun pageTops(context: mutable SKStore.Context): Array<Float> {
+    this.paging match {
+    | None() -> Array[0.0]
+    | Some(pg) ->
+      this.showPage(context, pg, 0.0, this.pageContentHeight());
+      p = this.pipeline;
+      contentId = RUi.ElementId::root;
+      for (_ in Range(0, contentDepth)) {
+        p.elementsHdl.unsafeMaybeGet(context, contentId).each(el ->
+          if (!el.childIds.isEmpty()) !contentId = el.childIds[0]
+        )
+      };
+      p.geometryHdl.unsafeMaybeGet(context, contentId) match {
+      | None() -> Array[0.0]
+      | Some(cg) ->
+        leaves = mutable Vector<(Float, Float)>[];
+        forced = mutable Vector<Float>[];
+        collectBreakInfo(context, p, contentId, cg.offset.dy, leaves, forced);
+        splitPages(
+          cg.size.height,
+          this.pageContentHeight(),
+          leaves.toArray(),
+          forced.toArray(),
+        )
+      }
+    }
   }
 
   // Device pixels per CSS pixel of the output image.
@@ -109,16 +245,167 @@ class Printer private (
     }
   }
 
-  // Renders the page and writes it to `path`: JPEG for .jpg / .jpeg, PNG
-  // otherwise. Returns false when no OpenGL implementation is available.
-  fun renderToFile(context: mutable SKStore.Context, path: String): Bool {
-    this.render(context) match {
-    | Some(image) ->
-      writeImage(image, path);
-      true
-    | None() -> false
+  // Renders every page (one when not paginating). None() without OpenGL.
+  fun renderPages(context: mutable SKStore.Context): ?Array<Ui.Image> {
+    this.paging match {
+    | None() -> this.render(context).map(image -> Array[image])
+    | Some(pg) ->
+      images = mutable Vector<Ui.Image>[];
+      ok = true;
+      tops = this.pageTops(context);
+      full = this.pageContentHeight();
+      tops.eachWithIndex((i, top) -> {
+        if (ok) {
+          visible = if (i + 1 < tops.size()) tops[i + 1] - top else full;
+          this.showPage(context, pg, top, visible);
+          this.render(context) match {
+          | Some(image) -> images.push(image)
+          | None() -> !ok = false
+          }
+        }
+      });
+      this.showPage(context, pg, 0.0, full);
+      if (ok) Some(images.toArray()) else None()
     }
   }
+
+  // Shows the content from top, visible over the given height.
+  private fun showPage(
+    context: mutable SKStore.Context,
+    pg: Paging,
+    top: Float,
+    visible: Float,
+  ): void {
+    width = this.options.page.widthPx().toFloat() - 2.0 * this.options.margin;
+    pg.shift.set(context, RUi.Transform2D::fromTranslate(0.0, -top));
+    pg.area.set(context, RUi.BoxConstraints::tight(width, visible));
+    context.update()
+  }
+
+  // Renders every page as a PDF document; pages are compressed losslessly,
+  // or as JPEG with jpegQuality.
+  fun renderToPdf(
+    context: mutable SKStore.Context,
+    jpegQuality: ?Int = None(),
+  ): ?Array<UInt8> {
+    this.renderPages(context).map(images ->
+      toPDF(images, this.options.page, jpegQuality, this.options.title)
+    )
+  }
+
+  // Renders and writes to `path`: a PDF of every page for .pdf; otherwise
+  // each page as JPEG (.jpg / .jpeg) or PNG, numbered "-2", "-3"... from the
+  // second page on. Returns false when no OpenGL implementation is
+  // available.
+  fun renderToFile(context: mutable SKStore.Context, path: String): Bool {
+    this.renderPages(context) match {
+    | None() -> false
+    | Some(images) ->
+      if (isPdfPath(path)) {
+        writeFileBytes(
+          path,
+          toPDF(images, this.options.page, None(), this.options.title),
+        )
+      } else {
+        images.eachWithIndex((i, image) ->
+          writeImage(image, if (i == 0) path else numberedPath(path, i + 1))
+        )
+      };
+      true
+    }
+  }
+}
+
+// "dir/report.png", 2 -> "dir/report-2.png".
+fun numberedPath(path: String, n: Int): String {
+  chars = path.chars().toArray();
+  dot = -1;
+  for (i in Range(0, chars.size())) {
+    c = chars[i];
+    if (c == '.') !dot = i else if (c == '/') !dot = -1
+  };
+  if (dot < 0) `${path}-${n}` else {
+    String::fromChars(chars.slice(0, dot)) +
+      `-${n}` +
+      String::fromChars(chars.slice(dot, chars.size()))
+  }
+}
+
+// Collects the vertical extent (relative to contentTop) of every leaf
+// element under id that fits on a page, and the tops of page breaks.
+private fun collectBreakInfo(
+  context: readonly SKStore.Context,
+  p: RUi.Pipeline,
+  id: RUi.ElementId,
+  contentTop: Float,
+  leaves: mutable Vector<(Float, Float)>,
+  forced: mutable Vector<Float>,
+): void {
+  p.elementsHdl.unsafeMaybeGet(context, id).each(el -> {
+    p.geometryHdl.unsafeMaybeGet(context, id).each(g -> {
+      top = g.offset.dy - contentTop;
+      if (el.node.key == Some(pageBreakKey)) {
+        forced.push(top)
+      } else if (el.childIds.isEmpty() && g.size.height > 0.0) {
+        leaves.push((top, top + g.size.height))
+      }
+    });
+    for (cid in el.childIds) {
+      collectBreakInfo(context, p, cid, contentTop, leaves, forced)
+    }
+  })
+}
+
+/**
+ * Splits content of the given height into pages of pageHeight: returns the
+ * top of each page. A page ends at the first forced break below its top, else
+ * before the first leaf (top, bottom) that would be cut, unless that leaf
+ * starts the page or is taller than a page (it is cut then).
+ */
+fun splitPages(
+  height: Float,
+  pageHeight: Float,
+  leaves: readonly Array<(Float, Float)>,
+  forced: readonly Array<Float>,
+): Array<Float> {
+  eps = 0.5;
+  tops = mutable Vector[0.0];
+  top = 0.0;
+  done = pageHeight <= 0.0;
+  while (!done) {
+    limit = top + pageHeight;
+    next = Float::inf;
+    for (f in forced) if (f > top + eps && f <= limit && f < next) !next = f;
+    if (next == Float::inf) {
+      if (height <= limit + eps) !done = true else {
+        cut = limit;
+        moved = true;
+        while (moved) {
+          !moved = false;
+          for (leaf in leaves) {
+            (a, b) = leaf;
+            if (
+              a > top + eps &&
+              a < cut - eps &&
+              b > cut + eps &&
+              b - a <= pageHeight
+            ) {
+              !cut = a;
+              !moved = true
+            }
+          }
+        };
+        !next = cut
+      }
+    };
+    if (!done) {
+      if (height - next <= eps) !done = true else {
+        tops.push(next);
+        !top = next
+      }
+    }
+  };
+  tops.toArray()
 }
 
 private fun toRenderSlot(

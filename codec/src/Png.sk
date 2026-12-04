@@ -146,31 +146,19 @@ private fun pushChunk(
 }
 
 /**
- * Encodes 8-bit RGBA pixels (row-major, width * height * 4 bytes) as PNG.
- * level is the deflate level (0 also disables filtering).
+ * PNG-filtered scanlines of 8-bit pixels with `channels` bytes per pixel:
+ * each row is preceded by its filter type, chosen by the minimum sum of
+ * absolute differences (level <= 0 leaves rows unfiltered). This is the
+ * data PNG compresses in IDAT, and PDF's FlateDecode with /Predictor 15.
  */
-fun pngEncode(
+fun pngFilterRows(
   width: Int,
   height: Int,
-  rgba: readonly Array<UInt8>,
+  channels: Int,
+  pixels: readonly Array<UInt8>,
   level: Int = 6,
 ): Array<UInt8> {
-  codecCheck(width > 0 && height > 0, "png: empty image");
-  codecCheck(rgba.size() == width * height * 4, "png: wrong pixel data size");
-  opaque = true;
-  i = 3;
-  while (opaque && i < rgba.size()) {
-    if (rgba[i].toInt() != 255) !opaque = false;
-    !i = i + 4
-  };
-  channels = if (opaque) 3 else 4;
   rowBytes = width * channels;
-  // Pixel rows in the output channel layout.
-  pixels = if (opaque) {
-    Array::fillBy(width * height * 3, k -> rgba[(k / 3) * 4 + k % 3])
-  } else {
-    rgba.chill()
-  };
   raw = mutable Vector<UInt8>[];
   raw.ensureCapacity((rowBytes + 1) * height);
   for (y in Range(0, height)) {
@@ -210,6 +198,35 @@ fun pngEncode(
     raw.push(UInt8::truncate(bestFilter));
     for (b in best) raw.push(b)
   };
+  raw.toArray()
+}
+
+/**
+ * Encodes 8-bit RGBA pixels (row-major, width * height * 4 bytes) as PNG.
+ * level is the deflate level (0 also disables filtering).
+ */
+fun pngEncode(
+  width: Int,
+  height: Int,
+  rgba: readonly Array<UInt8>,
+  level: Int = 6,
+): Array<UInt8> {
+  codecCheck(width > 0 && height > 0, "png: empty image");
+  codecCheck(rgba.size() == width * height * 4, "png: wrong pixel data size");
+  opaque = true;
+  i = 3;
+  while (opaque && i < rgba.size()) {
+    if (rgba[i].toInt() != 255) !opaque = false;
+    !i = i + 4
+  };
+  channels = if (opaque) 3 else 4;
+  // Pixel rows in the output channel layout.
+  pixels = if (opaque) {
+    Array::fillBy(width * height * 3, k -> rgba[(k / 3) * 4 + k % 3])
+  } else {
+    rgba.chill()
+  };
+  raw = pngFilterRows(width, height, channels, pixels, level);
   out = mutable Vector<UInt8>[];
   for (v in pngSignature) out.push(UInt8::truncate(v));
   ihdr = mutable Vector<UInt8>[];
@@ -221,7 +238,7 @@ fun pngEncode(
     ihdr.push(UInt8::truncate(v))
   };
   pushChunk(out, "IHDR", ihdr.toArray());
-  pushChunk(out, "IDAT", zlibCompress(raw.toArray(), level));
+  pushChunk(out, "IDAT", zlibCompress(raw, level));
   pushChunk(out, "IEND", Array[]);
   out.toArray()
 }
