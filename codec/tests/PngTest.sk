@@ -1,0 +1,109 @@
+module alias T = SKTest;
+
+module SKUICodecTest;
+
+fun fromHex(s: String): Array<UInt8> {
+  chars = s.chars();
+  nibble = (c: Char) -> {
+    v = c.code();
+    if (v <= 57) v - 48 else v - 87
+  };
+  Array::fillBy(chars.size() / 2, i ->
+    UInt8::truncate(nibble(chars[2 * i]) * 16 + nibble(chars[2 * i + 1]))
+  )
+}
+
+@test
+fun pngDecodesReferenceFiles(): void {
+  for (f in pngFixtures()) {
+    (name, w, h, pngHex, rgbaHex) = f;
+    image = Codec.pngDecode(fromHex(pngHex));
+    T.expectEq(image.width, w, `${name} width`);
+    T.expectEq(image.height, h, `${name} height`);
+    expected = fromHex(rgbaHex);
+    for (i in Range(0, expected.size())) {
+      if (image.rgba[i] != expected[i]) {
+        p = i / 4;
+        throw T.ExpectationError(
+          `${name} pixel (${p % w}, ${p / w}) channel ${i % 4}`,
+          `${expected[i]}`,
+          `${image.rgba[i]}`,
+        )
+      }
+    }
+  }
+}
+
+fun testPixels(w: Int, h: Int, opaque: Bool): Array<UInt8> {
+  Array::fillBy(w * h * 4, i -> {
+    p = i / 4;
+    x = p % w;
+    y = p / w;
+    (i % 4) match {
+    | 0 -> UInt8::truncate(x * 255 / max(1, w - 1))
+    | 1 -> UInt8::truncate(y * 255 / max(1, h - 1))
+    | 2 -> UInt8::truncate((x * y) % 256)
+    | _ -> UInt8::truncate(if (opaque) 255 else (x + y) * 17 % 256)
+    }
+  })
+}
+
+@test
+fun pngRoundTrips(): void {
+  for (opaque in Array[true, false]) {
+    for (level in Array[0, 1, 6, 9]) {
+      (w, h) = (37, 23);
+      pixels = testPixels(w, h, opaque);
+      png = Codec.pngEncode(w, h, pixels, level);
+      back = Codec.pngDecode(png);
+      T.expectEq(back.width, w, "width");
+      T.expectEq(back.height, h, "height");
+      T.expectEq(back.rgba == pixels, true, `opaque=${opaque} level=${level}`);
+      // Opaque images are written as RGB (color type 2), others as RGBA.
+      T.expectEq(png[25].toInt(), if (opaque) 2 else 6, "color type")
+    }
+  }
+}
+
+@test
+fun pngEncodingCompresses(): void {
+  (w, h) = (256, 256);
+  pixels = testPixels(w, h, true);
+  png = Codec.pngEncode(w, h, pixels);
+  // Filters + deflate: well below the raw RGB size (PIL: 31791 bytes).
+  T.expectEq(png.size() * 4 < w * h * 3, true, `size ${png.size()}`)
+}
+
+@test
+fun pngRejectsMalformedFiles(): void {
+  png = Codec.pngEncode(4, 4, testPixels(4, 4, false));
+  T.expectThrow(() -> _ = Codec.pngDecode(png.slice(0, 20)));
+  bad = Array::mcreateFromItems(png);
+  bad.set(0, UInt8::truncate(0));
+  T.expectThrow(() -> _ = Codec.pngDecode(bad.chill()));
+  // Damaged IHDR data: CRC mismatch.
+  crcBad = Array::mcreateFromItems(png);
+  crcBad.set(17, UInt8::truncate(crcBad[17].toInt().xor(1)));
+  T.expectThrow(() -> _ = Codec.pngDecode(crcBad.chill()));
+  // Declared size above the limit.
+  T.expectThrow(() -> _ = Codec.pngDecode(png, 8))
+}
+
+// With SKUI_CODEC_OUT set, writes encoded PNGs there for other decoders.
+@test
+fun writePngsForInterop(): void {
+  Environ.varOpt("SKUI_CODEC_OUT").each(dir -> {
+    writeBytes(
+      `${dir}/opaque_37x23.png`,
+      Codec.pngEncode(37, 23, testPixels(37, 23, true)),
+    );
+    writeBytes(
+      `${dir}/alpha_37x23.png`,
+      Codec.pngEncode(37, 23, testPixels(37, 23, false)),
+    );
+    writeBytes(`${dir}/opaque_37x23.rgba`, testPixels(37, 23, true));
+    writeBytes(`${dir}/alpha_37x23.rgba`, testPixels(37, 23, false))
+  })
+}
+
+module end;

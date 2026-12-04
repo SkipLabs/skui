@@ -111,13 +111,13 @@ fun pageSizes(): void {
 }
 
 @test
-fun pngStructure(): void {
+fun pngRoundTrip(): void {
   image = Ui.Image::make(3, 2, (x, y) ->
     Ui.Pix(
       UInt8::truncate(x * 80),
       UInt8::truncate(y * 100),
       UInt8::truncate(7),
-      UInt8::truncate(255),
+      UInt8::truncate(if (x == 1) 128 else 255),
     )
   );
   png = RUiPrint.toPNG(image);
@@ -125,25 +125,10 @@ fun pngStructure(): void {
   for (i in Range(0, 8)) {
     T.expectEq(png[i].toInt(), sig[i], `signature byte ${i}`)
   };
-  // IHDR: length 13, then "IHDR", width 3, height 2, depth 8, RGBA.
-  T.expectEq(png[11].toInt(), 13, "IHDR length");
-  T.expectEq(png[19].toInt(), 3, "width");
-  T.expectEq(png[23].toInt(), 2, "height");
-  T.expectEq(png[24].toInt(), 8, "bit depth");
-  T.expectEq(png[25].toInt(), 6, "RGBA");
-  // IHDR CRC of this header, as computed by zlib.crc32.
-  crc =
-    png[29].toInt().shl(24) +
-    png[30].toInt().shl(16) +
-    png[31].toInt().shl(8) +
-    png[32].toInt();
-  T.expectEq(crc, 0x9d74661a, "IHDR CRC");
-  // Ends with an empty IEND chunk and its fixed CRC.
-  n = png.size();
-  tail = Array[0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
-  for (i in Range(0, 12)) {
-    T.expectEq(png[n - 12 + i].toInt(), tail[i], `IEND byte ${i}`)
-  }
+  back = RUiPrint.imageFromPNG(png);
+  T.expectEq(back.width, 3, "width");
+  T.expectEq(back.height, 2, "height");
+  T.expectEq(back.data == image.data, true, "same pixels")
 }
 
 module end;

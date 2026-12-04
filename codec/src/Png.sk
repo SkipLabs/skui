@@ -1,0 +1,473 @@
+module Codec;
+
+/**
+ * PNG (ISO/IEC 15948) encoding and decoding. Pure Skip.
+ *
+ * Decoding accepts every standard PNG: color types gray, RGB, palette,
+ * gray + alpha and RGBA, bit depths 1 to 16, `tRNS` transparency and Adam7
+ * interlacing; CRCs are checked and ancillary chunks are skipped. Pixels are
+ * returned as 8-bit RGBA (16-bit samples keep their high byte).
+ *
+ * Encoding writes 8-bit RGBA, or RGB when every pixel is opaque, with a
+ * per-row filter chosen by the minimum sum of absolute differences
+ * heuristic, compressed by `deflate`.
+ */
+
+// 8-bit RGBA pixels, row-major, 4 bytes per pixel.
+class PngImage(width: Int, height: Int, rgba: Array<UInt8>) {
+  fun pixel(x: Int, y: Int): (Int, Int, Int, Int) {
+    i = (y * this.width + x) * 4;
+    (
+      this.rgba[i].toInt(),
+      this.rgba[i + 1].toInt(),
+      this.rgba[i + 2].toInt(),
+      this.rgba[i + 3].toInt(),
+    )
+  }
+}
+
+const pngSignature: Array<Int> = Array[137, 80, 78, 71, 13, 10, 26, 10];
+
+private fun crcTable(): Array<Int> {
+  Array::fillBy(256, n -> {
+    c = n;
+    for (_ in Range(0, 8)) {
+      !c = if (c.and(1) != 0) 0xedb88320.xor(c.shr(1)) else c.shr(1)
+    };
+    c
+  })
+}
+
+private const pngCrcTable: Array<Int> = crcTable();
+
+/**
+ * CRC-32 (ISO 3309, as used by PNG and zip) of data[from..to).
+ */
+fun crc32(
+  data: readonly Array<UInt8>,
+  from: Int = 0,
+  to: Int = -1,
+  init: Int = 0,
+): Int {
+  end = if (to < 0) data.size() else to;
+  crc = init.xor(0xffffffff);
+  for (i in Range(from, end)) {
+    !crc = pngCrcTable[crc.xor(data[i].toInt()).and(0xff)].xor(crc.shr(8))
+  };
+  crc.xor(0xffffffff)
+}
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+
+private fun paeth(a: Int, b: Int, c: Int): Int {
+  p = a + b - c;
+  pa = if (p >= a) p - a else a - p;
+  pb = if (p >= b) p - b else b - p;
+  pc = if (p >= c) p - c else c - p;
+  if (pa <= pb && pa <= pc) a else if (pb <= pc) b else c
+}
+
+// Reverses the filter of one row in place. prev is the previous unfiltered
+// row of the same pass (zeros for the first row); bpp is the filter's byte
+// distance (bytes per complete pixel, at least 1).
+private fun unfilterRow(
+  filter: Int,
+  row: mutable Array<UInt8>,
+  prev: readonly Array<UInt8>,
+  bpp: Int,
+): void {
+  n = row.size();
+  filter match {
+  | 0 -> void
+  | 1 ->
+    for (i in Range(bpp, n)) {
+      row.set(i, UInt8::truncate(row[i].toInt() + row[i - bpp].toInt()))
+    }
+  | 2 ->
+    for (i in Range(0, n)) {
+      row.set(i, UInt8::truncate(row[i].toInt() + prev[i].toInt()))
+    }
+  | 3 ->
+    for (i in Range(0, n)) {
+      left = if (i >= bpp) row[i - bpp].toInt() else 0;
+      row.set(i, UInt8::truncate(row[i].toInt() + (left + prev[i].toInt()) / 2))
+    }
+  | 4 ->
+    for (i in Range(0, n)) {
+      left = if (i >= bpp) row[i - bpp].toInt() else 0;
+      upLeft = if (i >= bpp) prev[i - bpp].toInt() else 0;
+      row.set(
+        i,
+        UInt8::truncate(row[i].toInt() + paeth(left, prev[i].toInt(), upLeft)),
+      )
+    }
+  | _ -> throw CodecError(`png: invalid filter type ${filter}`)
+  }
+}
+
+// Filtered bytes of one row (without the filter type byte).
+private fun filterRow(
+  filter: Int,
+  row: readonly Array<UInt8>,
+  from: Int,
+  prev: readonly Array<UInt8>,
+  prevFrom: Int,
+  hasPrev: Bool,
+  n: Int,
+  bpp: Int,
+): Array<UInt8> {
+  Array::fillBy(n, i -> {
+    x = row[from + i].toInt();
+    left = if (i >= bpp) row[from + i - bpp].toInt() else 0;
+    up = if (hasPrev) prev[prevFrom + i].toInt() else 0;
+    upLeft = if (hasPrev && i >= bpp) prev[prevFrom + i - bpp].toInt() else 0;
+    pred = filter match {
+    | 0 -> 0
+    | 1 -> left
+    | 2 -> up
+    | 3 -> (left + up) / 2
+    | _ -> paeth(left, up, upLeft)
+    };
+    UInt8::truncate(x - pred)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+private fun pushU32(out: mutable Vector<UInt8>, v: Int): void {
+  out.push(UInt8::truncate(v.shr(24).and(0xff)));
+  out.push(UInt8::truncate(v.shr(16).and(0xff)));
+  out.push(UInt8::truncate(v.shr(8).and(0xff)));
+  out.push(UInt8::truncate(v.and(0xff)))
+}
+
+private fun pushChunk(
+  out: mutable Vector<UInt8>,
+  kind: String,
+  data: readonly Array<UInt8>,
+): void {
+  pushU32(out, data.size());
+  start = out.size();
+  for (b in kind.bytes()) out.push(b);
+  for (b in data) out.push(b);
+  crcBytes = out.toArray();
+  pushU32(out, crc32(crcBytes, start, crcBytes.size()))
+}
+
+/**
+ * Encodes 8-bit RGBA pixels (row-major, width * height * 4 bytes) as PNG.
+ * level is the deflate level (0 also disables filtering).
+ */
+fun pngEncode(
+  width: Int,
+  height: Int,
+  rgba: readonly Array<UInt8>,
+  level: Int = 6,
+): Array<UInt8> {
+  codecCheck(width > 0 && height > 0, "png: empty image");
+  codecCheck(rgba.size() == width * height * 4, "png: wrong pixel data size");
+  opaque = true;
+  i = 3;
+  while (opaque && i < rgba.size()) {
+    if (rgba[i].toInt() != 255) !opaque = false;
+    !i = i + 4
+  };
+  channels = if (opaque) 3 else 4;
+  rowBytes = width * channels;
+  // Pixel rows in the output channel layout.
+  pixels = if (opaque) {
+    Array::fillBy(width * height * 3, k -> rgba[(k / 3) * 4 + k % 3])
+  } else {
+    rgba.chill()
+  };
+  raw = mutable Vector<UInt8>[];
+  raw.ensureCapacity((rowBytes + 1) * height);
+  for (y in Range(0, height)) {
+    from = y * rowBytes;
+    prevFrom = from - rowBytes;
+    hasPrev = y > 0;
+    (bestFilter, best) = if (level <= 0) {
+      (0, filterRow(0, pixels, from, pixels, 0, false, rowBytes, channels))
+    } else {
+      bestF = 0;
+      bestRow = Array<UInt8>[];
+      bestCost = -1;
+      for (f in Range(0, 5)) {
+        r = filterRow(
+          f,
+          pixels,
+          from,
+          pixels,
+          max(0, prevFrom),
+          hasPrev,
+          rowBytes,
+          channels,
+        );
+        cost = 0;
+        for (b in r) {
+          v = b.toInt();
+          !cost = cost + (if (v < 128) v else 256 - v)
+        };
+        if (bestCost < 0 || cost < bestCost) {
+          !bestF = f;
+          !bestRow = r;
+          !bestCost = cost
+        }
+      };
+      (bestF, bestRow)
+    };
+    raw.push(UInt8::truncate(bestFilter));
+    for (b in best) raw.push(b)
+  };
+  out = mutable Vector<UInt8>[];
+  for (v in pngSignature) out.push(UInt8::truncate(v));
+  ihdr = mutable Vector<UInt8>[];
+  pushU32(ihdr, width);
+  pushU32(ihdr, height);
+  // Bit depth 8, color type 2 (RGB) or 6 (RGBA), deflate, adaptive
+  // filtering, no interlace.
+  for (v in Array[8, if (opaque) 2 else 6, 0, 0, 0]) {
+    ihdr.push(UInt8::truncate(v))
+  };
+  pushChunk(out, "IHDR", ihdr.toArray());
+  pushChunk(out, "IDAT", zlibCompress(raw.toArray(), level));
+  pushChunk(out, "IEND", Array[]);
+  out.toArray()
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+private fun u32At(data: readonly Array<UInt8>, i: Int): Int {
+  data[i].toInt().shl(24) +
+    data[i + 1].toInt().shl(16) +
+    data[i + 2].toInt().shl(8) +
+    data[i + 3].toInt()
+}
+
+// Adam7 passes: (x start, y start, x step, y step).
+const adam7Passes: Array<(Int, Int, Int, Int)> = Array[
+  (0, 0, 8, 8),
+  (4, 0, 8, 8),
+  (0, 4, 4, 8),
+  (2, 0, 4, 4),
+  (0, 2, 2, 4),
+  (1, 0, 2, 2),
+  (0, 1, 1, 2),
+];
+
+private fun passSize(
+  width: Int,
+  height: Int,
+  pass: (Int, Int, Int, Int),
+): (Int, Int) {
+  (x0, y0, dx, dy) = pass;
+  pw = if (width > x0) (width - x0 + dx - 1) / dx else 0;
+  ph = if (height > y0) (height - y0 + dy - 1) / dy else 0;
+  (pw, ph)
+}
+
+private fun channelsOf(colorType: Int): Int {
+  colorType match {
+  | 0 -> 1
+  | 2 -> 3
+  | 3 -> 1
+  | 4 -> 2
+  | 6 -> 4
+  | _ -> throw CodecError(`png: invalid color type ${colorType}`)
+  }
+}
+
+private fun validDepth(colorType: Int, depth: Int): Bool {
+  colorType match {
+  | 0 -> depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+  | 3 -> depth == 1 || depth == 2 || depth == 4 || depth == 8
+  | _ -> depth == 8 || depth == 16
+  }
+}
+
+/**
+ * Decodes a PNG file to 8-bit RGBA pixels. maxPixels bounds width * height
+ * (protection against huge declared sizes). Malformed data throws
+ * CodecError.
+ */
+fun pngDecode(data: Array<UInt8>, maxPixels: Int = 1.shl(28)): PngImage {
+  codecCheck(data.size() >= 8, "png: data too short");
+  for (i in Range(0, 8)) {
+    codecCheck(data[i].toInt() == pngSignature[i], "png: bad signature")
+  };
+  width = 0;
+  height = 0;
+  depth = 0;
+  colorType = 0;
+  interlace = 0;
+  seenHeader = false;
+  palette = Array<UInt8>[];
+  trns = Array<UInt8>[];
+  idat = mutable Vector<UInt8>[];
+  pos = 8;
+  ended = false;
+  while (!ended) {
+    codecCheck(pos + 12 <= data.size(), "png: truncated chunk");
+    len = u32At(data, pos);
+    codecCheck(len >= 0 && pos + 12 + len <= data.size(), "png: bad chunk");
+    kind = String::fromUtf8(data.slice(pos + 4, pos + 8));
+    body = pos + 8;
+    codecCheck(
+      crc32(data, pos + 4, body + len) == u32At(data, body + len),
+      `png: CRC mismatch in ${kind}`,
+    );
+    kind match {
+    | "IHDR" ->
+      codecCheck(len == 13, "png: bad IHDR");
+      !width = u32At(data, body);
+      !height = u32At(data, body + 4);
+      !depth = data[body + 8].toInt();
+      !colorType = data[body + 9].toInt();
+      codecCheck(data[body + 10].toInt() == 0, "png: unknown compression");
+      codecCheck(data[body + 11].toInt() == 0, "png: unknown filter method");
+      !interlace = data[body + 12].toInt();
+      codecCheck(interlace <= 1, "png: unknown interlace method");
+      codecCheck(width > 0 && height > 0, "png: empty image");
+      codecCheck(width * height <= maxPixels, "png: image too large");
+      _ = channelsOf(colorType);
+      codecCheck(validDepth(colorType, depth), "png: invalid bit depth");
+      !seenHeader = true
+    | "PLTE" ->
+      codecCheck(len % 3 == 0 && len <= 768, "png: bad PLTE");
+      !palette = data.slice(body, body + len)
+    | "tRNS" -> !trns = data.slice(body, body + len)
+    | "IDAT" -> for (i in Range(body, body + len)) idat.push(data[i])
+    | "IEND" -> !ended = true
+    | _ ->
+      // Ancillary chunks (lowercase first letter) are skipped.
+      codecCheck(
+        data[pos + 4].toInt().and(0x20) != 0,
+        `png: unknown critical chunk ${kind}`,
+      )
+    };
+    !pos = body + len + 4
+  };
+  codecCheck(seenHeader, "png: missing IHDR");
+  codecCheck(colorType != 3 || palette.size() > 0, "png: missing PLTE");
+
+  channels = channelsOf(colorType);
+  bitsPerPixel = channels * depth;
+  bpp = max(1, bitsPerPixel / 8);
+  passes = if (interlace == 1) adam7Passes else Array[(0, 0, 1, 1)];
+  rawSize = 0;
+  for (p in passes) {
+    (pw, ph) = passSize(width, height, p);
+    if (pw > 0) {
+      !rawSize = rawSize + ph * (1 + (pw * bitsPerPixel + 7) / 8)
+    }
+  };
+  raw = zlibDecompress(idat.toArray(), Some(rawSize));
+
+  rgba = Array::mfill(width * height * 4, UInt8::zero);
+  maxSample = 1.shl(depth) - 1;
+  // Transparent color key for gray / RGB, compared at the file's depth.
+  trnsGray = if (colorType == 0 && trns.size() >= 2) {
+    trns[0].toInt().shl(8) + trns[1].toInt()
+  } else {
+    -1
+  };
+  trnsRgb = if (colorType == 2 && trns.size() >= 6) {
+    (
+      trns[0].toInt().shl(8) + trns[1].toInt(),
+      trns[2].toInt().shl(8) + trns[3].toInt(),
+      trns[4].toInt().shl(8) + trns[5].toInt(),
+    )
+  } else {
+    (-1, -1, -1)
+  };
+  to8 = (v: Int) -> {
+    if (depth == 16) {
+      v.shr(8)
+    } else if (depth == 8) {
+      v
+    } else {
+      v * 255 / maxSample
+    }
+  };
+
+  offset = 0;
+  for (p in passes) {
+    (x0, y0, dx, dy) = p;
+    (pw, ph) = passSize(width, height, p);
+    if (pw > 0 && ph > 0) {
+      rowBytes = (pw * bitsPerPixel + 7) / 8;
+      prev: readonly Array<UInt8> = Array::fill(rowBytes, UInt8::zero);
+      for (ry in Range(0, ph)) {
+        filter = raw[offset].toInt();
+        row = Array::mcreateFromItems(
+          raw.slice(offset + 1, offset + 1 + rowBytes),
+        );
+        unfilterRow(filter, row, prev, bpp);
+        !offset = offset + 1 + rowBytes;
+        sample = (index: Int) -> {
+          // index-th sample of the row at the file's bit depth.
+          if (depth == 8) {
+            row[index].toInt()
+          } else if (depth == 16) {
+            row[index * 2].toInt().shl(8) + row[index * 2 + 1].toInt()
+          } else {
+            bit = index * depth;
+            row[bit / 8].toInt().shr(8 - depth - bit % 8).and(maxSample)
+          }
+        };
+        y = y0 + ry * dy;
+        for (rx in Range(0, pw)) {
+          x = x0 + rx * dx;
+          s = rx * channels;
+          (r, g, b, a) = colorType match {
+          | 0 ->
+            v = sample(s);
+            g8 = to8(v);
+            (g8, g8, g8, if (v == trnsGray) 0 else 255)
+          | 2 ->
+            rv = sample(s);
+            gv = sample(s + 1);
+            bv = sample(s + 2);
+            alpha = if ((rv, gv, bv) == trnsRgb) 0 else 255;
+            (to8(rv), to8(gv), to8(bv), alpha)
+          | 3 ->
+            idx = sample(s);
+            codecCheck(idx * 3 + 2 < palette.size(), "png: bad palette index");
+            alpha = if (idx < trns.size()) trns[idx].toInt() else 255;
+            (
+              palette[idx * 3].toInt(),
+              palette[idx * 3 + 1].toInt(),
+              palette[idx * 3 + 2].toInt(),
+              alpha,
+            )
+          | 4 ->
+            g8 = to8(sample(s));
+            (g8, g8, g8, to8(sample(s + 1)))
+          | _ ->
+            (
+              to8(sample(s)),
+              to8(sample(s + 1)),
+              to8(sample(s + 2)),
+              to8(sample(s + 3)),
+            )
+          };
+          o = (y * width + x) * 4;
+          rgba.set(o, UInt8::truncate(r));
+          rgba.set(o + 1, UInt8::truncate(g));
+          rgba.set(o + 2, UInt8::truncate(b));
+          rgba.set(o + 3, UInt8::truncate(a))
+        };
+        !prev = row.chill()
+      }
+    }
+  };
+  PngImage(width, height, rgba.chill())
+}
+
+module end;

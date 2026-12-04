@@ -166,11 +166,16 @@ const inflateCodeLengthOrder: Array<Int> = Array[
   15,
 ];
 
+// Codes up to this many bits decode with one table lookup.
+const inflateFastBits: Int = 9;
+
 /**
  * A canonical Huffman code: counts[len] is the number of codes of each
- * length, symbols lists the symbols sorted by code.
+ * length, symbols lists the symbols sorted by code. fast maps the next
+ * inflateFastBits input bits (least significant first) to
+ * symbol * 16 + length for codes of at most inflateFastBits bits, 0 otherwise.
  */
-class Huffman(counts: Array<Int>, symbols: Array<Int>) {
+class Huffman(counts: Array<Int>, symbols: Array<Int>, fast: Array<Int>) {
   static fun make(lengths: Array<Int>): Huffman {
     counts = Array::mfill(16, 0);
     for (len in lengths) {
@@ -188,7 +193,18 @@ class Huffman(counts: Array<Int>, symbols: Array<Int>) {
         offsets.set(len, offsets[len] + 1)
       }
     });
-    Huffman(counts.chill(), symbols.chill())
+    fast = Array::mfill(1.shl(inflateFastBits), 0);
+    codes = canonicalCodes(lengths);
+    lengths.eachWithIndex((symbol, len) -> {
+      if (len != 0 && len <= inflateFastBits) {
+        rev = reverseBits(codes[symbol], len);
+        entry = symbol * 16 + len;
+        for (k in Range(0, 1.shl(inflateFastBits - len))) {
+          fast.set(rev.or(k.shl(len)), entry)
+        }
+      }
+    });
+    Huffman(counts.chill(), symbols.chill(), fast.chill())
   }
 }
 
@@ -216,14 +232,36 @@ mutable class BitReader(
     v
   }
 
-  // Discards the remaining bits of the current byte.
+  // Discards the remaining bits of the current byte, and gives back the
+  // whole bytes read ahead.
   mutable fun align(): void {
+    this.!pos = this.pos - this.bitCount / 8;
     this.!bitBuf = 0;
     this.!bitCount = 0
   }
 
-  // Decodes one symbol, reading the code bit by bit (canonical decoding).
+  // Offset of the first byte not consumed yet.
+  readonly fun bytePos(): Int {
+    this.pos - this.bitCount / 8
+  }
+
+  // Decodes one symbol: one table lookup for short codes, else canonical
+  // decoding bit by bit.
   mutable fun decode(h: Huffman): Int {
+    while (this.bitCount < inflateFastBits && this.pos < this.data.size()) {
+      this.!bitBuf = this.bitBuf.or(
+        this.data[this.pos].toInt().shl(this.bitCount),
+      );
+      this.!pos = this.pos + 1;
+      this.!bitCount = this.bitCount + 8
+    };
+    entry = h.fast[this.bitBuf.and(1.shl(inflateFastBits) - 1)];
+    fastLen = entry.and(15);
+    if (entry != 0 && fastLen <= this.bitCount) {
+      this.!bitBuf = this.bitBuf.shr(fastLen);
+      this.!bitCount = this.bitCount - fastLen;
+      return entry.shr(4)
+    };
     code = 0;
     first = 0;
     index = 0;
@@ -337,7 +375,7 @@ fun inflateAt(
       codecCheck(out.size() == n, "deflate: unexpected size")
     );
     // The stream ends at the byte holding its last bit.
-    (out.toArray(), reader.pos)
+    (out.toArray(), reader.bytePos())
   } catch {
   | OutOfBounds _ -> throw CodecError("deflate: corrupt data")
   | exn -> throw exn
