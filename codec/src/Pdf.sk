@@ -1,0 +1,237 @@
+module Codec;
+
+/**
+ * PDF (ISO 32000) writing of image pages. Pure Skip.
+ *
+ * Each page shows one image filling its media box: either a JPEG file,
+ * embedded as is (DCTDecode), or 8-bit pixels compressed losslessly with
+ * PNG row filters (FlateDecode, /Predictor 15), which is as compact as PNG.
+ * The output is a PDF 1.4 file with a cross-reference table.
+ */
+
+base class PdfImage {
+  children =
+  // A baseline or progressive JPEG file, embedded unchanged.
+  | PdfJpeg(data: Array<UInt8>)
+  // 8-bit RGBA pixels; alpha is composited over white.
+  | PdfPixels(width: Int, height: Int, rgba: Array<UInt8>)
+}
+
+// A page of widthPt x heightPt points (1/72 inch) showing image.
+class PdfPage(widthPt: Float, heightPt: Float, image: PdfImage)
+
+class PdfInfo{title: String = "", author: String = "", creator: String = ""}
+
+// Points per millimeter.
+const pdfPointsPerMm: Float = 72.0 / 25.4;
+
+// A PDF number with at most 3 decimals (PDF readers reject exponents).
+fun pdfNumber(x: Float): String {
+  thousandths = (x * 1000.0 + (if (x < 0.0) -0.5 else 0.5)).toInt();
+  sign = if (thousandths < 0) "-" else "";
+  a = if (thousandths < 0) -thousandths else thousandths;
+  whole = a / 1000;
+  frac = a % 1000;
+  if (frac == 0) `${sign}${whole}` else {
+    digits = `${frac / 100}${(frac / 10) % 10}${frac % 10}`
+      .stripSuffix("0")
+      .stripSuffix("0");
+    `${sign}${whole}.${digits}`
+  }
+}
+
+// A PDF text string: literal for ASCII, UTF-16BE (hex, with BOM) otherwise.
+fun pdfString(s: String): String {
+  ascii = true;
+  for (c in s) if (c.code() < 32 || c.code() >= 127) !ascii = false;
+  if (ascii) {
+    escaped = s.chars().map(c ->
+      c match {
+      | '(' -> "\\("
+      | ')' -> "\\)"
+      | '\\' -> "\\\\"
+      | _ -> c.toString()
+      }
+    );
+    "(" + escaped.join("") + ")"
+  } else {
+    hex = mutable Vector["<FEFF"];
+    for (c in s.chars()) {
+      code = c.code();
+      units = if (code < 0x10000) Array[code] else {
+        v = code - 0x10000;
+        Array[0xd800 + v.shr(10), 0xdc00 + v.and(0x3ff)]
+      };
+      for (u in units) hex.push(hexDigits4(u))
+    };
+    hex.push(">");
+    hex.join("")
+  }
+}
+
+private fun hexDigits4(v: Int): String {
+  digits = "0123456789ABCDEF".chars();
+  Array[12, 8, 4, 0].map(s -> digits[v.shr(s).and(15)].toString()).join("")
+}
+
+// Size and color components of a JPEG file, from its frame header.
+fun jpegInfo(data: readonly Array<UInt8>): (Int, Int, Int) {
+  codecCheck(
+    data.size() > 4 && data[0].toInt() == 0xff && data[1].toInt() == 0xd8,
+    "jpeg: missing SOI marker",
+  );
+  pos = 2;
+  result: ?(Int, Int, Int) = None();
+  while (result.isNone()) {
+    codecCheck(pos + 3 < data.size(), "jpeg: no frame header");
+    if (data[pos].toInt() != 0xff) !pos = pos + 1 else {
+      marker = data[pos + 1].toInt();
+      if (marker == 0xff || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+        !pos = pos + 2
+      } else {
+        len = data[pos + 2].toInt().shl(8) + data[pos + 3].toInt();
+        if (
+          marker >= 0xc0 &&
+          marker <= 0xcf &&
+          marker != 0xc4 &&
+          marker != 0xc8 &&
+          marker != 0xcc
+        ) {
+          codecCheck(pos + 9 < data.size(), "jpeg: truncated frame header");
+          b = pos + 4;
+          !result = Some(
+            (
+              data[b + 3].toInt().shl(8) + data[b + 4].toInt(),
+              data[b + 1].toInt().shl(8) + data[b + 2].toInt(),
+              data[b + 5].toInt(),
+            ),
+          )
+        };
+        !pos = pos + 2 + len
+      }
+    }
+  };
+  result.fromSome()
+}
+
+private mutable class PdfWriter(
+  out: mutable Vector<UInt8> = mutable Vector[],
+  offsets: mutable Vector<Int> = mutable Vector[],
+) {
+  mutable fun text(s: String): void {
+    for (b in s.utf8()) this.out.push(b)
+  }
+
+  mutable fun bytes(data: readonly Array<UInt8>): void {
+    this.out.ensureCapacity(this.out.size() + data.size());
+    for (b in data) this.out.push(b)
+  }
+
+  // Starts object number n (objects are written in order 1, 2, ...).
+  mutable fun begin(n: Int): void {
+    invariant(n == this.offsets.size() + 1, "pdf: objects out of order");
+    this.offsets.push(this.out.size());
+    this.text(`${n} 0 obj\n`)
+  }
+
+  mutable fun object(n: Int, body: String): void {
+    this.begin(n);
+    this.text(body);
+    this.text("\nendobj\n")
+  }
+
+  mutable fun stream(n: Int, dict: String, data: readonly Array<UInt8>): void {
+    this.begin(n);
+    this.text(`<<${dict}/Length ${data.size()}>>\nstream\n`);
+    this.bytes(data);
+    this.text("\nendstream\nendobj\n")
+  }
+}
+
+// The image XObject dictionary entries (without /Length) and data.
+private fun pdfImageStream(image: PdfImage, level: Int): (String, Array<UInt8>) {
+  image match {
+  | PdfJpeg(data) ->
+    (w, h, n) = jpegInfo(data);
+    space = n match {
+    | 1 -> "/DeviceGray"
+    | 4 -> "/DeviceCMYK"
+    | _ -> "/DeviceRGB"
+    };
+    // Adobe CMYK JPEGs store inverted inks.
+    decode = if (n == 4) "/Decode[1 0 1 0 1 0 1 0]" else "";
+    (
+      `/Type/XObject/Subtype/Image/Width ${w}/Height ${h}/ColorSpace${space}/BitsPerComponent 8${decode}/Filter/DCTDecode`,
+      data,
+    )
+  | PdfPixels(w, h, rgba) ->
+    codecCheck(w > 0 && h > 0, "pdf: empty image");
+    codecCheck(rgba.size() == w * h * 4, "pdf: wrong pixel data size");
+    rgb = Array::fillBy(w * h * 3, i -> {
+      p = i / 3;
+      a = rgba[p * 4 + 3].toInt();
+      c = rgba[p * 4 + i % 3].toInt();
+      UInt8::truncate(
+        if (a == 255) c else (c * a + 255 * (255 - a) + 127) / 255,
+      )
+    });
+    (
+      `/Type/XObject/Subtype/Image/Width ${w}/Height ${h}/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/FlateDecode/DecodeParms<</Predictor 15/Colors 3/BitsPerComponent 8/Columns ${w}>>`,
+      zlibCompress(pngFilterRows(w, h, 3, rgb, level), level),
+    )
+  }
+}
+
+/**
+ * A PDF document with one image per page. level is the deflate level of
+ * PdfPixels images.
+ */
+fun pdfDocument(
+  pages: readonly Array<PdfPage>,
+  info: PdfInfo = PdfInfo{},
+  level: Int = 6,
+): Array<UInt8> {
+  codecCheck(pages.size() > 0, "pdf: no pages");
+  w = mutable PdfWriter();
+  // Header; the comment of high bytes marks the file as binary.
+  w.text("%PDF-1.4\n%");
+  w.bytes(Array[0xe2, 0xe3, 0xcf, 0xd3].map(UInt8::truncate));
+  w.text("\n");
+  // Objects: 1 catalog, 2 page tree, 3 info, then per page: page,
+  // contents, image.
+  pageObj = i -> 4 + 3 * i;
+  w.object(1, "<</Type/Catalog/Pages 2 0 R>>");
+  kids = pages.mapWithIndex((i, _) -> `${pageObj(i)} 0 R`).join(" ");
+  w.object(2, `<</Type/Pages/Kids[${kids}]/Count ${pages.size()}>>`);
+  entries = mutable Vector["/Producer(skui Codec)"];
+  if (info.title != "") entries.push(`/Title${pdfString(info.title)}`);
+  if (info.author != "") entries.push(`/Author${pdfString(info.author)}`);
+  if (info.creator != "") entries.push(`/Creator${pdfString(info.creator)}`);
+  w.object(3, "<<" + entries.join("") + ">>");
+  pages.eachWithIndex((i, page) -> {
+    n = pageObj(i);
+    pw = pdfNumber(page.widthPt);
+    ph = pdfNumber(page.heightPt);
+    w.object(
+      n,
+      `<</Type/Page/Parent 2 0 R/MediaBox[0 0 ${pw} ${ph}]/Resources<</XObject<</Im0 ${n +
+        2} 0 R>>>>/Contents ${n + 1} 0 R>>`,
+    );
+    w.stream(n + 1, "", `q ${pw} 0 0 ${ph} 0 0 cm /Im0 Do Q`.utf8());
+    (dict, data) = pdfImageStream(page.image, level);
+    w.stream(n + 2, dict, data)
+  });
+  // Cross-reference table: 20-byte entries.
+  xref = w.out.size();
+  count = w.offsets.size() + 1;
+  w.text(`xref\n0 ${count}\n0000000000 65535 f \n`);
+  for (off in w.offsets) {
+    w.text(off.toString().padLeft(10, '0') + " 00000 n \n")
+  };
+  w.text(
+    `trailer\n<</Size ${count}/Root 1 0 R/Info 3 0 R>>\nstartxref\n${xref}\n%%EOF\n`,
+  );
+  w.out.toArray()
+}
+
+module end;

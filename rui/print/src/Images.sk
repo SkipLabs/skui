@@ -27,7 +27,7 @@ private fun imageFromRgba(decoded: Codec.RgbaImage): Ui.Image {
   })
 }
 
-private fun writeFileBytes(path: String, data: Array<UInt8>): void {
+fun writeFileBytes(path: String, data: Array<UInt8>): void {
   file = IO.File::open(
     path,
     IO.OpenOptions{
@@ -71,6 +71,37 @@ fun imageFromJPEG(data: Array<UInt8>): Ui.Image {
 // Writes the image to `path` as JPEG.
 fun writeJPEG(image: Ui.Image, path: String, quality: Int = 90): void {
   writeFileBytes(path, toJPEG(image, quality))
+}
+
+// A PDF document with one page per image, each filling a page of the given
+// size: compressed losslessly, or as JPEG with jpegQuality.
+fun toPDF(
+  images: readonly Array<Ui.Image>,
+  page: PageSize,
+  jpegQuality: ?Int = None(),
+  title: String = "",
+): Array<UInt8> {
+  w = page.widthMm * Codec.pdfPointsPerMm;
+  h = page.heightMm * Codec.pdfPointsPerMm;
+  Codec.pdfDocument(
+    images.map(image -> {
+      rgba = imageRgba(image);
+      Codec.PdfPage(
+        w,
+        h,
+        jpegQuality match {
+        | Some(q) -> Codec.PdfJpeg(Codec.jpegEncode(image.width, image.height, rgba, q))
+        | None() -> Codec.PdfPixels(image.width, image.height, rgba)
+        },
+      )
+    }),
+    Codec.PdfInfo{title, creator => "skui RUiPrint"},
+  )
+}
+
+// True when `path` names a PDF file (any case).
+fun isPdfPath(path: String): Bool {
+  path.lowercase().endsWith(".pdf")
 }
 
 // True when `path` names a JPEG file (.jpg or .jpeg, any case).
